@@ -4,14 +4,28 @@
 
 ## 启动后端原型
 
-在后端目录运行以下 PowerShell 命令，使用 Python 3.10 或更高版本。
+在后端目录创建并激活 Conda 环境。环境使用 Python 3.10，应用依赖统一从 `requirements.txt` 安装。 [Conda 环境文档](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html)
+
+```powershell
+conda env create -f environment.yml
+conda activate video-watermark-trace-backend
+$vwtPython = 'python'
+```
+
+也可用 Python 3.10 或更高版本创建 `venv`。选用该方式时，运行以下命令设置本次 PowerShell 会话使用的 Python。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:VWT_DEV_EXPORT_TOKEN = (.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
-$env:VWT_DEV_INVESTIGATOR_TOKEN = (.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
-.\.venv\Scripts\python.exe -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+$vwtPython = '.\.venv\Scripts\python.exe'
+& $vwtPython -m pip install -r requirements.txt
+```
+
+用选好的环境生成本次联调凭证并启动服务。
+
+```powershell
+$env:VWT_DEV_EXPORT_TOKEN = (& $vwtPython -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secrets.token_urlsafe(32))")
+& $vwtPython -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 两个凭证在进程启动时读取；未设置时只能使用匿名的健康检查。完整契约在仓库根目录，运行中的 `/openapi.json` 反映当前已实现的接口。原型把结构化 HTTP 日志写到标准错误，每条包含请求 ID、路由、耗时和 HTTP 状态，不记录请求头或正文。

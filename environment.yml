@@ -1,4 +1,4 @@
-name: video-watermark-trace-backend
+name: vwt
 channels:
   - conda-forge
   - nodefaults

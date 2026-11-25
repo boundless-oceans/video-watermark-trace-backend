@@ -4,11 +4,16 @@
 
 ## 启动后端原型
 
-在后端目录创建并激活 Conda 环境。环境使用 Python 3.10，应用依赖统一从 `requirements.txt` 安装。 [Conda 环境文档](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html)
+首次在后端目录创建 Conda 环境。环境使用 Python 3.10，应用依赖统一从 `requirements.txt` 安装。 [Conda 环境文档](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html)
 
 ```powershell
 conda env create -f environment.yml
-conda activate video-watermark-trace-backend
+```
+
+每次需要运行后端时，在当前终端手动激活环境。
+
+```powershell
+conda activate vwt
 $vwtPython = 'python'
 ```
 

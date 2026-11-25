@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+AGENTS.md
+/data/
+/test-media/
+/logs/
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[mM][kK][vV]

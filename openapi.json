@@ -1,0 +1,1486 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "Video Watermark Trace API",
+    "version": "1.0.0",
+    "description": "首轮本机联调契约。浏览器向当前前端地址发送相对路径 /api/v1，由 Vite 同源代理转发到 http://127.0.0.1:8000，保留路径前缀和请求头。测试凭证由后端开发者在启动时配置并私下发放。"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "浏览器通过当前页面源调用 API"
+    }
+  ],
+  "security": [
+    {
+      "LocalBearer": []
+    }
+  ],
+  "paths": {
+    "/api/v1/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "探测 HTTP 服务",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "HTTP 服务可响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                },
+                "examples": {
+                  "ok": {
+                    "value": {
+                      "status": "ok"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me": {
+      "get": {
+        "operationId": "getCurrentAccount",
+        "summary": "获取当前账号和权限",
+        "responses": {
+          "200": {
+            "description": "当前账号",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                },
+                "examples": {
+                  "exporter": {
+                    "value": {
+                      "account_id": "dev-exporter",
+                      "permissions": [
+                        "watermark:embed"
+                      ]
+                    }
+                  },
+                  "investigator": {
+                    "value": {
+                      "account_id": "dev-investigator",
+                      "permissions": [
+                        "watermark:extract",
+                        "trace:read"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/assets": {
+      "post": {
+        "operationId": "uploadAsset",
+        "summary": "上传授权录像或待查样本",
+        "description": "source 需要 watermark:embed，sample 需要 watermark:extract。首轮支持 MP4、MOV 或 MKV 容器，主视频流为 H.264 或 H.265。服务端探测实际媒体，文件扩展名和文件部分的 Content-Type 用于界面提示。上限为文件本体 512 MiB（536870912 字节），含上限值。MP4/H.264 仍为导出格式。",
+        "x-max-file-size-bytes": 536870912,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetUpload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "媒体探测通过，素材已登记",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                },
+                "examples": {
+                  "source": {
+                    "value": {
+                      "asset_id": "asset_example",
+                      "purpose": "source",
+                      "expires_at": "2026-12-02T06:00:00Z"
+                    }
+                  },
+                  "sample": {
+                    "value": {
+                      "asset_id": "sample_example",
+                      "purpose": "sample",
+                      "expires_at": "2026-12-02T06:00:00Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/FileTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMedia"
+          },
+          "422": {
+            "description": "字段校验失败、文件无法识别或未找到视频轨",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid_request",
+                            "media_probe_failed"
+                          ]
+                        },
+                        "message": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "invalidRequest": {
+                    "value": {
+                      "error": {
+                        "code": "invalid_request",
+                        "message": "请选择非空文件并指定素材用途。"
+                      }
+                    }
+                  },
+                  "mediaProbeFailed": {
+                    "value": {
+                      "error": {
+                        "code": "media_probe_failed",
+                        "message": "无法识别该文件或未找到视频轨。"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs": {
+      "post": {
+        "operationId": "createJob",
+        "summary": "提交水印任务",
+        "description": "embed 需要 watermark:embed 并使用 source，extract 需要 watermark:extract 并使用 sample。先校验账号权限。同账号、同键、同参数重试时，在任务记录保留期内返回原任务当前状态，包括终态。比较参数时，省略 visible_watermark 等同 false。",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "由调用者生成的单次处理标识，超时重发沿用原值。推荐 UUID。",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "5acc8571-5793-4336-b969-2d6896838761"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobInput"
+              },
+              "examples": {
+                "embed": {
+                  "value": {
+                    "type": "embed",
+                    "asset_id": "asset_example",
+                    "visible_watermark": false
+                  }
+                },
+                "extract": {
+                  "value": {
+                    "type": "extract",
+                    "asset_id": "sample_example"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "已受理或返回同一任务",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "相对于当前源的任务查询路径，形如 /api/v1/jobs/{job_id}。",
+                "schema": {
+                  "type": "string"
+                },
+                "example": "/api/v1/jobs/job_example"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedJob"
+                },
+                "examples": {
+                  "queued": {
+                    "value": {
+                      "job_id": "job_example",
+                      "status": "queued"
+                    }
+                  },
+                  "retry": {
+                    "value": {
+                      "job_id": "job_example",
+                      "status": "succeeded"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/AssetNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/IdempotencyConflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidRequest"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{job_id}": {
+      "parameters": [
+        {
+          "name": "job_id",
+          "in": "path",
+          "required": true,
+          "description": "水印任务编号",
+          "schema": {
+            "$ref": "#/components/schemas/ResourceId"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getJob",
+        "summary": "查询水印任务",
+        "description": "查询当前账号可访问的任务。素材解码或处理失败时仍返回 HTTP 200，任务状态为 failed。未检出和无法确认属于提取任务正常完成时的结果。",
+        "responses": {
+          "200": {
+            "description": "任务状态和结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                },
+                "examples": {
+                  "running": {
+                    "value": {
+                      "job_id": "job_example",
+                      "type": "embed",
+                      "status": "running",
+                      "progress": null,
+                      "result": null,
+                      "error": null
+                    }
+                  },
+                  "embed": {
+                    "value": {
+                      "job_id": "job_example",
+                      "type": "embed",
+                      "status": "succeeded",
+                      "progress": 100,
+                      "result": {
+                        "artifact_id": "artifact_example",
+                        "artifact_expires_at": "2026-12-02T06:00:00Z",
+                        "trace_id": "trace_example"
+                      },
+                      "error": null
+                    }
+                  },
+                  "candidate": {
+                    "value": {
+                      "job_id": "job_read_example",
+                      "type": "extract",
+                      "status": "succeeded",
+                      "progress": 100,
+                      "result": {
+                        "decode_status": "candidate_found",
+                        "matches": [
+                          {
+                            "trace_id": "trace_example",
+                            "start_ms": 0,
+                            "end_ms": 3000
+                          }
+                        ]
+                      },
+                      "error": null
+                    }
+                  },
+                  "notDetected": {
+                    "value": {
+                      "job_id": "job_read_empty",
+                      "type": "extract",
+                      "status": "succeeded",
+                      "progress": 100,
+                      "result": {
+                        "decode_status": "not_detected",
+                        "matches": []
+                      },
+                      "error": null
+                    }
+                  },
+                  "inconclusive": {
+                    "value": {
+                      "job_id": "job_read_uncertain",
+                      "type": "extract",
+                      "status": "succeeded",
+                      "progress": 100,
+                      "result": {
+                        "decode_status": "inconclusive",
+                        "matches": []
+                      },
+                      "error": null
+                    }
+                  },
+                  "failed": {
+                    "value": {
+                      "job_id": "job_read_failed",
+                      "type": "extract",
+                      "status": "failed",
+                      "progress": null,
+                      "result": null,
+                      "error": {
+                        "code": "media_decode_failed",
+                        "message": "视频处理时无法继续解码。"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/JobNotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/artifacts/{artifact_id}": {
+      "parameters": [
+        {
+          "name": "artifact_id",
+          "in": "path",
+          "required": true,
+          "description": "导出成品编号",
+          "schema": {
+            "$ref": "#/components/schemas/ResourceId"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "downloadArtifact",
+        "summary": "下载水印成品",
+        "responses": {
+          "200": {
+            "description": "带水印的 MP4，视频编码为 H.264。原片有音轨时保留可播放音轨。",
+            "headers": {
+              "Content-Disposition": {
+                "required": true,
+                "description": "attachment 与建议文件名。可提供 UTF-8 filename*。",
+                "schema": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "example": "attachment; filename=\"watermarked-video.mp4\""
+              }
+            },
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/ArtifactNotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/traces/{trace_id}": {
+      "parameters": [
+        {
+          "name": "trace_id",
+          "in": "path",
+          "required": true,
+          "description": "提取出的候选溯源编号",
+          "schema": {
+            "$ref": "#/components/schemas/ResourceId"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getTrace",
+        "summary": "查找已签发的水印登记记录",
+        "description": "需要 trace:read。编号对应的副本和申请人仍需调查人员核对。签发和成品就绪时间为服务端事件时间，实际写盘和外发事件另行采集。",
+        "responses": {
+          "200": {
+            "description": "正式水印记录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceRecord"
+                },
+                "examples": {
+                  "registered": {
+                    "value": {
+                      "trace_id": "trace_example",
+                      "asset_id": "asset_example",
+                      "issued_at": "2026-12-01T05:55:00Z",
+                      "artifact_ready_at": "2026-12-01T06:00:00Z",
+                      "requested_by": {
+                        "account_id": "account_example",
+                        "permissions_at_request": [
+                          "watermark:embed"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/TraceNotFound"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "LocalBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "联调时由后端开发者为导出账号和调查账号配置两份不同的不透明凭证，经私下发放后在浏览器联调会话临时填入。通过 Authorization: Bearer <token> 传递。"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "缺少凭证，或凭证无效",
+        "headers": {
+          "WWW-Authenticate": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "Bearer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "unauthorized"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "unauthorized",
+                    "message": "请提供有效的联调凭证。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "当前账号缺少该类操作权限",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "forbidden"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "当前账号没有此操作权限。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "FileTooLarge": {
+        "description": "文件本体超过 536870912 字节",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "file_too_large"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "file_too_large",
+                    "message": "单个视频文件最多 512 MiB。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "UnsupportedMedia": {
+        "description": "已识别视频，容器或主视频编码不在首轮支持范围",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "unsupported_media"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "unsupported_media",
+                    "message": "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "AssetNotFound": {
+        "description": "素材不存在、已到期或不在当前账号的访问范围内",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "asset_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "asset_not_found",
+                    "message": "该素材不可用，请重新选择文件。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "JobNotFound": {
+        "description": "任务不存在、已清理或不在当前账号的访问范围内",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "job_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "job_not_found",
+                    "message": "找不到可访问的任务。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ArtifactNotFound": {
+        "description": "成品不存在、未就绪、已到期或不在当前账号的访问范围内",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "artifact_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "artifact_not_found",
+                    "message": "找不到可下载的成品。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "TraceNotFound": {
+        "description": "无可查询的正式水印记录",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "trace_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "trace_not_found",
+                    "message": "未查到该编号的登记记录，请继续人工核对。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "IdempotencyConflict": {
+        "description": "同一账号已使用相同键提交不同参数",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "idempotency_conflict"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "idempotency_conflict",
+                    "message": "该重试标识已用于另一组参数。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "InvalidRequest": {
+        "description": "请求参数缺失或无效，或素材用途和任务不符",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "invalid_request"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "请检查任务参数和素材用途。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "媒体探测服务暂不可用",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "service_unavailable"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "examples": {
+              "error": {
+                "value": {
+                  "error": {
+                    "code": "service_unavailable",
+                    "message": "媒体探测服务暂不可用，请稍后重试。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ResourceId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "不透明编号，调用者不依赖其格式推断权限。"
+      },
+      "Timestamp": {
+        "type": "string",
+        "format": "date-time",
+        "pattern": "Z$",
+        "example": "2026-12-01T06:00:00Z"
+      },
+      "Permission": {
+        "type": "string",
+        "enum": [
+          "watermark:embed",
+          "watermark:extract",
+          "trace:read"
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "permissions"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "AssetPurpose": {
+        "type": "string",
+        "enum": [
+          "source",
+          "sample"
+        ]
+      },
+      "AssetUpload": {
+        "type": "object",
+        "required": [
+          "file",
+          "purpose"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "description": "单个文件。实际容器与编码由服务端探测。"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/AssetPurpose"
+          }
+        }
+      },
+      "Asset": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "purpose",
+          "expires_at"
+        ],
+        "properties": {
+          "asset_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/AssetPurpose"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "JobType": {
+        "type": "string",
+        "enum": [
+          "embed",
+          "extract"
+        ]
+      },
+      "JobStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed"
+        ]
+      },
+      "JobInput": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/EmbedInput"
+          },
+          {
+            "$ref": "#/components/schemas/ExtractInput"
+          }
+        ]
+      },
+      "EmbedInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "asset_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "embed"
+          },
+          "asset_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "visible_watermark": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "ExtractInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "asset_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "extract"
+          },
+          "asset_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          }
+        }
+      },
+      "AcceptedJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "status"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        }
+      },
+      "Job": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InProgressJob"
+          },
+          {
+            "$ref": "#/components/schemas/FailedJob"
+          },
+          {
+            "$ref": "#/components/schemas/SucceededEmbedJob"
+          },
+          {
+            "$ref": "#/components/schemas/SucceededExtractJob"
+          }
+        ]
+      },
+      "InProgressJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "type",
+          "status",
+          "progress",
+          "result",
+          "error"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "type": {
+            "$ref": "#/components/schemas/JobType"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running"
+            ]
+          },
+          "progress": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "result": {
+            "type": "null"
+          },
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "FailedJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "type",
+          "status",
+          "progress",
+          "result",
+          "error"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "type": {
+            "$ref": "#/components/schemas/JobType"
+          },
+          "status": {
+            "type": "string",
+            "const": "failed"
+          },
+          "progress": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "result": {
+            "type": "null"
+          },
+          "error": {
+            "$ref": "#/components/schemas/JobError"
+          }
+        }
+      },
+      "SucceededEmbedJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "type",
+          "status",
+          "progress",
+          "result",
+          "error"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "type": {
+            "type": "string",
+            "const": "embed"
+          },
+          "status": {
+            "type": "string",
+            "const": "succeeded"
+          },
+          "progress": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "result": {
+            "$ref": "#/components/schemas/EmbedResult"
+          },
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "SucceededExtractJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "type",
+          "status",
+          "progress",
+          "result",
+          "error"
+        ],
+        "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "type": {
+            "type": "string",
+            "const": "extract"
+          },
+          "status": {
+            "type": "string",
+            "const": "succeeded"
+          },
+          "progress": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "result": {
+            "$ref": "#/components/schemas/ExtractResult"
+          },
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "JobError": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "EmbedResult": {
+        "type": "object",
+        "required": [
+          "artifact_id",
+          "artifact_expires_at",
+          "trace_id"
+        ],
+        "properties": {
+          "artifact_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "artifact_expires_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "trace_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          }
+        }
+      },
+      "Match": {
+        "type": "object",
+        "required": [
+          "trace_id",
+          "start_ms",
+          "end_ms"
+        ],
+        "properties": {
+          "trace_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "相对样本开头的起始毫秒，无法可靠定位时为空。"
+          },
+          "end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "相对样本开头的结束毫秒，无法可靠定位时为空。"
+          }
+        }
+      },
+      "ExtractResult": {
+        "type": "object",
+        "required": [
+          "decode_status",
+          "matches"
+        ],
+        "properties": {
+          "decode_status": {
+            "type": "string",
+            "enum": [
+              "candidate_found",
+              "not_detected",
+              "inconclusive"
+            ]
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Match"
+            }
+          }
+        }
+      },
+      "TraceRequester": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "permissions_at_request"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "permissions_at_request": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "TraceRecord": {
+        "type": "object",
+        "required": [
+          "trace_id",
+          "asset_id",
+          "issued_at",
+          "artifact_ready_at",
+          "requested_by"
+        ],
+        "properties": {
+          "trace_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "asset_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "issued_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "artifact_ready_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "requested_by": {
+            "$ref": "#/components/schemas/TraceRequester"
+          }
+        }
+      }
+    }
+  }
+}

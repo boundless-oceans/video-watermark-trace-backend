@@ -1,0 +1,43 @@
+# 录像水印后端
+
+[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型提供 `/api/v1/health` 和 `/api/v1/me`，用于验证连接和账号权限。文件上传、后台任务、审计和实际水印处理待接入。
+
+## 启动后端原型
+
+在后端目录运行以下 PowerShell 命令，使用 Python 3.10 或更高版本。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:VWT_DEV_EXPORT_TOKEN = (.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:VWT_DEV_INVESTIGATOR_TOKEN = (.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
+.\.venv\Scripts\python.exe -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+两个凭证在进程启动时读取；未设置时只能使用匿名的健康检查。完整契约在仓库根目录，运行中的 `/openapi.json` 反映当前已实现的接口。原型把结构化 HTTP 日志写到标准错误，每条包含请求 ID、路由、耗时和 HTTP 状态，不记录请求头或正文。
+
+## 本机联调约定
+
+Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/api/v1` 原样转发到 FastAPI 的 `http://127.0.0.1:8000`，保留 `Authorization` 和 `Idempotency-Key` 请求头，原样返回 `Location` 和 `Content-Disposition` 响应头。浏览器继续请求相对路径，例如 `/api/v1/me`。两个服务都绑定本机回环地址。 [Vite 开发代理](https://vite.dev/config/server-options.html#server-proxy)
+
+后端开发者启动联调服务前，为下面两个环境变量各生成一份随机凭证，例如分别运行 `python -c "import secrets; print(secrets.token_urlsafe(32))"`。需要用哪种身份就向联调人员私下提供对应凭证，由联调人员在真实请求模式临时输入。前端将凭证保存在当前页面内存中，向受保护的接口发送 `Authorization: Bearer <token>`。凭证放在本地环境和联调会话中，避免进入仓库、构建产物和请求日志。
+
+| 后端环境变量 | 测试账号 | 权限 |
+| --- | --- | --- |
+| `VWT_DEV_EXPORT_TOKEN` | `dev-exporter` | `watermark:embed` |
+| `VWT_DEV_INVESTIGATOR_TOKEN` | `dev-investigator` | `watermark:extract`、`trace:read` |
+
+`GET /api/v1/health` 可匿名访问。`GET /api/v1/me` 返回当前账号及权限。凭证缺失或无效时返回 `401 / unauthorized`。缺少操作权限时返回 `403 / forbidden`。对不存在、已失效或超出访问范围的资源统一按资源类型返回 `404`，错误码为 `asset_not_found`、`job_not_found`、`artifact_not_found` 或 `trace_not_found`。错误正文统一使用 `{"error":{"code":"...","message":"..."}}`。
+
+## 上传和任务
+
+- 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
+- 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)
+- 成功提交任务返回 `202`，前端轮询 `Location`。超时重发沿用原 `Idempotency-Key`。前端当前保留会话内任务列表，跨会话历史有明确需求后再增加 `GET /api/v1/jobs` 和分页。
+
+## 日志和审计设计
+
+- **运行日志用于排查故障。** API 和视频处理进程记录结构化日志，包含 UTC 时间、级别、组件、耗时、结果和错误码。API 请求以 `request_id` 关联，后台处理和重试以 `job_id` 串联。任务记录排队、开始和结束，媒体处理记录探测、转码和水印处理失败。服务日志按配置轮转，独立命令行的日志写入标准错误，便于从标准输出单独读取 JSON 结果。
+- **业务审计用于追溯和人工复核。** 首版写入服务端 SQLite，覆盖素材登记、导出申请、水印签发、成品就绪、获准或拒绝的下载请求，以及查档操作。按事件记录 UTC 时间、已认证账号、结果、关联的业务编号和事件来源。编号签发及成品登记与对应的业务状态一同持久化，保留期限独立于成品文件。后续接入 Windows 终端组件后，按受信来源另记实际写盘、外发与阻断事件。下载请求和实际写盘的时间分别记录。
+
+日志只记录排查和复核所需的字段，避免写入 Bearer 凭证、请求正文、视频内容和原始本地路径。审计库由服务账号写入，通过授权查询；运行日志轮转与审计留存分别配置。

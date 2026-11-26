@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前原型支持健康检查、账号权限查询、素材上传和任务受理及查询。任务执行、完整业务审计和水印处理随后接入。
+[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前 API 支持健康检查、账号权限查询、素材上传和任务受理及查询。水印嵌入可用独立命令运行，任务执行与业务审计随后接入。
 
 ## 启动后端原型
 
@@ -47,6 +47,31 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 
 `VWT_DATA_DIR` 和 `VWT_FFPROBE` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+
+## 本地加水印
+
+在后端仓库目录安装 `vwt-embed` 和可选的 PyTorch 依赖。此命令直接处理本地视频，所用环境需能通过 `PATH` 找到带 `libx264` 的 FFmpeg 和 `ffprobe`。使用显性水印时还需要 FFmpeg 的 `drawtext` 滤镜。
+
+```powershell
+conda activate vwt
+python -m pip install -e ".[watermark]"
+```
+
+下载官方 `y_256b_img.jit` 到本地，或者将下面的模型路径换成已有权重。工具在 CPU 上运行，加载前会校验权重文件。`test-media/` 已由 Git 忽略。 [VideoSeal 权重与用法](https://github.com/facebookresearch/videoseal/blob/main/docs/torchscript.md)
+
+```powershell
+New-Item -ItemType Directory -Force 'test-media/models' | Out-Null
+Invoke-WebRequest 'https://dl.fbaipublicfiles.com/videoseal/y_256b_img.jit' -OutFile 'test-media/models/y_256b_img.jit'
+$env:VWT_VIDEOSEAL_MODEL = (Resolve-Path 'test-media/models/y_256b_img.jit').Path
+
+vwt-embed 'input.mp4' --output 'export.mp4' --trace-id 31f4e1bf --json
+vwt-embed 'input.mp4' --output 'visible.mp4' --trace-id 3b83de6b --visible-text '授权调阅'
+```
+
+- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 接受八位十六进制测试编号。当前载荷用于验证嵌入和解码，有效编号仍需后续的签发、登记和审计才能关联导出记录。
+- 每次导出都嵌入隐形水印。`--visible-text` 可再叠加一段文字。Windows 优先使用系统微软雅黑，也可以用 `--font-file` 指定包含所需字符的字体。
+- 支持 MP4、MOV、MKV 中的 H.264/H.265 视频，输出固定帧率的 H.264 MP4。原 AAC 音轨直接复制，其他音轨转为 AAC。保留原片，输出路径的父目录须已存在，已有文件不可覆盖。
+- `--json` 在成功时输出一条包含 `output` 和 `trace_id` 的 JSON。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
 
 ## 本机联调约定
 

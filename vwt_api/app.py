@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 from .assets import Asset, invalid_request, parse_upload, register_asset
 from .config import load_settings
 from .errors import ApiError
-from .jobs import AcceptedJob, JobInput, QueuedJob, get_job, submit_job
+from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
 
 
 class Health(BaseModel):
@@ -79,6 +79,7 @@ def local_accounts() -> dict[bytes, Account]:
 def create_app() -> FastAPI:
     settings = load_settings()
     accounts = local_accounts()
+    initialize_jobs(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
 
     async def authenticated_account(
@@ -209,7 +210,7 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/jobs/{job_id}", operation_id="getJob")
     async def read_job(
         job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
-    ) -> QueuedJob:
+    ) -> Job:
         job = await run_in_threadpool(get_job, settings.data_dir, account.account_id, job_id)
         permission = "watermark:embed" if job.type == "embed" else "watermark:extract"
         if permission not in account.permissions:

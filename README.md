@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前 API 支持健康检查、账号权限查询、素材上传和任务受理及查询。水印嵌入和提取可通过独立命令运行，任务执行与业务审计随后接入。
+[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前 API 支持健康检查、账号权限查询、素材上传和任务受理及查询。水印嵌入和提取可通过独立命令运行，后端执行器已支持 `extract` 任务。
 
 ## 启动后端原型
 
@@ -42,11 +42,13 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
+| `ffmpeg` | `ffmpeg` | 执行器解码视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
+| `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 
-`VWT_DATA_DIR` 和 `VWT_FFPROBE` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+`VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
 
 ## 本地加水印和提取
 
@@ -76,6 +78,20 @@ vwt-extract 'export.mp4' --json
 - 提取每秒最多抽取约 8 帧，在约两秒一组的重叠窗口内合并四份重复载荷。校验通过返回 `candidate_found`。重复读数达到原型一致性阈值但校验未通过时返回 `inconclusive`。其余情况返回 `not_detected`。阈值来自小规模合成样本，检测效果仍需用实际视频验证。
 - 两个命令正常完成都返回 `0`。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
 
+## 启动提取任务执行器
+
+先按上文安装水印依赖并取得模型，再用另一个 PowerShell 终端在后端仓库启动执行器。API 和执行器需使用同一个 `data_dir`。如果 API 终端设置了 `VWT_CONFIG` 或 `VWT_DATA_DIR`，在执行器终端也设置相同值。
+
+```powershell
+conda activate vwt
+$env:VWT_VIDEOSEAL_MODEL = (Resolve-Path 'test-media/models/y_256b_img.jit').Path
+python -m vwt_api.worker
+```
+
+也可以在 `config.yml` 的 `videoseal_model` 指定已下载的模型。执行器在启动时加载模型一次，持续领取 `extract` 任务。`python -m vwt_api.worker --once` 处理至多一条待处理的提取任务后退出，适合本机检查。每个数据目录运行一个执行器，重启后会重新领取中断的提取任务。处理状态与耗时以 JSON 日志输出到标准错误。
+
+上传 `purpose=sample` 的视频并提交 `type=extract` 后，通过 `Location` 查询任务。正常完成可返回候选命中、未检出或无法确认。媒体处理失败则返回任务错误。`embed` 任务目前仍可受理并排队，后续接入导出执行。
+
 ## 本机联调约定
 
 Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/api/v1` 原样转发到 FastAPI 的 `http://127.0.0.1:8000`，保留 `Authorization` 和 `Idempotency-Key` 请求头，原样返回 `Location` 和 `Content-Disposition` 响应头。浏览器继续请求相对路径，例如 `/api/v1/me`。两个服务都绑定本机回环地址。 [Vite 开发代理](https://vite.dev/config/server-options.html#server-proxy)
@@ -98,7 +114,7 @@ Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda
 - 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
 - 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)
 - `POST /api/v1/jobs` 用当前账号的有效素材编号创建任务，成功返回 `202` 和 `Location`。同账号、同重试键和同参数返回原任务，键相同但参数不同时返回 `409 / idempotency_conflict`。即使素材后来过期，原请求在任务记录存在时仍可重试。
-- `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。任务记录与素材索引保存在同一个 SQLite 数据库。现阶段受理后状态为 `queued`，后续由执行器推进并填充结果。前端当前保留会话内任务列表。
+- `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。任务记录、提取结果与素材索引保存在同一个 SQLite 数据库。提取任务由执行器从 `queued` 推进至 `running`，再到 `succeeded` 或 `failed`。前端当前保留会话内任务列表。
 
 ## 日志和审计设计
 

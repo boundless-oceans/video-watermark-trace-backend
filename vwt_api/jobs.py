@@ -1,13 +1,16 @@
 """Persist video processing jobs, their state transitions and results."""
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from secrets import token_hex
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.result import ExtractResult
 
 from .errors import ApiError
@@ -107,6 +110,33 @@ def initialize_jobs(data_dir: Path) -> None:
         if "error_json" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN error_json TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(type, status, submitted_at, job_id)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS trace_reservations (
+                job_id TEXT PRIMARY KEY NOT NULL,
+                trace_id TEXT NOT NULL UNIQUE,
+                reserved_at TEXT NOT NULL
+            )
+        """)
+        unreserved = db.execute(
+            """SELECT j.job_id FROM jobs AS j LEFT JOIN trace_reservations AS r ON r.job_id = j.job_id
+               WHERE j.type = 'embed' AND j.status = 'queued' AND r.job_id IS NULL""",
+        ).fetchall()
+        for job in unreserved:
+            reserve_trace_id(db, job["job_id"])
+
+
+def reserve_trace_id(db: sqlite3.Connection, job_id: str) -> None:
+    """Reserve an ID compatible with the current watermark payload in the caller's transaction."""
+    reserved_at = datetime.now(timezone.utc).isoformat()
+    for _ in range(8):
+        inserted = db.execute(
+            """INSERT INTO trace_reservations (job_id, trace_id, reserved_at) VALUES (?, ?, ?)
+               ON CONFLICT(trace_id) DO NOTHING""",
+            (job_id, token_hex(TRACE_BYTES), reserved_at),
+        ).rowcount
+        if inserted:
+            return
+    raise RuntimeError("Could not reserve a unique watermark identifier.")
 
 
 def submit_job(data_dir: Path, owner: str, key: str, request: EmbedInput | ExtractInput) -> AcceptedJob:
@@ -148,6 +178,8 @@ def submit_job(data_dir: Path, owner: str, key: str, request: EmbedInput | Extra
                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)""",
             (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat()),
         )
+        if isinstance(request, EmbedInput):
+            reserve_trace_id(db, job_id)
         return AcceptedJob(job_id=job_id, status="queued")
 
 

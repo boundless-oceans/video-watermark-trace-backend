@@ -1,4 +1,4 @@
-"""Run the local SQLite-backed video extraction worker."""
+"""Run the local SQLite-backed watermark job worker."""
 
 import argparse
 import json
@@ -12,17 +12,24 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter, sleep
+from typing import TYPE_CHECKING
 
 from vwt_watermark.result import ExtractResult
 
 from .config import Settings, load_settings
+from .exports import export_path
 from .jobs import (
+    ClaimedJob,
     JobError,
-    claim_extraction,
-    finish_extraction,
+    claim_job,
+    finish_export,
+    finish_job,
     initialize_jobs,
-    requeue_interrupted_extractions,
+    requeue_interrupted_jobs,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 
 @contextmanager
@@ -55,12 +62,46 @@ def log_event(event: str, *, level: str = "INFO", **details: str | int | None) -
     }), file=sys.stderr, flush=True)
 
 
+def prepare_export(
+    job: ClaimedJob, settings: Settings, model: "torch.jit.ScriptModule", *, ffmpeg: str, ffprobe: str,
+) -> JobError | None:
+    from vwt_watermark.embed import embed_video_with_model
+    from vwt_watermark.extract import extract_video_with_model
+
+    if job.source is None:
+        raise FileNotFoundError
+    if job.trace_id is None:
+        return JobError(code="trace_unavailable", message="导出任务缺少预留水印编号，请重新提交。")
+
+    output = export_path(settings.data_dir, job.job_id)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # A running job may have a file left behind before its export record was committed.
+    output.unlink(missing_ok=True)
+    visible = f"{settings.visible_watermark_text} | {job.trace_id}" if job.visible_watermark else None
+    verified = False
+    try:
+        embed_video_with_model(
+            job.source, output, bytes.fromhex(job.trace_id), model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+            visible_text=visible, probe_timeout_seconds=settings.probe_timeout_seconds,
+        )
+        readback = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                            probe_timeout_seconds=settings.probe_timeout_seconds)
+        verified = any(match["trace_id"] == job.trace_id for match in readback["matches"])
+        if not verified:
+            return JobError(code="watermark_verification_failed", message="成品水印回读校验失败，请重新导出。")
+        return None
+    finally:
+        if not verified:
+            output.unlink(missing_ok=True)
+
+
 def run_worker(settings: Settings, *, once: bool) -> None:
     if settings.videoseal_model is None:
         raise ValueError("Set videoseal_model in config.yml or set VWT_VIDEOSEAL_MODEL.")
     ffmpeg, ffprobe = shutil.which(settings.ffmpeg), shutil.which(settings.ffprobe)
     if ffmpeg is None or ffprobe is None:
         raise ValueError("Check the ffmpeg and ffprobe paths in config.yml.")
+    ffmpeg, ffprobe = str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
     try:
         import torch
     except ImportError:
@@ -73,10 +114,10 @@ def run_worker(settings: Settings, *, once: bool) -> None:
         torch.set_num_threads(min(4, torch.get_num_threads()))
         model = load_model(settings.videoseal_model)
         initialize_jobs(settings.data_dir)
-        recovered = requeue_interrupted_extractions(settings.data_dir)
+        recovered = requeue_interrupted_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered)
         while True:
-            job = claim_extraction(settings.data_dir)
+            job = claim_job(settings.data_dir)
             if job is None:
                 if once:
                     return
@@ -84,24 +125,30 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                 continue
 
             start = perf_counter()
-            log_event("job_started", job_id=job.job_id, type="extract", status="running")
-            outcome: ExtractResult | JobError
+            log_event("job_started", job_id=job.job_id, type=job.type, status="running")
+            outcome: ExtractResult | JobError | None
             try:
-                if job.source is None:
+                if job.type == "embed":
+                    outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                elif job.source is None:
                     raise FileNotFoundError
-                outcome = extract_video_with_model(
-                    job.source, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                    probe_timeout_seconds=settings.probe_timeout_seconds,
-                )
+                else:
+                    outcome = extract_video_with_model(
+                        job.source, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                        probe_timeout_seconds=settings.probe_timeout_seconds,
+                    )
             except FileNotFoundError:
                 outcome = JobError(code="asset_not_found", message="任务素材不可用，请重新上传。")
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                outcome = JobError(code="processing_failed", message="无法处理待查视频，请核对视频文件后重试。")
+                outcome = JobError(code="processing_failed", message="无法处理任务视频，请核对视频文件后重试。")
 
-            status = finish_extraction(settings.data_dir, job.job_id, outcome)
+            if outcome is None:
+                status = finish_export(settings.data_dir, job, settings.artifact_retention_hours)
+            else:
+                status = finish_job(settings.data_dir, job, outcome)
             error_code = outcome.code if isinstance(outcome, JobError) else None
             log_event("job_finished", level="ERROR" if error_code else "INFO", job_id=job.job_id,
-                      type="extract", status=status, error_code=error_code,
+                      type=job.type, status=status, error_code=error_code,
                       duration_ms=round((perf_counter() - start) * 1000))
             if once:
                 return
@@ -109,7 +156,7 @@ def run_worker(settings: Settings, *, once: bool) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="process at most one queued extraction and exit")
+    parser.add_argument("--once", action="store_true", help="process at most one queued job and exit")
     args = parser.parse_args()
     try:
         run_worker(load_settings(), once=args.once)

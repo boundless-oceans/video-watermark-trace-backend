@@ -32,6 +32,15 @@ def embed_video(
     source: Path, output: Path, identifier: bytes, checkpoint: Path, *,
     ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
 ) -> None:
+    embed_video_with_model(source, output, identifier, load_model(checkpoint), ffmpeg=ffmpeg,
+                           ffprobe=ffprobe, visible_text=visible_text, font_file=font_file)
+
+
+def embed_video_with_model(
+    source: Path, output: Path, identifier: bytes, model: torch.jit.ScriptModule, *,
+    ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
+    probe_timeout_seconds: int = 30,
+) -> None:
     source, output = source.resolve(strict=True), output.absolute()
     if not source.is_file():
         raise ValueError("The input must be a video file.")
@@ -40,10 +49,9 @@ def embed_video(
     if os.path.lexists(output):
         raise FileExistsError(f"Output already exists: {output}")
 
-    video = probe_video(source, ffprobe)
+    video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
     if video.codec not in {"h264", "hevc"}:
         raise ValueError("The primary video stream must use H.264 or H.265.")
-    model = load_model(checkpoint)
     model.blender.scaling_w = 0.4
     payload = checked_word(identifier) * COPIES
     message = torch.tensor([[int(bit) for byte in payload for bit in f"{byte:08b}"]], dtype=torch.float32)

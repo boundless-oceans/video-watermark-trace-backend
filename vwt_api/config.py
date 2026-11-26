@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
 
@@ -20,7 +20,9 @@ class Settings(BaseModel):
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+    artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     videoseal_model: Path | None = None
+    visible_watermark_text: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)] = "授权调阅"
 
     @field_validator("data_dir")
     @classmethod

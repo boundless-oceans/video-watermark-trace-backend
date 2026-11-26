@@ -17,11 +17,12 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 
 from .assets import Asset, invalid_request, parse_upload, register_asset
 from .config import load_settings
 from .errors import ApiError
+from .exports import Permission, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
 
 
@@ -31,7 +32,7 @@ class Health(BaseModel):
 
 class Account(BaseModel):
     account_id: str
-    permissions: list[Literal["watermark:embed", "watermark:extract", "trace:read"]]
+    permissions: list[Permission]
 
 
 class UnauthorizedDetail(BaseModel):
@@ -202,7 +203,8 @@ def create_app() -> FastAPI:
         permission = "watermark:embed" if payload.type == "embed" else "watermark:extract"
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
-        job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload)
+        job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload,
+                                      permissions=account.permissions)
         request.state.job_id = job.job_id
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job
@@ -217,5 +219,29 @@ def create_app() -> FastAPI:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
         request.state.job_id = job.job_id
         return job
+
+    @app.get(
+        "/api/v1/artifacts/{artifact_id}", operation_id="downloadArtifact", response_class=FileResponse,
+        responses={200: {
+            "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {"Content-Disposition": {"schema": {"type": "string"}}},
+        }},
+    )
+    async def download_artifact(
+        artifact_id: str, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> FileResponse:
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有下载成品的权限。")
+        path = await run_in_threadpool(get_artifact, settings.data_dir, account.account_id, artifact_id)
+        return FileResponse(path, media_type="video/mp4", filename="watermarked-video.mp4",
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace")
+    async def read_trace_record(
+        trace_id: str, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> TraceRecord:
+        if "trace:read" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
+        return await run_in_threadpool(get_trace, settings.data_dir, trace_id)
 
     return app

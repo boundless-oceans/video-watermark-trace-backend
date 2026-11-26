@@ -1,0 +1,4 @@
+data_dir: data
+ffprobe: ffprobe
+probe_timeout_seconds: 30
+asset_retention_hours: 24

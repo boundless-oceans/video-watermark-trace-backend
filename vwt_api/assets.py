@@ -15,6 +15,8 @@ from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request
 
+from .config import Settings
+
 from .errors import ApiError
 from .storage import open_database
 
@@ -76,7 +78,7 @@ async def parse_upload(request: Request) -> FormData:
         raise invalid_request() from error
 
 
-def probe_video(path: Path, ffprobe: str) -> tuple[str, str]:
+def probe_video(path: Path, ffprobe: str, timeout_seconds: int) -> tuple[str, str]:
     try:
         result = subprocess.run(
             [ffprobe, "-v", "error", "-protocol_whitelist", "file",
@@ -84,7 +86,7 @@ def probe_video(path: Path, ffprobe: str) -> tuple[str, str]:
              "-select_streams", "V", "-show_entries",
              "stream=codec_name:format=format_name:format_tags=major_brand",
              "-of", "json", "-i", str(path)],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ApiError(503, "service_unavailable", "视频探测服务暂不可用。") from error
@@ -120,9 +122,10 @@ def probe_video(path: Path, ffprobe: str) -> tuple[str, str]:
 
 
 def register_asset(
-    file: UploadFile, purpose: Purpose, owner: str, data_dir: Path, ffprobe: str,
+    file: UploadFile, purpose: Purpose, owner: str, settings: Settings,
 ) -> Asset:
     asset_id = uuid4().hex
+    data_dir = settings.data_dir
     media_dir = data_dir / "assets"
     media_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=media_dir) as staging:
@@ -137,10 +140,11 @@ def register_asset(
         if size == 0:
             raise invalid_request()
 
-        container, codec = probe_video(staged, ffprobe)
+        container, codec = probe_video(staged, settings.ffprobe, settings.probe_timeout_seconds)
         filename = f"{asset_id}.{container}"
         final = media_dir / filename
-        expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        expiry = datetime.now(timezone.utc) + timedelta(hours=settings.asset_retention_hours)
+        expires_at = expiry.isoformat().replace("+00:00", "Z")
         with open_database(data_dir) as db:
             staged.replace(final)
             try:

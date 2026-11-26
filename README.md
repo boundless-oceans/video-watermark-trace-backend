@@ -35,6 +35,19 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 
 两个凭证在进程启动时读取；未设置时只能使用匿名的健康检查。完整契约在仓库根目录，运行中的 `/openapi.json` 反映当前已实现的接口。原型把结构化 HTTP 日志写到标准错误，每条包含请求 ID、路由、耗时和 HTTP 状态，不记录请求头或正文。
 
+## 后端运行配置
+
+启动时读取后端目录的 [`config.yml`](config.yml)。非默认配置文件可通过 `VWT_CONFIG` 指定。配置更新后重启服务，已登记素材的到期时间仍采用登记时写入的值。
+
+| 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
+| `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
+| `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
+| `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
+
+`VWT_DATA_DIR` 和 `VWT_FFPROBE` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+
 ## 本机联调约定
 
 Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/api/v1` 原样转发到 FastAPI 的 `http://127.0.0.1:8000`，保留 `Authorization` 和 `Idempotency-Key` 请求头，原样返回 `Location` 和 `Content-Disposition` 响应头。浏览器继续请求相对路径，例如 `/api/v1/me`。两个服务都绑定本机回环地址。 [Vite 开发代理](https://vite.dev/config/server-options.html#server-proxy)
@@ -50,7 +63,7 @@ Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/ap
 
 ## 上传和任务
 
-`POST /api/v1/assets` 接收一份 `file` 和 `purpose`（`source` 或 `sample`）。上传通过后将视频和 SQLite 素材索引保存在后端的 `data/`，可用 `VWT_DATA_DIR` 指定其他目录。返回的 `expires_at` 是登记后 24 小时到期的 UTC 时间。当前原型需要手动清理演示素材，自动清理会随任务生命周期一起接入。
+`POST /api/v1/assets` 接收一份 `file` 和 `purpose`（`source` 或 `sample`）。上传通过后将视频和 SQLite 素材索引保存在配置的数据目录。返回的 `expires_at` 是登记时间加上配置的保留时长，使用 UTC。当前原型需要手动清理演示素材，自动清理会随任务生命周期一起接入。
 
 Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda env update -f environment.yml` 同步依赖。使用其他 Python 环境时，将 `ffprobe` 放入 `PATH`，或将 `VWT_FFPROBE` 设置为其可执行文件路径。
 

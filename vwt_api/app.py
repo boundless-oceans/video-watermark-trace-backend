@@ -5,7 +5,6 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated, Literal
@@ -21,6 +20,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
 from .assets import Asset, invalid_request, parse_upload, register_asset
+from .config import load_settings
 from .errors import ApiError
 from .jobs import AcceptedJob, JobInput, QueuedJob, get_job, submit_job
 
@@ -77,10 +77,9 @@ def local_accounts() -> dict[bytes, Account]:
 
 
 def create_app() -> FastAPI:
+    settings = load_settings()
     accounts = local_accounts()
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
-    data_dir = Path(os.environ.get("VWT_DATA_DIR", "data")).resolve()
-    ffprobe = os.environ.get("VWT_FFPROBE", "ffprobe")
 
     async def authenticated_account(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -184,7 +183,7 @@ def create_app() -> FastAPI:
             permission = "watermark:embed" if purpose == "source" else "watermark:extract"
             if permission not in account.permissions:
                 raise ApiError(403, "forbidden", "当前账号没有上传该类素材的权限。")
-            return await run_in_threadpool(register_asset, file, purpose, account.account_id, data_dir, ffprobe)
+            return await run_in_threadpool(register_asset, file, purpose, account.account_id, settings)
         finally:
             await form.close()
 
@@ -202,7 +201,7 @@ def create_app() -> FastAPI:
         permission = "watermark:embed" if payload.type == "embed" else "watermark:extract"
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
-        job = await run_in_threadpool(submit_job, data_dir, account.account_id, key, payload)
+        job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload)
         request.state.job_id = job.job_id
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job
@@ -211,7 +210,7 @@ def create_app() -> FastAPI:
     async def read_job(
         job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
     ) -> QueuedJob:
-        job = await run_in_threadpool(get_job, data_dir, account.account_id, job_id)
+        job = await run_in_threadpool(get_job, settings.data_dir, account.account_id, job_id)
         permission = "watermark:embed" if job.type == "embed" else "watermark:extract"
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")

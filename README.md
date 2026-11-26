@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型支持健康检查、账号权限查询、素材上传和任务受理及查询。任务执行、完整业务审计和水印处理随后接入。
+[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前原型支持健康检查、账号权限查询、素材上传和任务受理及查询。任务执行、完整业务审计和水印处理随后接入。
 
 ## 启动后端原型
 
@@ -33,7 +33,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 & $vwtPython -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-两个凭证在进程启动时读取；未设置时只能使用匿名的健康检查。完整契约在仓库根目录，运行中的 `/openapi.json` 反映当前已实现的接口。原型把结构化 HTTP 日志写到标准错误，每条包含请求 ID、路由、耗时和 HTTP 状态，不记录请求头或正文。
+两个凭证在进程启动时读取；未设置时只能使用匿名的健康检查。完整契约在 `docs/openapi.json`，运行中的 `/openapi.json` 反映当前已实现的接口。原型把结构化 HTTP 日志写到标准错误，每条包含请求 ID、路由、耗时和 HTTP 状态，不记录请求头或正文。
 
 ## 后端运行配置
 

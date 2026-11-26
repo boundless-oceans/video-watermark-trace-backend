@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from secrets import compare_digest
 from time import perf_counter
@@ -20,6 +21,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import FileResponse, JSONResponse
 
 from .assets import Asset, invalid_request, parse_upload, register_asset
+from .audit import AccessEvent, initialize_audit, record_access
 from .config import load_settings
 from .errors import ApiError
 from .exports import Permission, TraceRecord, get_artifact, get_trace
@@ -54,6 +56,11 @@ request_logger.setLevel(logging.INFO)
 request_logger.propagate = False
 request_logger.addHandler(logging.StreamHandler())
 
+AUDITED_OPERATIONS: dict[str, tuple[AccessEvent, str]] = {
+    "downloadArtifact": ("artifact_download_requested", "artifact_id"),
+    "getTrace": ("trace_lookup", "trace_id"),
+}
+
 
 def local_accounts() -> dict[bytes, Account]:
     accounts: dict[bytes, Account] = {}
@@ -81,9 +88,11 @@ def create_app() -> FastAPI:
     settings = load_settings()
     accounts = local_accounts()
     initialize_jobs(settings.data_dir)
+    initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
 
     async def authenticated_account(
+        request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> Account:
         if credentials is not None:
@@ -93,6 +102,7 @@ def create_app() -> FastAPI:
                 if compare_digest(supplied, token):
                     account = candidate
             if account is not None:
+                request.state.account_id = account.account_id
                 return account
         raise Unauthorized
 
@@ -128,8 +138,22 @@ def create_app() -> FastAPI:
             return response
         finally:
             route = request.scope.get("route")
-            level = logging.ERROR if status_code >= 500 else logging.INFO
-            request_logger.log(level, "%s", json.dumps({
+            audit_failed = False
+            error_code = getattr(request.state, "error_code", None)
+            audited = AUDITED_OPERATIONS.get(getattr(route, "operation_id", ""))
+            if audited is not None and request.method == "GET":
+                event_type, parameter = audited
+                try:
+                    await run_in_threadpool(
+                        record_access, settings.data_dir, event_type=event_type, request_id=request_id,
+                        account_id=getattr(request.state, "account_id", None),
+                        resource_id=request.path_params[parameter], status_code=status_code, error_code=error_code,
+                    )
+                except (OSError, sqlite3.Error):
+                    audit_failed = True
+
+            level = logging.ERROR if status_code >= 500 or audit_failed else logging.INFO
+            log_entry = {
                 "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "level": logging.getLevelName(level),
                 "component": "http",
@@ -139,8 +163,11 @@ def create_app() -> FastAPI:
                 "route": getattr(route, "path", None),
                 "status_code": status_code,
                 "duration_ms": round((perf_counter() - started) * 1000, 2),
-                "error_code": getattr(request.state, "error_code", None),
-            }))
+                "error_code": error_code,
+            }
+            if audit_failed:
+                log_entry["audit_write_failed"] = True
+            request_logger.log(level, "%s", json.dumps(log_entry))
 
     @app.get("/api/v1/health", operation_id="getHealth")
     async def get_health() -> Health:

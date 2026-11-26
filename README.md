@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型提供 `/api/v1/health` 和 `/api/v1/me`，用于验证连接和账号权限。文件上传、后台任务、审计和实际水印处理待接入。
+[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型支持健康检查、账号权限查询及素材上传。后台任务、完整业务审计和水印处理随后接入。
 
 ## 启动后端原型
 
@@ -49,6 +49,10 @@ Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/ap
 `GET /api/v1/health` 可匿名访问。`GET /api/v1/me` 返回当前账号及权限。凭证缺失或无效时返回 `401 / unauthorized`。缺少操作权限时返回 `403 / forbidden`。对不存在、已失效或超出访问范围的资源统一按资源类型返回 `404`，错误码为 `asset_not_found`、`job_not_found`、`artifact_not_found` 或 `trace_not_found`。错误正文统一使用 `{"error":{"code":"...","message":"..."}}`。
 
 ## 上传和任务
+
+`POST /api/v1/assets` 接收一份 `file` 和 `purpose`（`source` 或 `sample`）。上传通过后将视频和 SQLite 素材索引保存在后端的 `data/`，可用 `VWT_DATA_DIR` 指定其他目录。返回的 `expires_at` 是登记后 24 小时到期的 UTC 时间。当前原型需要手动清理演示素材，自动清理会随任务生命周期一起接入。
+
+Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda env update -f environment.yml` 同步依赖。使用其他 Python 环境时，将 `ffprobe` 放入 `PATH`，或将 `VWT_FFPROBE` 设置为其可执行文件路径。
 
 - 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
 - 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)

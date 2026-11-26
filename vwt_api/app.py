@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated, Literal
@@ -13,8 +14,12 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import JSONResponse
+
+from .assets import Asset, AssetError, invalid_request, parse_upload, register_asset
 
 
 class Health(BaseModel):
@@ -71,6 +76,8 @@ def local_accounts() -> dict[bytes, Account]:
 def create_app() -> FastAPI:
     accounts = local_accounts()
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
+    data_dir = Path(os.environ.get("VWT_DATA_DIR", "data")).resolve()
+    ffprobe = os.environ.get("VWT_FFPROBE", "ffprobe")
 
     async def authenticated_account(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -92,6 +99,14 @@ def create_app() -> FastAPI:
             UnauthorizedError(error=UnauthorizedDetail()).model_dump(),
             status_code=401,
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    @app.exception_handler(AssetError)
+    async def handle_asset_error(request: Request, error: AssetError) -> JSONResponse:
+        request.state.error_code = error.code
+        return JSONResponse(
+            {"error": {"code": error.code, "message": str(error)}},
+            status_code=error.status,
         )
 
     @app.middleware("http")
@@ -135,5 +150,34 @@ def create_app() -> FastAPI:
     )
     async def get_me(account: Annotated[Account, Depends(authenticated_account)]) -> Account:
         return account
+
+    @app.post(
+        "/api/v1/assets",
+        operation_id="uploadAsset",
+        status_code=201,
+        openapi_extra={
+            "requestBody": {"required": True, "content": {"multipart/form-data": {
+                "schema": {"type": "object", "required": ["file", "purpose"], "properties": {
+                    "file": {"type": "string", "format": "binary"},
+                    "purpose": {"type": "string", "enum": ["source", "sample"]},
+                }},
+            }}},
+        },
+    )
+    async def upload_asset(
+        request: Request, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> Asset:
+        form = await parse_upload(request)
+        try:
+            purpose = form.get("purpose")
+            file = form.get("file")
+            if len(form.multi_items()) != 2 or purpose not in ("source", "sample") or not isinstance(file, UploadFile):
+                raise invalid_request()
+            permission = "watermark:embed" if purpose == "source" else "watermark:extract"
+            if permission not in account.permissions:
+                raise AssetError(403, "forbidden", "当前账号没有上传该类素材的权限。")
+            return await run_in_threadpool(register_asset, file, purpose, account.account_id, data_dir, ffprobe)
+        finally:
+            await form.close()
 
     return app

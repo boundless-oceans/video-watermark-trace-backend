@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from .media import ffmpeg_process, frame_decoder, probe_video
-from .payload import COPIES, TRACE_BYTES, WORD_BITS, checked_word
+from .payload import COPIES, WORD_BITS, decode_checked_word
 from .result import ExtractResult, TraceMatch
 from .videoseal import frame_batches, load_model
 
@@ -36,8 +36,8 @@ def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
     bits = copies.mean(dim=0) > 0
     digits = "".join(str(bit) for bit in bits.to(torch.uint8).tolist())
     word = int(digits, 2).to_bytes(WORD_BITS // 8, "big")
-    identifier = word[:TRACE_BYTES]
-    if checked_word(identifier) == word:
+    identifier = decode_checked_word(word)
+    if identifier is not None:
         return identifier.hex(), False
 
     # This heuristic only marks a window for review. It never validates a candidate.

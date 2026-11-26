@@ -13,3 +13,10 @@ def checked_word(identifier: bytes) -> bytes:
         raise ValueError("The experimental trace identifier must be 4 bytes.")
     # The checksum detects accidental decode errors. It does not authenticate an export.
     return identifier + hashlib.blake2s(identifier, digest_size=CHECKSUM_BYTES).digest()
+
+
+def decode_checked_word(word: bytes) -> bytes | None:
+    if len(word) != TRACE_BYTES + CHECKSUM_BYTES:
+        return None
+    identifier = word[:TRACE_BYTES]
+    return identifier if checked_word(identifier) == word else None

@@ -145,3 +145,14 @@ FROM audit_events
 ORDER BY audit_id DESC
 LIMIT 20;
 ```
+
+## 后端回归测试
+
+在后端仓库用 Python 3.10 运行以下命令。测试使用临时 SQLite 和模拟文件，覆盖权限、访问审计、任务重试、旧表迁移、到期清理和水印编号载荷校验。
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions 会在向 `main` 推送和发起或更新 PR 时运行同一组 Windows 测试。真实视频推理、转码和水印回读继续按本地加水印和提取的步骤验证。

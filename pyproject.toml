@@ -12,6 +12,7 @@ watermark = ["torch>=2.7,<3"]
 
 [project.scripts]
 vwt-embed = "vwt_watermark.cli:main"
+vwt-extract = "vwt_watermark.cli:extract_main"
 
 [tool.setuptools]
 packages = ["vwt_watermark"]

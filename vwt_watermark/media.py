@@ -12,6 +12,7 @@ from tempfile import TemporaryFile
 
 @dataclass(frozen=True)
 class VideoInfo:
+    codec: str
     width: int
     height: int
     fps: Fraction
@@ -33,12 +34,12 @@ def probe_video(path: Path, ffprobe: str) -> VideoInfo:
         stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
     )
     if result.returncode:
-        raise ValueError("Cannot probe the input video. Select an MP4, MOV or MKV file.")
+        raise ValueError("Cannot probe the input video. Select an MP4, MOV, MKV or WebM file.")
     streams = json.loads(result.stdout)["streams"]
     video = next((stream for stream in streams if stream.get("codec_type") == "video"
                   and not stream.get("disposition", {}).get("attached_pic")), None)
-    if video is None or video["codec_name"] not in {"h264", "hevc"}:
-        raise ValueError("The primary video stream must use H.264 or H.265.")
+    if video is None:
+        raise ValueError("The input has no video stream.")
 
     width, height = video["width"], video["height"]
     if width <= 0 or height <= 0:
@@ -61,11 +62,13 @@ def probe_video(path: Path, ffprobe: str) -> VideoInfo:
         raise ValueError("Could not determine the input video frame rate.")
 
     audio_codecs = tuple(stream["codec_name"] for stream in streams if stream["codec_type"] == "audio")
-    return VideoInfo(width + width % 2, height + height % 2, fps, sar, audio_codecs)
+    return VideoInfo(video["codec_name"], width + width % 2, height + height % 2, fps, sar, audio_codecs)
 
 
 @contextmanager
-def ffmpeg_process(command: list[str], directory: Path, *, decode: bool) -> Iterator[subprocess.Popen]:
+def ffmpeg_process(
+    command: list[str], directory: Path | None = None, *, decode: bool,
+) -> Iterator[subprocess.Popen]:
     # Use a file for errors so an FFmpeg child cannot block on a full error pipe.
     with TemporaryFile() as errors, subprocess.Popen(
         command, cwd=directory, stderr=errors,
@@ -92,14 +95,11 @@ def ffmpeg_process(command: list[str], directory: Path, *, decode: bool) -> Iter
                 process.wait()
 
 
-def frame_decoder(ffmpeg: str, source: Path, video: VideoInfo, overlay: str) -> list[str]:
-    filters = [f"fps=fps={video.fps}:start_time=0", f"scale={video.width}:{video.height}"]
-    if overlay:
-        filters.append(overlay)
+def frame_decoder(ffmpeg: str, source: Path, filters: list[str]) -> list[str]:
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm",
             "-i", str(source), "-map", "0:V:0", "-vf", ",".join(filters),
-            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+            "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
 
 
 def video_encoder(ffmpeg: str, source: Path, output: Path, video: VideoInfo) -> list[str]:

@@ -1,0 +1,92 @@
+"""Read candidate trace identifiers from a video with a local VideoSeal model."""
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Literal, TypedDict
+
+import torch
+
+from .media import ffmpeg_process, frame_decoder, probe_video
+from .payload import COPIES, TRACE_BYTES, WORD_BITS, checked_word
+from .videoseal import frame_batches, load_model
+
+SAMPLE_FPS = 8
+WINDOW_SECONDS = 2
+REPEAT_AGREEMENT_FOR_REVIEW = 0.8
+
+
+class TraceMatch(TypedDict):
+    trace_id: str
+    start_ms: int | None
+    end_ms: int | None
+
+
+class ExtractResult(TypedDict):
+    decode_status: Literal["candidate_found", "not_detected", "inconclusive"]
+    matches: list[TraceMatch]
+
+
+def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iterator[torch.Tensor]:
+    """Produce half-overlapping windows, including a short sample or a final partial window."""
+    hop = max(1, window_size // 2)
+    buffer = torch.empty((0, COPIES * WORD_BITS))
+    unseen_scores = False
+    for batch in batches:
+        buffer = torch.cat((buffer, batch))
+        unseen_scores = True
+        while len(buffer) >= window_size:
+            yield buffer[:window_size]
+            unseen_scores = len(buffer) > window_size
+            buffer = buffer[hop:]
+    if unseen_scores:
+        yield buffer
+
+
+def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
+    copies = scores.mean(dim=0).reshape(COPIES, WORD_BITS)
+    bits = copies.mean(dim=0) > 0
+    digits = "".join(str(bit) for bit in bits.to(torch.uint8).tolist())
+    word = int(digits, 2).to_bytes(WORD_BITS // 8, "big")
+    identifier = word[:TRACE_BYTES]
+    if checked_word(identifier) == word:
+        return identifier.hex(), False
+
+    # This heuristic only marks a window for review. It never validates a candidate.
+    agreement = ((copies > 0) == bits).float().mean().item()
+    return None, agreement >= REPEAT_AGREEMENT_FOR_REVIEW
+
+
+def extract_video(source: Path, checkpoint: Path, *, ffmpeg: str, ffprobe: str) -> ExtractResult:
+    source = source.resolve(strict=True)
+    if not source.is_file():
+        raise ValueError("The input must be a video file.")
+    video = probe_video(source, ffprobe)
+    model = load_model(checkpoint)
+
+    # Select actual frames by timestamp without duplicating frames at lower or variable rates.
+    sample_interval = 1 / SAMPLE_FPS
+    selection = rf"select=isnan(prev_selected_t)+gte(t-prev_selected_t+0.000001\,{sample_interval})"
+    decoder = frame_decoder(ffmpeg, source, [selection, f"scale={video.width}:{video.height}"])
+    window_size = max(1, round(min(video.fps, SAMPLE_FPS) * WINDOW_SECONDS))
+    matches: dict[str, TraceMatch] = {}
+    needs_review = False
+    saw_frames = False
+    with ffmpeg_process(decoder, decode=True) as reader, torch.inference_mode():
+        assert reader.stdout is not None
+        frames = frame_batches(reader.stdout, video, model.chunk_size)
+        # This checkpoint returns 256 message scores and an unused mask channel.
+        predictions = (model.detect(batch, True).reshape(len(batch), 1 + COPIES * WORD_BITS, -1)
+                       for batch in frames)
+        scores = (pred[:, 1:].mean(dim=2) for pred in predictions)
+        for window in detection_windows(scores, window_size):
+            saw_frames = True
+            trace_id, review_window = read_window(window)
+            if trace_id is not None:
+                matches[trace_id] = {"trace_id": trace_id, "start_ms": None, "end_ms": None}
+            needs_review |= review_window
+
+    if not saw_frames:
+        raise ValueError("The input produced no video frames.")
+    if matches:
+        return {"decode_status": "candidate_found", "matches": list(matches.values())}
+    return {"decode_status": "inconclusive" if needs_review else "not_detected", "matches": []}

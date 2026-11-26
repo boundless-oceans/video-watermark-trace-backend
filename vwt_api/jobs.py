@@ -1,16 +1,25 @@
-"""Persist accepted video processing jobs and serve their queued status."""
+"""Persist video processing jobs, their state transitions and results."""
 
+import json
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from secrets import token_hex
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from vwt_watermark.payload import TRACE_BYTES
+from vwt_watermark.result import ExtractResult
 
 from .errors import ApiError
+from .exports import CREATE_EXPORTS, EmbedResult, Permission, export_path, register_export
 from .storage import open_database
 
 JobType = Literal["embed", "extract"]
+JobStatus = Literal["queued", "running", "succeeded", "failed"]
 
 
 class EmbedInput(BaseModel):
@@ -33,14 +42,57 @@ JobInput = EmbedInput | ExtractInput
 
 class AcceptedJob(BaseModel):
     job_id: str
-    status: Literal["queued"]
+    status: JobStatus
 
 
-class QueuedJob(AcceptedJob):
+class JobState(AcceptedJob):
     type: JobType
-    progress: None = None
+    progress: int | None = None
+
+
+class InProgressJob(JobState):
+    status: Literal["queued", "running"]
     result: None = None
     error: None = None
+
+
+class JobError(BaseModel):
+    code: str
+    message: str
+
+
+class FailedJob(JobState):
+    status: Literal["failed"] = "failed"
+    result: None = None
+    error: JobError
+
+
+class SucceededJob(JobState):
+    status: Literal["succeeded"] = "succeeded"
+    progress: Literal[100] = 100
+    error: None = None
+
+
+class SucceededExtractJob(SucceededJob):
+    type: Literal["extract"] = "extract"
+    result: ExtractResult
+
+
+class SucceededEmbedJob(SucceededJob):
+    type: Literal["embed"] = "embed"
+    result: EmbedResult
+
+
+Job = InProgressJob | FailedJob | SucceededExtractJob | SucceededEmbedJob
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    job_id: str
+    type: JobType
+    source: Path | None
+    trace_id: str | None
+    visible_watermark: bool
 
 
 CREATE_JOBS = """
@@ -53,15 +105,62 @@ CREATE_JOBS = """
         visible_watermark INTEGER NOT NULL,
         status TEXT NOT NULL,
         submitted_at TEXT NOT NULL,
+        result_json TEXT,
+        error_json TEXT,
+        permissions_json TEXT,
         UNIQUE (account_id, idempotency_key)
     )
 """
 
 
-def submit_job(data_dir: Path, owner: str, key: str, request: EmbedInput | ExtractInput) -> AcceptedJob:
+def initialize_jobs(data_dir: Path) -> None:
+    with open_database(data_dir) as db, db:
+        # API and worker may open a pre-existing database at the same time.
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(CREATE_JOBS)
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "result_json" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN result_json TEXT")
+        if "error_json" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN error_json TEXT")
+        if "permissions_json" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN permissions_json TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, submitted_at, job_id)")
+        db.execute(CREATE_EXPORTS)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS trace_reservations (
+                job_id TEXT PRIMARY KEY NOT NULL,
+                trace_id TEXT NOT NULL UNIQUE,
+                reserved_at TEXT NOT NULL
+            )
+        """)
+        unreserved = db.execute(
+            """SELECT j.job_id FROM jobs AS j LEFT JOIN trace_reservations AS r ON r.job_id = j.job_id
+               WHERE j.type = 'embed' AND j.status = 'queued' AND r.job_id IS NULL""",
+        ).fetchall()
+        for job in unreserved:
+            reserve_trace_id(db, job["job_id"])
+
+
+def reserve_trace_id(db: sqlite3.Connection, job_id: str) -> None:
+    """Reserve an ID compatible with the current watermark payload in the caller's transaction."""
+    reserved_at = datetime.now(timezone.utc).isoformat()
+    for _ in range(8):
+        inserted = db.execute(
+            """INSERT INTO trace_reservations (job_id, trace_id, reserved_at) VALUES (?, ?, ?)
+               ON CONFLICT(trace_id) DO NOTHING""",
+            (job_id, token_hex(TRACE_BYTES), reserved_at),
+        ).rowcount
+        if inserted:
+            return
+    raise RuntimeError("Could not reserve a unique watermark identifier.")
+
+
+def submit_job(
+    data_dir: Path, owner: str, key: str, request: JobInput, *, permissions: Sequence[Permission] | None = None,
+) -> AcceptedJob:
     visible = request.visible_watermark if isinstance(request, EmbedInput) else False
     with open_database(data_dir) as db, db:
-        db.execute(CREATE_JOBS)
         # Serialize the lookup and insert across concurrent requests and processes.
         db.execute("BEGIN IMMEDIATE")
         existing = db.execute(
@@ -94,20 +193,85 @@ def submit_job(data_dir: Path, owner: str, key: str, request: EmbedInput | Extra
         job_id = uuid4().hex
         db.execute(
             """INSERT INTO jobs (job_id, account_id, idempotency_key, type, asset_id,
-                                 visible_watermark, status, submitted_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)""",
-            (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat()),
+                                 visible_watermark, status, submitted_at, permissions_json)
+               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+            (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat(),
+             json.dumps(list(permissions)) if permissions is not None else None),
         )
+        if isinstance(request, EmbedInput):
+            reserve_trace_id(db, job_id)
         return AcceptedJob(job_id=job_id, status="queued")
 
 
-def get_job(data_dir: Path, owner: str, job_id: str) -> QueuedJob:
+def get_job(data_dir: Path, owner: str, job_id: str) -> Job:
     with open_database(data_dir) as db:
-        db.execute(CREATE_JOBS)
         row = db.execute(
-            "SELECT job_id, type, status FROM jobs WHERE job_id = ? AND account_id = ?",
+            """SELECT type, status, result_json, error_json FROM jobs WHERE job_id = ? AND account_id = ?""",
             (job_id, owner),
         ).fetchone()
     if row is None:
         raise ApiError(404, "job_not_found", "找不到可访问的任务。")
-    return QueuedJob(job_id=row["job_id"], type=row["type"], status=row["status"])
+    if row["status"] == "succeeded":
+        if row["type"] == "embed":
+            return SucceededEmbedJob(job_id=job_id, result=EmbedResult.model_validate_json(row["result_json"]))
+        return SucceededExtractJob(job_id=job_id, result=json.loads(row["result_json"]))
+    if row["status"] == "failed":
+        return FailedJob(job_id=job_id, type=row["type"], error=JobError.model_validate_json(row["error_json"]))
+    return InProgressJob(job_id=job_id, type=row["type"], status=row["status"])
+
+
+def requeue_interrupted_jobs(data_dir: Path) -> int:
+    """Called while holding the exclusive worker lock."""
+    with open_database(data_dir) as db, db:
+        return db.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'").rowcount
+
+
+def claim_job(data_dir: Path) -> ClaimedJob | None:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        job = db.execute(
+            """SELECT j.job_id, j.type, j.visible_watermark, a.filename, r.trace_id FROM jobs AS j
+               LEFT JOIN assets AS a ON j.asset_id = a.asset_id AND j.account_id = a.account_id
+                   AND a.purpose = CASE j.type WHEN 'embed' THEN 'source' ELSE 'sample' END
+               LEFT JOIN trace_reservations AS r ON r.job_id = j.job_id
+               WHERE j.status = 'queued'
+               ORDER BY j.submitted_at, j.job_id LIMIT 1""",
+        ).fetchone()
+        if job is None:
+            return None
+        db.execute("UPDATE jobs SET status = 'running' WHERE job_id = ?", (job["job_id"],))
+        source = data_dir / "assets" / job["filename"] if job["filename"] else None
+        return ClaimedJob(
+            job_id=job["job_id"], type=job["type"], source=source, trace_id=job["trace_id"],
+            visible_watermark=bool(job["visible_watermark"]),
+        )
+
+
+def store_job_outcome(db: sqlite3.Connection, job: ClaimedJob, outcome: ExtractResult | EmbedResult | JobError) -> JobStatus:
+    status: JobStatus
+    if isinstance(outcome, JobError):
+        status, result_json, error_json = "failed", None, outcome.model_dump_json()
+    else:
+        result_json = outcome.model_dump_json() if isinstance(outcome, EmbedResult) else json.dumps(outcome)
+        status, error_json = "succeeded", None
+    updated = db.execute(
+        """UPDATE jobs SET status = ?, result_json = ?, error_json = ?
+           WHERE job_id = ? AND type = ? AND status = 'running'""",
+        (status, result_json, error_json, job.job_id, job.type),
+    ).rowcount
+    if updated != 1:
+        raise RuntimeError("Job is no longer running.")
+    return status
+
+
+def finish_job(data_dir: Path, job: ClaimedJob, outcome: ExtractResult | JobError) -> JobStatus:
+    with open_database(data_dir) as db, db:
+        return store_job_outcome(db, job, outcome)
+
+
+def finish_export(data_dir: Path, job: ClaimedJob, retention_hours: int) -> JobStatus:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not export_path(data_dir, job.job_id).is_file():
+            raise RuntimeError("Verified export file is missing.")
+        return store_job_outcome(db, job, register_export(db, job.job_id, retention_hours))

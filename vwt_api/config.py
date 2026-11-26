@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
 
@@ -16,9 +16,13 @@ class Settings(BaseModel):
     )
 
     data_dir: Path = Path("data")
+    ffmpeg: Annotated[str, Field(strict=True, min_length=1)] = "ffmpeg"
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+    artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+    videoseal_model: Path | None = None
+    visible_watermark_text: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)] = "授权调阅"
 
     @field_validator("data_dir")
     @classmethod
@@ -38,7 +42,10 @@ def load_settings() -> Settings:
     if not isinstance(values, dict):
         raise ValueError(f"Configuration {path} must be a YAML mapping")
 
-    for key, variable in (("data_dir", "VWT_DATA_DIR"), ("ffprobe", "VWT_FFPROBE")):
+    for key, variable in (
+        ("data_dir", "VWT_DATA_DIR"), ("ffmpeg", "VWT_FFMPEG"), ("ffprobe", "VWT_FFPROBE"),
+        ("videoseal_model", "VWT_VIDEOSEAL_MODEL"),
+    ):
         if variable in os.environ:
             values[key] = os.environ[variable]
 

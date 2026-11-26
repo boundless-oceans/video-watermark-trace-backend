@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。目前 API 支持健康检查、账号权限查询、素材上传和任务受理及查询。水印嵌入和提取可通过独立命令运行，任务执行与业务审计随后接入。
+[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
 
 ## 启动后端原型
 
@@ -37,16 +37,20 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 
 ## 后端运行配置
 
-启动时读取后端目录的 [`config.yml`](config.yml)。非默认配置文件可通过 `VWT_CONFIG` 指定。配置更新后重启服务，已登记素材的到期时间仍采用登记时写入的值。
+启动时读取后端目录的 [`config.yml`](config.yml)。非默认配置文件可通过 `VWT_CONFIG` 指定。配置更新后重启服务。素材和成品的到期时间在各自登记时写入。
 
 | 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
+| `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
+| `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
+| `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
+| `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
 
-`VWT_DATA_DIR` 和 `VWT_FFPROBE` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+`VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
 
 ## 本地加水印和提取
 
@@ -69,12 +73,27 @@ vwt-embed 'input.mp4' --output 'visible.mp4' --trace-id 3b83de6b --visible-text 
 vwt-extract 'export.mp4' --json
 ```
 
-- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 接受八位十六进制测试编号。当前载荷用于验证嵌入和解码，有效编号仍需后续的签发、登记和审计才能关联导出记录。
+- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 接受八位十六进制测试编号。通过 API 提交的导出任务由服务端预留编号，成品通过水印回读校验后才登记供查档。
 - 每次导出都嵌入隐形水印。`--visible-text` 可再叠加一段文字。Windows 优先使用系统微软雅黑，也可以用 `--font-file` 指定包含所需字符的字体。
 - 导出支持 MP4、MOV、MKV 中的 H.264/H.265 视频，输出固定帧率的 H.264 MP4。原 AAC 音轨直接复制，其他音轨转为 AAC。保留原片，输出路径的父目录须已存在，已有文件不可覆盖。加上 `--json` 时成功结果包含 `output` 和 `trace_id`。
 - 提取只需待查文件和本地模型，支持 FFmpeg 可解码的 MP4、MOV、MKV 和 WebM。加上 `--json` 时返回 `decode_status` 和 `matches`。匹配项包含候选编号，当前片段起止字段返回 `null`。
 - 提取每秒最多抽取约 8 帧，在约两秒一组的重叠窗口内合并四份重复载荷。校验通过返回 `candidate_found`。重复读数达到原型一致性阈值但校验未通过时返回 `inconclusive`。其余情况返回 `not_detected`。阈值来自小规模合成样本，检测效果仍需用实际视频验证。
 - 两个命令正常完成都返回 `0`。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
+
+## 启动水印任务执行器
+
+先按上文安装水印依赖并取得模型，再用另一个 PowerShell 终端在后端仓库启动执行器。API 和执行器需使用同一个 `data_dir`。如果 API 终端设置了 `VWT_CONFIG` 或 `VWT_DATA_DIR`，在执行器终端也设置相同值。
+
+```powershell
+conda activate vwt
+$env:VWT_VIDEOSEAL_MODEL = (Resolve-Path 'test-media/models/y_256b_img.jit').Path
+python -m vwt_api.worker
+```
+
+也可以在 `config.yml` 的 `videoseal_model` 指定已下载的模型。执行器在启动时加载模型一次，按排队顺序处理 `embed` 和 `extract`。`python -m vwt_api.worker --once` 处理至多一条待办任务后退出，适合本机检查。每个数据目录运行一个执行器，重启后会重新领取中断的任务。处理状态与耗时以 JSON 日志输出到标准错误。
+
+- 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
+- 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
 
 ## 本机联调约定
 
@@ -91,18 +110,49 @@ Vite 开发页面使用 `http://127.0.0.1:5173`。配置 `server.proxy` 将 `/ap
 
 ## 上传和任务
 
-`POST /api/v1/assets` 接收一份 `file` 和 `purpose`（`source` 或 `sample`）。上传通过后将视频和 SQLite 素材索引保存在配置的数据目录。返回的 `expires_at` 是登记时间加上配置的保留时长，使用 UTC。当前原型需要手动清理演示素材，自动清理会随任务生命周期一起接入。
+`POST /api/v1/assets` 接收一份 `file` 和 `purpose`（`source` 或 `sample`）。上传通过后将视频和 SQLite 素材索引保存在配置的数据目录。返回的 `expires_at` 是登记时间加上配置的保留时长，使用 UTC。已受理的任务会保留所需素材，直到任务结束。
 
 Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda env update -f environment.yml` 同步依赖。使用其他 Python 环境时，将 `ffprobe` 放入 `PATH`，或将 `VWT_FFPROBE` 设置为其可执行文件路径。
 
 - 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
 - 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)
 - `POST /api/v1/jobs` 用当前账号的有效素材编号创建任务，成功返回 `202` 和 `Location`。同账号、同重试键和同参数返回原任务，键相同但参数不同时返回 `409 / idempotency_conflict`。即使素材后来过期，原请求在任务记录存在时仍可重试。
-- `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。任务记录与素材索引保存在同一个 SQLite 数据库。现阶段受理后状态为 `queued`，后续由执行器推进并填充结果。前端当前保留会话内任务列表。
+- `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。执行器将任务从 `queued` 推进至 `running`，再到 `succeeded` 或 `failed`。前端当前保留会话内任务列表。
+- `GET /api/v1/artifacts/{artifact_id}` 下载当前账号仍可用的成品，响应为 `video/mp4`。成品文件保存在 `data_dir/artifacts/`。
+- `GET /api/v1/traces/{trace_id}` 由具备 `trace:read` 权限的账号查询已登记记录。记录时间分别对应水印编号预留和成品就绪，实际写入外接设备或网络外发需要终端侧事件核对。
+
+## 到期文件清理
+
+在后端仓库使用同一套运行配置。默认命令预览待清理文件，`--apply` 在没有进行中的下载时运行。
+
+```powershell
+python -m vwt_api.cleanup
+python -m vwt_api.cleanup --apply
+```
+
+清理范围是 `data_dir` 下已登记且过期的素材和成品。排队中或正在处理的任务引用的素材会保留。命令输出文件名单，`failed` 列出无法处理的文件，可在占用解除后重试。任务、查档和审计记录继续保存在 SQLite 中。
 
 ## 日志和审计设计
 
 - **运行日志用于排查故障。** API 和视频处理进程记录结构化日志，包含 UTC 时间、级别、组件、耗时、结果和错误码。API 请求以 `request_id` 关联，后台处理和重试以 `job_id` 串联。任务记录排队、开始和结束，媒体处理记录探测、转码和水印处理失败。服务日志按配置轮转，独立命令行的日志写入标准错误，便于从标准输出单独读取 JSON 结果。
-- **业务审计用于追溯和人工复核。** 首版写入服务端 SQLite，覆盖素材登记、导出申请、水印签发、成品就绪、获准或拒绝的下载请求，以及查档操作。按事件记录 UTC 时间、已认证账号、结果、关联的业务编号和事件来源。编号签发及成品登记与对应的业务状态一同持久化，保留期限独立于成品文件。后续接入 Windows 终端组件后，按受信来源另记实际写盘、外发与阻断事件。下载请求和实际写盘的时间分别记录。
+- **业务审计用于追溯和人工复核。** SQLite 的 `export_records` 保留导出申请账号及当时权限、水印编号和成品就绪时间。`audit_events` 记录下载请求和查档的服务端访问结果，包含 UTC 时间、请求 ID、已认证账号、资源编号、HTTP 状态和错误码。未认证请求的账号字段为空。下载审计对应服务端作出响应的时点，实际写盘、外发与阻断事件由终端组件在接入后采集。
 
-日志只记录排查和复核所需的字段，避免写入 Bearer 凭证、请求正文、视频内容和原始本地路径。审计库由服务账号写入，通过授权查询；运行日志轮转与审计留存分别配置。
+日志只记录排查和复核所需的字段，避免写入 Bearer 凭证、请求正文、视频内容和原始本地路径。审计入库失败时，同一条运行日志会标记 `audit_write_failed`。目前可在有权限的机器上打开 `data_dir/assets.sqlite3` 查看记录，例如读取最近 20 条事件。
+
+```sql
+SELECT occurred_at, event_type, account_id, resource_id, outcome, status_code, request_id
+FROM audit_events
+ORDER BY audit_id DESC
+LIMIT 20;
+```
+
+## 后端回归测试
+
+在后端仓库用 Python 3.10 运行以下命令。测试使用临时 SQLite 和模拟文件，覆盖权限、访问审计、任务重试、旧表迁移、到期清理和水印编号载荷校验。
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions 会在向 `main` 推送和发起或更新 PR 时运行同一组 Windows 测试。真实视频推理、转码和水印回读继续按本地加水印和提取的步骤验证。

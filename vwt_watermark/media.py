@@ -24,14 +24,14 @@ class VideoInfo:
         return self.width * self.height * 3
 
 
-def probe_video(path: Path, ffprobe: str) -> VideoInfo:
+def probe_video(path: Path, ffprobe: str, *, timeout_seconds: int = 30) -> VideoInfo:
     result = subprocess.run(
         [ffprobe, "-v", "error", "-protocol_whitelist", "file",
          "-format_whitelist", "mov,matroska,webm", "-show_entries",
          "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_aspect_ratio"
          ":stream_disposition=attached_pic:stream_side_data=rotation",
          "-of", "json", "-i", str(path)],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
     )
     if result.returncode:
         raise ValueError("Cannot probe the input video. Select an MP4, MOV, MKV or WebM file.")

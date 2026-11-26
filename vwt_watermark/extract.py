@@ -2,28 +2,17 @@
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal, TypedDict
 
 import torch
 
 from .media import ffmpeg_process, frame_decoder, probe_video
-from .payload import COPIES, TRACE_BYTES, WORD_BITS, checked_word
+from .payload import COPIES, WORD_BITS, decode_checked_word
+from .result import ExtractResult, TraceMatch
 from .videoseal import frame_batches, load_model
 
 SAMPLE_FPS = 8
 WINDOW_SECONDS = 2
 REPEAT_AGREEMENT_FOR_REVIEW = 0.8
-
-
-class TraceMatch(TypedDict):
-    trace_id: str
-    start_ms: int | None
-    end_ms: int | None
-
-
-class ExtractResult(TypedDict):
-    decode_status: Literal["candidate_found", "not_detected", "inconclusive"]
-    matches: list[TraceMatch]
 
 
 def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iterator[torch.Tensor]:
@@ -47,8 +36,8 @@ def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
     bits = copies.mean(dim=0) > 0
     digits = "".join(str(bit) for bit in bits.to(torch.uint8).tolist())
     word = int(digits, 2).to_bytes(WORD_BITS // 8, "big")
-    identifier = word[:TRACE_BYTES]
-    if checked_word(identifier) == word:
+    identifier = decode_checked_word(word)
+    if identifier is not None:
         return identifier.hex(), False
 
     # This heuristic only marks a window for review. It never validates a candidate.
@@ -57,11 +46,17 @@ def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
 
 
 def extract_video(source: Path, checkpoint: Path, *, ffmpeg: str, ffprobe: str) -> ExtractResult:
+    return extract_video_with_model(source, load_model(checkpoint), ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def extract_video_with_model(
+    source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
+    probe_timeout_seconds: int = 30,
+) -> ExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
         raise ValueError("The input must be a video file.")
-    video = probe_video(source, ffprobe)
-    model = load_model(checkpoint)
+    video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
 
     # Select actual frames by timestamp without duplicating frames at lower or variable rates.
     sample_interval = 1 / SAMPLE_FPS

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from secrets import compare_digest
 from time import perf_counter
@@ -17,12 +18,14 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 
 from .assets import Asset, invalid_request, parse_upload, register_asset
+from .audit import AccessEvent, initialize_audit, record_access
 from .config import load_settings
 from .errors import ApiError
-from .jobs import AcceptedJob, JobInput, QueuedJob, get_job, submit_job
+from .exports import Permission, TraceRecord, get_artifact, get_trace
+from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
 
 
 class Health(BaseModel):
@@ -31,7 +34,7 @@ class Health(BaseModel):
 
 class Account(BaseModel):
     account_id: str
-    permissions: list[Literal["watermark:embed", "watermark:extract", "trace:read"]]
+    permissions: list[Permission]
 
 
 class UnauthorizedDetail(BaseModel):
@@ -52,6 +55,11 @@ request_logger = logging.getLogger("vwt.http")
 request_logger.setLevel(logging.INFO)
 request_logger.propagate = False
 request_logger.addHandler(logging.StreamHandler())
+
+AUDITED_OPERATIONS: dict[str, tuple[AccessEvent, str]] = {
+    "downloadArtifact": ("artifact_download_requested", "artifact_id"),
+    "getTrace": ("trace_lookup", "trace_id"),
+}
 
 
 def local_accounts() -> dict[bytes, Account]:
@@ -79,9 +87,12 @@ def local_accounts() -> dict[bytes, Account]:
 def create_app() -> FastAPI:
     settings = load_settings()
     accounts = local_accounts()
+    initialize_jobs(settings.data_dir)
+    initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
 
     async def authenticated_account(
+        request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> Account:
         if credentials is not None:
@@ -91,6 +102,7 @@ def create_app() -> FastAPI:
                 if compare_digest(supplied, token):
                     account = candidate
             if account is not None:
+                request.state.account_id = account.account_id
                 return account
         raise Unauthorized
 
@@ -126,8 +138,22 @@ def create_app() -> FastAPI:
             return response
         finally:
             route = request.scope.get("route")
-            level = logging.ERROR if status_code >= 500 else logging.INFO
-            request_logger.log(level, "%s", json.dumps({
+            audit_failed = False
+            error_code = getattr(request.state, "error_code", None)
+            audited = AUDITED_OPERATIONS.get(getattr(route, "operation_id", ""))
+            if audited is not None and request.method == "GET":
+                event_type, parameter = audited
+                try:
+                    await run_in_threadpool(
+                        record_access, settings.data_dir, event_type=event_type, request_id=request_id,
+                        account_id=getattr(request.state, "account_id", None),
+                        resource_id=request.path_params[parameter], status_code=status_code, error_code=error_code,
+                    )
+                except (OSError, sqlite3.Error):
+                    audit_failed = True
+
+            level = logging.ERROR if status_code >= 500 or audit_failed else logging.INFO
+            log_entry = {
                 "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "level": logging.getLevelName(level),
                 "component": "http",
@@ -137,8 +163,11 @@ def create_app() -> FastAPI:
                 "route": getattr(route, "path", None),
                 "status_code": status_code,
                 "duration_ms": round((perf_counter() - started) * 1000, 2),
-                "error_code": getattr(request.state, "error_code", None),
-            }))
+                "error_code": error_code,
+            }
+            if audit_failed:
+                log_entry["audit_write_failed"] = True
+            request_logger.log(level, "%s", json.dumps(log_entry))
 
     @app.get("/api/v1/health", operation_id="getHealth")
     async def get_health() -> Health:
@@ -201,7 +230,8 @@ def create_app() -> FastAPI:
         permission = "watermark:embed" if payload.type == "embed" else "watermark:extract"
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
-        job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload)
+        job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload,
+                                      permissions=account.permissions)
         request.state.job_id = job.job_id
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job
@@ -209,12 +239,36 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/jobs/{job_id}", operation_id="getJob")
     async def read_job(
         job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
-    ) -> QueuedJob:
+    ) -> Job:
         job = await run_in_threadpool(get_job, settings.data_dir, account.account_id, job_id)
         permission = "watermark:embed" if job.type == "embed" else "watermark:extract"
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
         request.state.job_id = job.job_id
         return job
+
+    @app.get(
+        "/api/v1/artifacts/{artifact_id}", operation_id="downloadArtifact", response_class=FileResponse,
+        responses={200: {
+            "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {"Content-Disposition": {"schema": {"type": "string"}}},
+        }},
+    )
+    async def download_artifact(
+        artifact_id: str, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> FileResponse:
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有下载成品的权限。")
+        path = await run_in_threadpool(get_artifact, settings.data_dir, account.account_id, artifact_id)
+        return FileResponse(path, media_type="video/mp4", filename="watermarked-video.mp4",
+                            headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace")
+    async def read_trace_record(
+        trace_id: str, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> TraceRecord:
+        if "trace:read" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
+        return await run_in_threadpool(get_trace, settings.data_dir, trace_id)
 
     return app

@@ -1,4 +1,8 @@
 data_dir: data
+ffmpeg: ffmpeg
 ffprobe: ffprobe
 probe_timeout_seconds: 30
 asset_retention_hours: 24
+artifact_retention_hours: 24
+videoseal_model: null
+visible_watermark_text: 授权调阅

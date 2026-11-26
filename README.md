@@ -156,3 +156,13 @@ python -m unittest discover -s tests -v
 ```
 
 GitHub Actions 会在向 `main` 推送和发起或更新 PR 时运行同一组 Windows 测试。真实视频推理、转码和水印回读继续按本地加水印和提取的步骤验证。
+
+## 导出耗时实验
+
+使用已安装的 PyTorch 和 FFmpeg，可从仓库根目录运行以下命令。将 `input.mp4` 换成一段有授权、时长已知的短视频。
+
+```powershell
+python scripts/benchmark_export.py --source 'input.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --trace-id 31f4e1bf
+```
+
+脚本分别计量纯 FFmpeg 解码和编码、完整嵌入与编码、模型嵌入调用。各组件在流水线中会重叠运行，这些计时不能直接相加或相减。它会把短成品用流复制接成长文件，再对同一成品比较完整回读与片头、中段、片尾抽检，并用无水印成品做对照。默认在 `test-media/export-performance/` 下生成视频和 `results.json`。重复片段用于比较耗时，实际连续长录像的效果需另测。

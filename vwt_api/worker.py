@@ -64,6 +64,7 @@ def log_event(event: str, *, level: str = "INFO", **details: str | int | None) -
 
 def prepare_export(
     job: ClaimedJob, settings: Settings, model: "torch.jit.ScriptModule", *, ffmpeg: str, ffprobe: str,
+    cuda_model: "torch.jit.ScriptModule | None" = None,
 ) -> JobError | None:
     from vwt_watermark.embed import embed_video_with_model
     from vwt_watermark.extract import extract_video_with_model
@@ -81,8 +82,9 @@ def prepare_export(
     verified = False
     try:
         embed_video_with_model(
-            job.source, output, bytes.fromhex(job.trace_id), model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-            visible_text=visible, probe_timeout_seconds=settings.probe_timeout_seconds,
+            job.source, output, bytes.fromhex(job.trace_id), model if cuda_model is None else cuda_model,
+            ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
+            probe_timeout_seconds=settings.probe_timeout_seconds, use_cuda=cuda_model is not None,
         )
         readback = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
                                             probe_timeout_seconds=settings.probe_timeout_seconds)
@@ -93,6 +95,28 @@ def prepare_export(
     finally:
         if not verified:
             output.unlink(missing_ok=True)
+
+
+def select_cuda_model(settings: Settings, checkpoint: Path) -> "torch.jit.ScriptModule | None":
+    if settings.videoseal_device == "cpu":
+        return None
+
+    import torch
+
+    from vwt_watermark.videoseal import load_cuda_embedding_model
+
+    if torch.version.cuda is None:
+        log_event("cuda_unavailable", reason="pytorch_without_cuda")
+        return None
+    try:
+        if torch.cuda.is_available():
+            return load_cuda_embedding_model(checkpoint)
+    except (OSError, ValueError, RuntimeError, torch.jit.Error) as error:
+        log_event("cuda_fallback", level="WARNING", reason="initialization_failed",
+                  error_type=type(error).__name__)
+        return None
+    log_event("cuda_unavailable", reason="cuda_not_visible")
+    return None
 
 
 def run_worker(settings: Settings, *, once: bool) -> None:
@@ -108,14 +132,16 @@ def run_worker(settings: Settings, *, once: bool) -> None:
         raise RuntimeError('Install the watermark dependencies with pip install -e ".[watermark]".') from None
 
     from vwt_watermark.extract import extract_video_with_model
-    from vwt_watermark.videoseal import load_model
+    from vwt_watermark.videoseal import CudaEmbeddingError, load_model
 
     with worker_lock(settings.data_dir):
         torch.set_num_threads(min(4, torch.get_num_threads()))
         model = load_model(settings.videoseal_model)
+        cuda_model = select_cuda_model(settings, settings.videoseal_model)
         initialize_jobs(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
-        log_event("ready", recovered_jobs=recovered)
+        log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
+                  embedding_device="cpu" if cuda_model is None else "cuda")
         while True:
             job = claim_job(settings.data_dir)
             if job is None:
@@ -129,7 +155,14 @@ def run_worker(settings: Settings, *, once: bool) -> None:
             outcome: ExtractResult | JobError | None
             try:
                 if job.type == "embed":
-                    outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                    try:
+                        outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                                 cuda_model=cuda_model)
+                    except CudaEmbeddingError as error:
+                        cuda_model = None
+                        log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
+                                  error_type=type(error.__cause__ or error).__name__)
+                        outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe)
                 elif job.source is None:
                     raise FileNotFoundError
                 else:

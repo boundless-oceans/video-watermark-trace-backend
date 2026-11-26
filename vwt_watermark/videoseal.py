@@ -8,8 +8,13 @@ from typing import BinaryIO
 import torch
 
 from .media import VideoInfo
+from .payload import COPIES, WORD_BITS
 
 MODEL_SHA256 = "5c7a4581c36fc6090aafdcfb3999123bae5172a4847f22e2da4e7fd1a39d1e1b"
+
+
+class CudaEmbeddingError(RuntimeError):
+    """A CUDA frame batch failed before it could be written to FFmpeg."""
 
 
 def load_model(path: Path) -> torch.jit.ScriptModule:
@@ -21,6 +26,22 @@ def load_model(path: Path) -> torch.jit.ScriptModule:
             raise ValueError("Expected the official VideoSeal y_256b_img.jit checkpoint.")
         checkpoint.seek(0)
         return torch.jit.load(checkpoint, map_location="cpu").eval()
+
+
+def embed_on_cuda(model: torch.jit.ScriptModule, frames: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+    try:
+        return model.embed(frames.to("cuda"), message.to("cuda"), True).cpu()
+    except (RuntimeError, torch.jit.Error) as error:
+        raise CudaEmbeddingError("CUDA watermark embedding failed.") from error
+
+
+def load_cuda_embedding_model(path: Path) -> torch.jit.ScriptModule:
+    model = load_model(path).to("cuda")
+    with torch.inference_mode():
+        frames = torch.zeros((model.step_size, 3, 256, 256))
+        message = torch.zeros((1, COPIES * WORD_BITS))
+        embed_on_cuda(model, frames, message)
+    return model
 
 
 def frame_batches(

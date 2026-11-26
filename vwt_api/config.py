@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
@@ -22,6 +22,7 @@ class Settings(BaseModel):
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     videoseal_model: Path | None = None
+    videoseal_device: Literal["auto", "cpu"] = "auto"
     visible_watermark_text: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)] = "授权调阅"
 
     @field_validator("data_dir")

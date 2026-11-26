@@ -9,7 +9,7 @@ import torch
 
 from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
-from .videoseal import frame_batches, load_model
+from .videoseal import embed_on_cuda, frame_batches, load_model
 
 
 def visible_filter(directory: Path, text: str | None, font_file: Path | None) -> str:
@@ -39,7 +39,7 @@ def embed_video(
 def embed_video_with_model(
     source: Path, output: Path, identifier: bytes, model: torch.jit.ScriptModule, *,
     ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
-    probe_timeout_seconds: int = 30,
+    probe_timeout_seconds: int = 30, use_cuda: bool = False,
 ) -> None:
     source, output = source.resolve(strict=True), output.absolute()
     if not source.is_file():
@@ -72,7 +72,10 @@ def embed_video_with_model(
         ):
             assert reader.stdout is not None and writer.stdin is not None
             for frames in frame_batches(reader.stdout, video, model.chunk_size, alignment=model.step_size):
-                marked = model.embed(frames, message, True)
+                if use_cuda:
+                    marked = embed_on_cuda(model, frames, message)
+                else:
+                    marked = model.embed(frames, message, True)
                 encoded = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
                 writer.stdin.write(encoded.permute(0, 2, 3, 1).contiguous().numpy().tobytes())
                 produced = True

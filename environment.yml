@@ -1,9 +1,10 @@
-name: video-watermark-trace-backend
+name: vwt
 channels:
   - conda-forge
   - nodefaults
 dependencies:
   - python=3.10
+  - ffmpeg
   - pip
   - pip:
       - -r requirements.txt

@@ -1,0 +1,48 @@
+"""Load backend runtime settings once, at application startup."""
+
+import os
+from pathlib import Path
+from typing import Annotated
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, validate_default=True, hide_input_in_errors=True,
+    )
+
+    data_dir: Path = Path("data")
+    ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
+    probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
+    asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+
+    @field_validator("data_dir")
+    @classmethod
+    def resolve_data_dir(cls, value: Path) -> Path:
+        return value.resolve()
+
+
+def load_settings() -> Settings:
+    path = Path(os.environ.get("VWT_CONFIG", DEFAULT_CONFIG))
+    try:
+        values = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        raise ValueError(f"Cannot read configuration {path}: {error}") from error
+
+    if values is None:
+        values = {}
+    if not isinstance(values, dict):
+        raise ValueError(f"Configuration {path} must be a YAML mapping")
+
+    for key, variable in (("data_dir", "VWT_DATA_DIR"), ("ffprobe", "VWT_FFPROBE")):
+        if variable in os.environ:
+            values[key] = os.environ[variable]
+
+    try:
+        return Settings.model_validate(values)
+    except ValidationError as error:
+        raise ValueError(f"Invalid configuration {path}: {error}") from error

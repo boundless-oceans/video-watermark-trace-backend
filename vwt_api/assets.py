@@ -1,10 +1,8 @@
 """Validate and register uploaded video assets."""
 
 import json
-import sqlite3
 import subprocess
 from collections.abc import AsyncGenerator
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +15,9 @@ from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request
 
+from .errors import ApiError
+from .storage import open_database
+
 Purpose = Literal["source", "sample"]
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MULTIPART_OVERHEAD = 64 * 1024
@@ -28,13 +29,6 @@ class Asset(BaseModel):
     expires_at: str
 
 
-class AssetError(Exception):
-    def __init__(self, status: int, code: str, message: str):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-
-
 class UploadParser(MultiPartParser):
     complete = False
 
@@ -42,12 +36,12 @@ class UploadParser(MultiPartParser):
         self.complete = True
 
 
-def invalid_request() -> AssetError:
-    return AssetError(422, "invalid_request", "请选择一个非空文件并指定素材用途。")
+def invalid_request() -> ApiError:
+    return ApiError(422, "invalid_request", "请选择一个非空文件并指定素材用途。")
 
 
-def file_too_large() -> AssetError:
-    return AssetError(413, "file_too_large", "单个视频文件最多 512 MiB。")
+def file_too_large() -> ApiError:
+    return ApiError(413, "file_too_large", "单个视频文件最多 512 MiB。")
 
 
 async def bounded_stream(request: Request) -> AsyncGenerator[bytes, None]:
@@ -93,20 +87,20 @@ def probe_video(path: Path, ffprobe: str) -> tuple[str, str]:
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise AssetError(503, "service_unavailable", "视频探测服务暂不可用。") from error
+        raise ApiError(503, "service_unavailable", "视频探测服务暂不可用。") from error
 
     if result.returncode != 0 and b"not on whitelist" in result.stderr:
-        raise AssetError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
+        raise ApiError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
     if result.returncode != 0:
-        raise AssetError(422, "media_probe_failed", "无法识别该文件或未找到视频轨。")
+        raise ApiError(422, "media_probe_failed", "无法识别该文件或未找到视频轨。")
     try:
         metadata = json.loads(result.stdout)
     except (ValueError, UnicodeError) as error:
-        raise AssetError(503, "service_unavailable", "视频探测服务暂不可用。") from error
+        raise ApiError(503, "service_unavailable", "视频探测服务暂不可用。") from error
 
     streams = metadata.get("streams", [])
     if not streams:
-        raise AssetError(422, "media_probe_failed", "无法识别该文件或未找到视频轨。")
+        raise ApiError(422, "media_probe_failed", "无法识别该文件或未找到视频轨。")
     codec = streams[0].get("codec_name")
     media_format = metadata.get("format", {})
     formats = media_format.get("format_name", "").split(",")
@@ -121,7 +115,7 @@ def probe_video(path: Path, ffprobe: str) -> tuple[str, str]:
         if b"\x42\x82\x88matroska" in header:
             container = "mkv"
     if container is None or codec not in {"h264", "hevc"}:
-        raise AssetError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
+        raise ApiError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
     return container, codec
 
 
@@ -147,14 +141,7 @@ def register_asset(
         filename = f"{asset_id}.{container}"
         final = media_dir / filename
         expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
-        with closing(sqlite3.connect(data_dir / "assets.sqlite3")) as db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS assets (
-                    asset_id TEXT PRIMARY KEY, purpose TEXT NOT NULL, account_id TEXT NOT NULL,
-                    filename TEXT NOT NULL, size_bytes INTEGER NOT NULL, codec TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
-                )
-            """)
+        with open_database(data_dir) as db:
             staged.replace(final)
             try:
                 with db:

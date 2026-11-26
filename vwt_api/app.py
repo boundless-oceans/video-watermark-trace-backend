@@ -11,7 +11,8 @@ from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -19,7 +20,9 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
-from .assets import Asset, AssetError, invalid_request, parse_upload, register_asset
+from .assets import Asset, invalid_request, parse_upload, register_asset
+from .errors import ApiError
+from .jobs import AcceptedJob, JobInput, QueuedJob, get_job, submit_job
 
 
 class Health(BaseModel):
@@ -101,13 +104,17 @@ def create_app() -> FastAPI:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    @app.exception_handler(AssetError)
-    async def handle_asset_error(request: Request, error: AssetError) -> JSONResponse:
+    @app.exception_handler(ApiError)
+    async def handle_api_error(request: Request, error: ApiError) -> JSONResponse:
         request.state.error_code = error.code
         return JSONResponse(
             {"error": {"code": error.code, "message": str(error)}},
             status_code=error.status,
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+        return await handle_api_error(request, ApiError(422, "invalid_request", "请检查请求字段和参数。"))
 
     @app.middleware("http")
     async def log_request(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -126,6 +133,7 @@ def create_app() -> FastAPI:
                 "level": logging.getLevelName(level),
                 "component": "http",
                 "request_id": request_id,
+                "job_id": getattr(request.state, "job_id", None),
                 "method": request.method,
                 "route": getattr(route, "path", None),
                 "status_code": status_code,
@@ -175,9 +183,39 @@ def create_app() -> FastAPI:
                 raise invalid_request()
             permission = "watermark:embed" if purpose == "source" else "watermark:extract"
             if permission not in account.permissions:
-                raise AssetError(403, "forbidden", "当前账号没有上传该类素材的权限。")
+                raise ApiError(403, "forbidden", "当前账号没有上传该类素材的权限。")
             return await run_in_threadpool(register_asset, file, purpose, account.account_id, data_dir, ffprobe)
         finally:
             await form.close()
+
+    @app.post(
+        "/api/v1/jobs", operation_id="createJob", status_code=202,
+        responses={202: {"headers": {"Location": {"schema": {"type": "string"}}}}},
+    )
+    async def create_job(
+        request: Request,
+        response: Response,
+        account: Annotated[Account, Depends(authenticated_account)],
+        payload: Annotated[JobInput, Body(discriminator="type")],
+        key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    ) -> AcceptedJob:
+        permission = "watermark:embed" if payload.type == "embed" else "watermark:extract"
+        if permission not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
+        job = await run_in_threadpool(submit_job, data_dir, account.account_id, key, payload)
+        request.state.job_id = job.job_id
+        response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
+        return job
+
+    @app.get("/api/v1/jobs/{job_id}", operation_id="getJob")
+    async def read_job(
+        job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> QueuedJob:
+        job = await run_in_threadpool(get_job, data_dir, account.account_id, job_id)
+        permission = "watermark:embed" if job.type == "embed" else "watermark:extract"
+        if permission not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
+        request.state.job_id = job.job_id
+        return job
 
     return app

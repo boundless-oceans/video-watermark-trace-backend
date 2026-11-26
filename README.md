@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型支持健康检查、账号权限查询及素材上传。后台任务、完整业务审计和水印处理随后接入。
+[`openapi.json`](openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。目前原型支持健康检查、账号权限查询、素材上传和任务受理及查询。任务执行、完整业务审计和水印处理随后接入。
 
 ## 启动后端原型
 
@@ -56,7 +56,8 @@ Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda
 
 - 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
 - 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)
-- 成功提交任务返回 `202`，前端轮询 `Location`。超时重发沿用原 `Idempotency-Key`。前端当前保留会话内任务列表，跨会话历史有明确需求后再增加 `GET /api/v1/jobs` 和分页。
+- `POST /api/v1/jobs` 用当前账号的有效素材编号创建任务，成功返回 `202` 和 `Location`。同账号、同重试键和同参数返回原任务，键相同但参数不同时返回 `409 / idempotency_conflict`。即使素材后来过期，原请求在任务记录存在时仍可重试。
+- `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。任务记录与素材索引保存在同一个 SQLite 数据库。现阶段受理后状态为 `queued`，后续由执行器推进并填充结果。前端当前保留会话内任务列表。
 
 ## 日志和审计设计
 

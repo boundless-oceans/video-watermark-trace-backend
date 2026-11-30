@@ -19,6 +19,7 @@ class Settings(BaseModel):
     ffmpeg: Annotated[str, Field(strict=True, min_length=1)] = "ffmpeg"
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
+    import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     videoseal_model: Path | None = None

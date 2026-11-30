@@ -45,6 +45,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
+| `import_remux_timeout_seconds` | `60` | 导入 H.264 MPEG-PS 录像时，转封装为 MP4 的最长等待时间，单位为秒。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
@@ -119,6 +120,7 @@ Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda
 
 - 每次上传单个文件，文件本体上限为 **512 MiB（536870912 字节）**，不含 multipart 的表单开销。文件超过上限时返回 `413 / file_too_large`。
 - 首轮支持 **MP4、MOV、MKV**，主视频流为 **H.264 或 H.265**。后端以实际媒体探测结果为准。已识别的视频不在支持范围时返回 `415 / unsupported_media`；文件无法识别或没有视频轨时返回 `422 / media_probe_failed`。探测服务自身不可用时返回 `503 / service_unavailable`。 [FFprobe 媒体探测](https://ffmpeg.org/ffprobe.html#Description)
+- 兼容学校海康样本一类的录像导出文件。若探测为 MPEG-PS 容器且主视频流是 H.264，上传时由 API 调用 FFmpeg 转封装，保存为 MP4。视频流直接复制，可解码的音轨转为 AAC。原始设备文件由用户或设备保留。API 进程须能找到 FFmpeg，例如在启动前配置 `VWT_FFMPEG`。无法转换的录像返回 `422 / media_probe_failed`，工具不可用或处理超时返回 `503 / service_unavailable`。
 - `POST /api/v1/jobs` 用当前账号的有效素材编号创建任务，成功返回 `202` 和 `Location`。同账号、同重试键和同参数返回原任务，键相同但参数不同时返回 `409 / idempotency_conflict`。即使素材后来过期，原请求在任务记录存在时仍可重试。
 - `GET /api/v1/jobs/{job_id}` 查询当前账号自己的任务。执行器将任务从 `queued` 推进至 `running`，再到 `succeeded` 或 `failed`。前端当前保留会话内任务列表。
 - `GET /api/v1/artifacts/{artifact_id}` 下载当前账号仍可用的成品，响应为 `video/mp4`。成品文件保存在 `data_dir/artifacts/`。

@@ -2,6 +2,7 @@ data_dir: data
 ffmpeg: ffmpeg
 ffprobe: ffprobe
 probe_timeout_seconds: 30
+import_remux_timeout_seconds: 60
 asset_retention_hours: 24
 artifact_retention_hours: 24
 videoseal_model: null

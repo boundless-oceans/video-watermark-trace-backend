@@ -4,6 +4,7 @@ import logging
 import os
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -18,6 +19,12 @@ ARTIFACT_ID = "0123456789abcdef0123456789abcdef"
 TRACE_ID = "3b83de6b"
 EXPORT_TOKEN = "test-exporter-token"
 INVESTIGATE_TOKEN = "test-investigator-token"
+
+
+def media_probe_result(command, container, codec="h264", brand=""):
+    output = json.dumps({"streams": [{"codec_name": codec}],
+                         "format": {"format_name": container, "tags": {"major_brand": brand}}})
+    return CompletedProcess(command, 0, output.encode(), b"")
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
@@ -108,3 +115,76 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 if method in {"get", "post"}:
                     with self.subTest(path=path, method=method):
                         self.assertEqual(runtime[path][method]["operationId"], operation["operationId"])
+
+    async def test_upload_stores_normalized_mp4_for_h264_mpeg_ps(self):
+        original = b"an MPEG-PS upload"
+        normalized = b"the normalized MP4"
+
+        def media_tool(command, **kwargs):
+            path = Path(command[-1])
+            if "-show_entries" in command:
+                if path.read_bytes() == original:
+                    return media_probe_result(command, "mpeg")
+                self.assertEqual(path.read_bytes(), normalized)
+                return media_probe_result(command, "mov,mp4", brand="isom")
+            self.assertEqual(command[command.index("-c:v") + 1], "copy")
+            self.assertEqual(Path(command[command.index("-i") + 1]).read_bytes(), original)
+            path.write_bytes(normalized)
+            return CompletedProcess(command, 0)
+
+        with patch("vwt_api.assets.subprocess.run", side_effect=media_tool):
+            denied = await self.client.post("/api/v1/assets", headers=self.investigator,
+                                            data={"purpose": "source"}, files={"file": ("export.mp4", original)})
+            response = await self.client.post("/api/v1/assets", headers=self.exporter,
+                                              data={"purpose": "source"}, files={"file": ("export.mp4", original)})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(response.status_code, 201, response.text)
+        filename = response.json()["asset_id"] + ".mp4"
+        self.assertEqual((self.data_dir / "assets" / filename).read_bytes(), normalized)
+        with open_database(self.data_dir) as db:
+            row = db.execute("SELECT filename, size_bytes, codec FROM assets").fetchone()
+        self.assertEqual(tuple(row), (filename, len(normalized), "h264"))
+
+    async def test_upload_preserves_standard_mp4_bytes(self):
+        contents = b"an already standard MP4"
+
+        def media_tool(command, **kwargs):
+            self.assertIn("-show_entries", command)
+            return media_probe_result(command, "mov,mp4", brand="isom")
+
+        with patch("vwt_api.assets.subprocess.run", side_effect=media_tool):
+            response = await self.client.post("/api/v1/assets", headers=self.exporter,
+                                              data={"purpose": "source"}, files={"file": ("input.mp4", contents)})
+        self.assertEqual(response.status_code, 201, response.text)
+        path = self.data_dir / "assets" / (response.json()["asset_id"] + ".mp4")
+        self.assertEqual(path.read_bytes(), contents)
+
+    async def test_upload_leaves_no_asset_if_mpeg_ps_normalization_fails(self):
+        for result, status, code in [
+            ("unsupported_codec", 415, "unsupported_media"),
+            ("damaged_stream", 422, "media_probe_failed"),
+            ("missing_ffmpeg", 503, "service_unavailable"),
+            ("timeout", 503, "service_unavailable"),
+        ]:
+            with self.subTest(result=result):
+                def media_tool(command, **kwargs):
+                    if "-show_entries" in command:
+                        codec = "mpeg2video" if result == "unsupported_codec" else "h264"
+                        return media_probe_result(command, "mpeg", codec)
+                    Path(command[-1]).write_bytes(b"partial MP4")
+                    if result == "missing_ffmpeg":
+                        raise FileNotFoundError
+                    if result == "timeout":
+                        raise TimeoutExpired(command, 1)
+                    return CompletedProcess(command, 1)
+
+                with patch("vwt_api.assets.subprocess.run", side_effect=media_tool):
+                    response = await self.client.post(
+                        "/api/v1/assets", headers=self.exporter, data={"purpose": "source"},
+                        files={"file": ("export.mp4", b"not a playable MP4")},
+                    )
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(response.json()["error"]["code"], code)
+                self.assertEqual(list((self.data_dir / "assets").iterdir()), [])
+                with open_database(self.data_dir) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 0)

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from .media import ffmpeg_process, frame_decoder, probe_video
+from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
 from .result import ExtractResult, TraceMatch
 from .videoseal import frame_batches, load_model
@@ -51,17 +51,22 @@ def extract_video(source: Path, checkpoint: Path, *, ffmpeg: str, ffprobe: str) 
 
 def extract_video_with_model(
     source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
-    probe_timeout_seconds: int = 30,
+    probe_timeout_seconds: int = 30, video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
 ) -> ExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
         raise ValueError("The input must be a video file.")
-    video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
+    if video is None:
+        video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
 
     # Select actual frames by timestamp without duplicating frames at lower or variable rates.
     sample_interval = 1 / SAMPLE_FPS
     selection = rf"select=isnan(prev_selected_t)+gte(t-prev_selected_t+0.000001\,{sample_interval})"
-    decoder = frame_decoder(ffmpeg, source, [selection, f"scale={video.width}:{video.height}"])
+    filters = [selection, f"scale={video.width}:{video.height}"]
+    if time_span is None:
+        decoder = frame_decoder(ffmpeg, source, filters)
+    else:
+        decoder = frame_decoder(ffmpeg, source, filters, time_span=time_span)
     window_size = max(1, round(min(video.fps, SAMPLE_FPS) * WINDOW_SECONDS))
     matches: dict[str, TraceMatch] = {}
     needs_review = False

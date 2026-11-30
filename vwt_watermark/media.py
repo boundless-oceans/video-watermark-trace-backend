@@ -1,6 +1,7 @@
 """Probe videos and stream raw RGB frames through FFmpeg."""
 
 import json
+import math
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ class VideoInfo:
     fps: Fraction
     sample_aspect_ratio: Fraction
     audio_codecs: tuple[str, ...]
+    duration_seconds: float | None = None
 
     @property
     def frame_bytes(self) -> int:
@@ -28,7 +30,7 @@ def probe_video(path: Path, ffprobe: str, *, timeout_seconds: int = 30) -> Video
     result = subprocess.run(
         [ffprobe, "-v", "error", "-protocol_whitelist", "file",
          "-format_whitelist", "mov,matroska,webm", "-show_entries",
-         "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_aspect_ratio"
+         "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_aspect_ratio,duration"
          ":stream_disposition=attached_pic:stream_side_data=rotation",
          "-of", "json", "-i", str(path)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
@@ -62,7 +64,17 @@ def probe_video(path: Path, ffprobe: str, *, timeout_seconds: int = 30) -> Video
         raise ValueError("Could not determine the input video frame rate.")
 
     audio_codecs = tuple(stream["codec_name"] for stream in streams if stream["codec_type"] == "audio")
-    return VideoInfo(video["codec_name"], width + width % 2, height + height % 2, fps, sar, audio_codecs)
+    try:
+        duration = float(video.get("duration", "nan"))
+    except (TypeError, ValueError):
+        duration = math.nan
+    return VideoInfo(video["codec_name"], width + width % 2, height + height % 2, fps, sar, audio_codecs,
+                     duration if math.isfinite(duration) and duration > 0 else None)
+
+
+def sample_positions(duration: float, window: float) -> list[float]:
+    tail = max(0.0, duration - window)
+    return [0.0, tail / 2, tail] if tail else [0.0]
 
 
 @contextmanager
@@ -95,11 +107,20 @@ def ffmpeg_process(
                 process.wait()
 
 
-def frame_decoder(ffmpeg: str, source: Path, filters: list[str]) -> list[str]:
+def frame_decoder(
+    ffmpeg: str, source: Path, filters: list[str], *, time_span: tuple[float, float] | None = None,
+) -> list[str]:
+    seek, limit = [], []
+    if time_span is not None:
+        start, duration = time_span
+        if not math.isfinite(start) or start < 0 or not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid video readback time span.")
+        seek = ["-ss", f"{start:.6f}"]
+        limit = ["-t", f"{duration:.6f}"]
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm",
-            "-i", str(source), "-map", "0:V:0", "-vf", ",".join(filters),
-            "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+            *seek, "-i", str(source), "-map", "0:V:0", "-vf", ",".join(filters),
+            "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", *limit, "-"]
 
 
 def video_encoder(ffmpeg: str, source: Path, output: Path, video: VideoInfo) -> list[str]:

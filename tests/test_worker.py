@@ -1,0 +1,90 @@
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from vwt_api.config import Settings
+from vwt_api.exports import export_path
+from vwt_api.jobs import ClaimedJob
+from vwt_api.worker import prepare_export
+from vwt_watermark.media import frame_decoder
+
+
+TRACE_ID = "31f4e1bf"
+OTHER_ID = "12345678"
+
+
+def readback(*ids):
+    return {
+        "decode_status": "candidate_found" if ids else "not_detected",
+        "matches": [{"trace_id": trace_id, "start_ms": None, "end_ms": None} for trace_id in ids],
+    }
+
+
+class WorkerReadbackTests(unittest.TestCase):
+    def prepare(self, seconds, readings, minimum=30):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        data_dir = Path(directory.name)
+        source = data_dir / "source.mp4"
+        source.write_bytes(b"source")
+        job = ClaimedJob("sample-job", "embed", source, TRACE_ID, False)
+        output = export_path(data_dir, job.job_id)
+        extract = Mock(side_effect=readings)
+
+        def embed(input_path, output_path, *args, **kwargs):
+            self.assertEqual(input_path, source)
+            output_path.write_bytes(b"encoded video")
+
+        modules = {
+            "vwt_watermark.embed": SimpleNamespace(embed_video_with_model=embed),
+            "vwt_watermark.extract": SimpleNamespace(extract_video_with_model=extract, WINDOW_SECONDS=2),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch("vwt_watermark.media.probe_video", return_value=SimpleNamespace(duration_seconds=seconds)),
+        ):
+            outcome = prepare_export(
+                job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum), object(),
+                ffmpeg="ffmpeg", ffprobe="ffprobe",
+            )
+        windows = [call.kwargs.get("time_span") for call in extract.call_args_list]
+        return outcome, output.exists(), windows
+
+    def test_long_export_with_three_matching_samples_is_kept(self):
+        outcome, kept, windows = self.prepare(50, [readback(TRACE_ID)] * 3)
+        self.assertIsNone(outcome)
+        self.assertTrue(kept)
+        self.assertEqual(windows, [(0, 2), (24, 2), (48, 2)])
+
+    def test_unreadable_or_conflicting_sample_falls_back_to_full_scan(self):
+        for failed_sample in (readback(), readback(TRACE_ID, OTHER_ID), RuntimeError("seek failed")):
+            with self.subTest(failed_sample=failed_sample):
+                outcome, kept, windows = self.prepare(
+                    50, [readback(TRACE_ID), failed_sample, readback(TRACE_ID)],
+                )
+                self.assertIsNone(outcome)
+                self.assertTrue(kept)
+                self.assertEqual(windows, [(0, 2), (24, 2), None])
+
+    def test_failed_full_scan_never_keeps_export(self):
+        outcome, kept, windows = self.prepare(50, [readback(), readback(OTHER_ID)])
+        self.assertEqual(outcome.code, "watermark_verification_failed")
+        self.assertFalse(kept)
+        self.assertEqual(windows, [(0, 2), None])
+
+    def test_short_unknown_and_disabled_all_use_full_scan(self):
+        for seconds, minimum in ((8, 30), (None, 30), (50, 0)):
+            with self.subTest(seconds=seconds, minimum=minimum):
+                outcome, kept, windows = self.prepare(seconds, [readback(TRACE_ID)], minimum)
+                self.assertIsNone(outcome)
+                self.assertTrue(kept)
+                self.assertEqual(windows, [None])
+
+    def test_window_decoder_seeks_before_input_and_limits_output(self):
+        command = frame_decoder("ffmpeg", Path("video.mp4"), ["select=1"], time_span=(24, 2))
+        input_index = command.index("-i")
+        self.assertEqual(command[input_index - 2:input_index], ["-ss", "24.000000"])
+        self.assertEqual(command[-3:], ["-t", "2.000000", "-"])

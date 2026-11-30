@@ -20,6 +20,7 @@ class Settings(BaseModel):
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
+    export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     videoseal_model: Path | None = None

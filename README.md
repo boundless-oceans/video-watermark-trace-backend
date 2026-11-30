@@ -46,6 +46,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `import_remux_timeout_seconds` | `60` | 导入 H.264 MPEG-PS 录像时，转封装为 MP4 的最长等待时间，单位为秒。 |
+| `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
@@ -97,6 +98,7 @@ python -m vwt_api.worker
 默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示实际选用的设备。CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次。后续任务也使用 CPU，直到重启执行器。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
+- 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片未找到本次编号时删除成品。执行器日志事件 `export_watermark_readback` 记录采用的方式。
 - 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
 
 ## 本机联调约定

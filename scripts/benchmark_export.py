@@ -74,11 +74,6 @@ def candidate_ids(result: extract.ExtractResult) -> list[str]:
     return [match["trace_id"] for match in result["matches"]]
 
 
-def sample_positions(duration: float, window: float) -> list[float]:
-    tail = max(0.0, duration - window)
-    return [0.0, tail / 2, tail] if tail else [0.0]
-
-
 def readback_windows(
     artifact: Path, model: torch.jit.ScriptModule, trace_id: str, *,
     ffmpeg: str, ffprobe: str, duration: float, window: float,
@@ -86,15 +81,8 @@ def readback_windows(
     """Prototype seeking into the encoded artifact while using the production detector."""
     start = perf_counter()
     checks = []
-    for offset in sample_positions(duration, window):
+    for offset in media.sample_positions(duration, window):
         frames_sampled = 0
-
-        def seek_decoder(tool: str, source: Path, filters: list[str]) -> list[str]:
-            command = media.frame_decoder(tool, source, filters)
-            input_index = command.index("-i")
-            command[input_index:input_index] = ["-ss", f"{offset:.6f}"]
-            command[-1:-1] = ["-t", f"{window:.6f}"]
-            return command
 
         def count_batches(*args, **kwargs):
             nonlocal frames_sampled
@@ -102,8 +90,9 @@ def readback_windows(
                 frames_sampled += len(batch)
                 yield batch
 
-        with patch.object(extract, "frame_decoder", seek_decoder), patch.object(extract, "frame_batches", count_batches):
-            result = extract.extract_video_with_model(artifact, model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        with patch.object(extract, "frame_batches", count_batches):
+            result = extract.extract_video_with_model(artifact, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                                      time_span=(offset, window))
         checks.append({"offset_seconds": offset, "decode_status": result["decode_status"],
                        "frames_sampled": frames_sampled, "candidate_ids": candidate_ids(result)})
     return {"seconds": perf_counter() - start, "checks": checks,

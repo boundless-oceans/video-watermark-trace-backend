@@ -67,7 +67,6 @@ def prepare_export(
     cuda_model: "torch.jit.ScriptModule | None" = None,
 ) -> JobError | None:
     from vwt_watermark.embed import embed_video_with_model
-    from vwt_watermark.extract import extract_video_with_model
 
     if job.source is None:
         raise FileNotFoundError
@@ -86,15 +85,46 @@ def prepare_export(
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
             probe_timeout_seconds=settings.probe_timeout_seconds, use_cuda=cuda_model is not None,
         )
-        readback = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                                            probe_timeout_seconds=settings.probe_timeout_seconds)
-        verified = any(match["trace_id"] == job.trace_id for match in readback["matches"])
+        verified, method = verify_export_watermark(output, model, job.trace_id, settings,
+                                                  ffmpeg=ffmpeg, ffprobe=ffprobe)
+        log_event("export_watermark_readback", job_id=job.job_id, method=method,
+                  outcome="verified" if verified else "rejected")
         if not verified:
             return JobError(code="watermark_verification_failed", message="成品水印回读校验失败，请重新导出。")
         return None
     finally:
         if not verified:
             output.unlink(missing_ok=True)
+
+
+def verify_export_watermark(
+    output: Path, model: "torch.jit.ScriptModule", trace_id: str, settings: Settings,
+    *, ffmpeg: str, ffprobe: str,
+) -> tuple[bool, str]:
+    from vwt_watermark.extract import WINDOW_SECONDS, extract_video_with_model
+    from vwt_watermark.media import probe_video, sample_positions
+
+    timeout = settings.probe_timeout_seconds
+    minimum = settings.export_sample_min_seconds
+    video = probe_video(output, ffprobe, timeout_seconds=timeout) if minimum else None
+    duration = video.duration_seconds if video else None
+    method = "full"
+    if duration is not None and duration >= max(minimum, 3 * WINDOW_SECONDS):
+        method = "full_fallback"
+        try:
+            for offset in sample_positions(duration, WINDOW_SECONDS):
+                sample = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
+                                                  time_span=(offset, WINDOW_SECONDS))
+                if [match["trace_id"] for match in sample["matches"]] != [trace_id]:
+                    break
+            else:
+                return True, "sampled"
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+    full = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                   probe_timeout_seconds=timeout, video=video)
+    return any(match["trace_id"] == trace_id for match in full["matches"]), method
 
 
 def select_cuda_model(settings: Settings, checkpoint: Path) -> "torch.jit.ScriptModule | None":

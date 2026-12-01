@@ -114,6 +114,19 @@ JSON 字段及退出码保持原样；新格式候选的 `trace_id` 为完整 16
 
 此选项只用于独立实验，未开放给 HTTP API 或 Worker，也不会签发或登记正式导出记录。局部视频测试成功不代表完整标准达标或性能改善。正式业务默认仍为 `videoseal-repeat32-v1`。
 
+## 独立工具的 CPU 缓存实验选项
+
+`vwt-embed` 可添加 `--experimental-cpu-cache`，使用八帧一组的扰动预测，并按最多四帧处理感知掩码和叠加。每帧仍叠加水印；这是传播与内存调度实验，耗时取决于设备和素材，尚不承诺稳定提速。省略该选项时沿用原路径。
+
+```powershell
+vwt-embed 'input.mp4' --output 'cache.mp4' --trace-id 31f4e1bf --experimental-cpu-cache --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+vwt-extract 'cache.mp4' --json
+```
+
+只支持 CPU 及已验证的官方模型配置，可与 `--visible-text`、线程参数和 `--experimental-payload64` 同时使用。实验载荷仍要求 16 位编号，读取时仍带 `--experimental-payload64`；读取无需缓存参数，`vwt-extract` 不接受 `--experimental-cpu-cache`。JSON 与退出码不变，已有文件不可覆盖。
+
+程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。该选项尚未提供给 Worker、HTTP 或 `config.yml`，默认业务配置仍是原版本，标准符合性仍需完整验收。
+
 ## 启动水印任务执行器
 
 先按上文安装水印依赖并取得模型，再用另一个 PowerShell 终端在后端仓库启动执行器。API 和执行器需使用同一个 `data_dir`。如果 API 终端设置了 `VWT_CONFIG` 或 `VWT_DATA_DIR`，在执行器终端也设置相同值。

@@ -53,6 +53,8 @@ def command_engine(args: argparse.Namespace):
     options = {}
     if args.experimental_payload64:
         options["experimental_payload64"] = True
+    if getattr(args, "experimental_cpu_cache", False):
+        options["experimental_cpu_cache"] = True
     if args.ffmpeg_threads:
         options["ffmpeg_threads"] = args.ffmpeg_threads
     if args.ffmpeg_filter_threads:
@@ -66,6 +68,8 @@ def main() -> int:
     parser.add_argument("--trace-id", required=True, help="8 hex digits, or 16 with --experimental-payload64")
     parser.add_argument("--visible-text", help="optional text to draw before embedding")
     parser.add_argument("--font-file", type=Path, help="font for visible text")
+    parser.add_argument("--experimental-cpu-cache", action="store_true",
+                        help="opt in to CPU-only eight-frame propagation with four-frame batches")
     args = parse_args(parser)
     digits = 16 if args.experimental_payload64 else 8
     if not re.fullmatch(rf"[0-9a-fA-F]{{{digits}}}", args.trace_id):

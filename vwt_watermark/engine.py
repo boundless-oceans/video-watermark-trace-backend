@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult
 from .media import VideoInfo, validate_thread_limit
-from .profile import LEGACY_PROFILE, EXPERIMENTAL64_PROFILE
+from .profile import (LEGACY_PROFILE, EXPERIMENTAL64_PROFILE,
+                      EXPERIMENTAL_CPU_CACHE_PROFILE, EXPERIMENTAL64_CPU_CACHE_PROFILE)
 
 if TYPE_CHECKING:
     import torch
@@ -42,19 +43,25 @@ class VideoSealEngine:
 
     def __init__(
         self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None,
-        *, experimental_payload64: bool = False,
+        *, experimental_payload64: bool = False, experimental_cpu_cache: bool = False,
         ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
     ) -> None:
         validate_thread_limit(ffmpeg_threads)
         validate_thread_limit(ffmpeg_filter_threads)
+        if experimental_cpu_cache and cuda_model is not None:
+            raise ValueError("Experimental CPU cache requires a CPU-only engine.")
         self._model = model
         self._cuda_model = cuda_model
         self._experimental_payload64 = experimental_payload64
+        self._experimental_cpu_cache = experimental_cpu_cache
         self._ffmpeg_threads = ffmpeg_threads
         self._ffmpeg_filter_threads = ffmpeg_filter_threads
 
     @property
     def profile_id(self) -> str:
+        if self._experimental_cpu_cache:
+            return (EXPERIMENTAL64_CPU_CACHE_PROFILE if self._experimental_payload64
+                    else EXPERIMENTAL_CPU_CACHE_PROFILE).profile_id
         return (EXPERIMENTAL64_PROFILE if self._experimental_payload64 else LEGACY_PROFILE).profile_id
 
     @property
@@ -75,9 +82,15 @@ class VideoSealEngine:
         from .embed import embed_video_with_model
         from .videoseal import CudaEmbeddingError
 
+        model = self._model if self._cuda_model is None else self._cuda_model
+        if self._experimental_cpu_cache:
+            from .cached_repeat import CachedRepeatEmbedder
+
+            # Never retain a video cache on the long-lived engine or base model.
+            model = CachedRepeatEmbedder(self._model)
         try:
             embed_video_with_model(
-                source, output, identifier, self._model if self._cuda_model is None else self._cuda_model,
+                source, output, identifier, model,
                 ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible_text, font_file=font_file,
                 probe_timeout_seconds=probe_timeout_seconds, use_cuda=self._cuda_model is not None,
                 experimental_payload64=self._experimental_payload64,
@@ -102,13 +115,15 @@ class VideoSealEngine:
 
 def load_videoseal_engine(
     checkpoint: Path, *, device: str = "cpu", on_event: Callable[..., None] | None = None,
-    experimental_payload64: bool = False,
+    experimental_payload64: bool = False, experimental_cpu_cache: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
 ) -> VideoSealEngine:
     validate_thread_limit(ffmpeg_threads)
     validate_thread_limit(ffmpeg_filter_threads)
     if device not in {"cpu", "auto"}:
         raise ValueError("VideoSeal device must be cpu or auto.")
+    if experimental_cpu_cache and device != "cpu":
+        raise ValueError("Experimental CPU cache requires device=cpu.")
     try:
         import torch
     except ImportError:
@@ -133,4 +148,5 @@ def load_videoseal_engine(
         if cuda_model is None and on_event is not None:
             on_event(event, **details)
     return VideoSealEngine(model, cuda_model, experimental_payload64=experimental_payload64,
+                           experimental_cpu_cache=experimental_cpu_cache,
                            ffmpeg_threads=ffmpeg_threads, ffmpeg_filter_threads=ffmpeg_filter_threads)

@@ -1,6 +1,6 @@
 """Immutable identifiers for formats already used by exported videos."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -29,4 +29,12 @@ EXPERIMENTAL64_PROFILE = WatermarkProfile(
     payload_version="repeat64-check64-x2-v1",
     model_sha256=LEGACY_PROFILE.model_sha256,
     embedding_strength=LEGACY_PROFILE.embedding_strength,
+)
+
+# Different propagation settings have different identities; payload decoding is shared.
+EXPERIMENTAL_CPU_CACHE_PROFILE = replace(
+    LEGACY_PROFILE, profile_id="videoseal-repeat32-cpu-cache-experimental-v1",
+)
+EXPERIMENTAL64_CPU_CACHE_PROFILE = replace(
+    EXPERIMENTAL64_PROFILE, profile_id="videoseal-repeat64-cpu-cache-experimental-v1",
 )

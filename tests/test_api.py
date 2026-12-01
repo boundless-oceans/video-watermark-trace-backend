@@ -28,6 +28,55 @@ def media_probe_result(command, container, codec="h264", brand=""):
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_policy_switch_freezes_new_jobs_and_preserves_retries(self):
+        for asset_id, purpose, owner in [('source', 'source', 'dev-exporter'),
+                                          ('sample', 'sample', 'dev-investigator')]:
+            path = self.data_dir / 'assets' / (asset_id + '.mp4')
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'fixture')
+            with open_database(self.data_dir) as db, db:
+                db.execute("INSERT INTO assets VALUES (?, ?, ?, ?, 7, 'h264', '2099-01-01T00:00:00Z')",
+                           (asset_id, purpose, owner, path.name))
+
+        async def submit(enabled, key, *, extract=False, visible=False):
+            Path(os.environ['VWT_CONFIG']).write_text(
+                'videoseal_device: cpu\nvideoseal_experimental_cpu_cache: ' + str(enabled).lower() + '\n',
+                encoding='utf-8')
+            app = create_app()
+            self.assertEqual(app.openapi(), self.app.openapi())
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                headers = {**(self.investigator if extract else self.exporter), 'Idempotency-Key': key}
+                body = {'type': 'extract', 'asset_id': 'sample'} if extract else {
+                    'type': 'embed', 'asset_id': 'source', 'visible_watermark': visible}
+                return await client.post('/api/v1/jobs', headers=headers, json=body)
+
+        old = await submit(False, 'old')
+        self.assertEqual(old.status_code, 202, old.text)
+        retry_old = await submit(True, 'old')
+        self.assertEqual(retry_old.status_code, 202, retry_old.text)
+        self.assertEqual(retry_old.json(), old.json())
+        cached = await submit(True, 'cached')
+        self.assertEqual(cached.status_code, 202, cached.text)
+        retry_cached = await submit(False, 'cached')
+        self.assertEqual(retry_cached.status_code, 202, retry_cached.text)
+        self.assertEqual(retry_cached.json(), cached.json())
+        newer = await submit(False, 'new-old')
+        self.assertEqual(newer.status_code, 202, newer.text)
+        investigation = await submit(True, 'investigation', extract=True)
+        self.assertEqual(investigation.status_code, 202, investigation.text)
+        conflict = await submit(True, 'cached', visible=True)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()['error']['code'], 'idempotency_conflict')
+        with open_database(self.data_dir) as db:
+            profiles = {row['job_id']: row['watermark_profile'] for row in db.execute('SELECT * FROM jobs')}
+            self.assertEqual(db.execute('SELECT count(*) FROM trace_reservations').fetchone()[0], 3)
+        self.assertEqual(profiles, {
+            old.json()['job_id']: 'videoseal-repeat32-v1',
+            cached.json()['job_id']: 'videoseal-repeat32-cpu-cache-experimental-v1',
+            newer.json()['job_id']: 'videoseal-repeat32-v1',
+            investigation.json()['job_id']: 'videoseal-repeat32-v1',
+        })
+
     async def asyncSetUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

@@ -13,7 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.result import ExtractResult
-from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE
+from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
 from .errors import ApiError
 from .exports import CREATE_EXPORTS, EmbedResult, Permission, export_path, register_export
@@ -167,6 +167,7 @@ def reserve_trace_id(db: sqlite3.Connection, job_id: str) -> None:
 
 def submit_job(
     data_dir: Path, owner: str, key: str, request: JobInput, *, permissions: Sequence[Permission] | None = None,
+    embed_profile_id: str | None = None,
 ) -> AcceptedJob:
     visible = request.visible_watermark if isinstance(request, EmbedInput) else False
     with open_database(data_dir) as db, db:
@@ -183,6 +184,12 @@ def submit_job(
             ):
                 raise ApiError(409, "idempotency_conflict", "该重试标识已用于另一组参数。")
             return AcceptedJob(job_id=existing["job_id"], status=existing["status"])
+
+        profile_id = LEGACY_PROFILE.profile_id
+        if isinstance(request, EmbedInput):
+            profile_id = CURRENT_PROFILE_ID if embed_profile_id is None else embed_profile_id
+            if profile_id not in {LEGACY_PROFILE.profile_id, EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id}:
+                raise ValueError("Unsupported embedding watermark profile.")
 
         asset = db.execute(
             "SELECT purpose, expires_at, filename FROM assets WHERE asset_id = ? AND account_id = ?",
@@ -205,7 +212,7 @@ def submit_job(
                                  visible_watermark, status, submitted_at, permissions_json, watermark_profile)
                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
             (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat(),
-             json.dumps(list(permissions)) if permissions is not None else None, CURRENT_PROFILE_ID),
+             json.dumps(list(permissions)) if permissions is not None else None, profile_id),
         )
         if isinstance(request, EmbedInput):
             reserve_trace_id(db, job_id)

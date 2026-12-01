@@ -10,4 +10,5 @@ asset_retention_hours: 24
 artifact_retention_hours: 24
 videoseal_model: null
 videoseal_device: auto
+videoseal_experimental_cpu_cache: false
 visible_watermark_text: 授权调阅

@@ -139,6 +139,7 @@ def run_worker(settings: Settings, *, once: bool) -> None:
         initialize_jobs(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
+                  configured_embed_profile=settings.embed_watermark_profile,
                   embedding_device=default_engine.embedding_device,
                   supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
                                                         EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id)),

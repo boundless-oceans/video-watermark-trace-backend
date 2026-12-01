@@ -231,7 +231,7 @@ def create_app() -> FastAPI:
         if permission not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有此操作权限。")
         job = await run_in_threadpool(submit_job, settings.data_dir, account.account_id, key, payload,
-                                      permissions=account.permissions)
+                                      permissions=account.permissions, embed_profile_id=settings.embed_watermark_profile)
         request.state.job_id = job.job_id
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job

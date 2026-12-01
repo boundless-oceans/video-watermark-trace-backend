@@ -1,0 +1,37 @@
+"""Deployment policy is strict and does not change decoder selection."""
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from pydantic import ValidationError
+from vwt_api.config import Settings, load_settings
+
+
+class SettingsTests(unittest.TestCase):
+    def test_cache_defaults_and_cpu_only_policy(self):
+        self.assertFalse(Settings().videoseal_experimental_cpu_cache)
+        self.assertEqual(Settings().embed_watermark_profile, 'videoseal-repeat32-v1')
+        self.assertEqual(Settings(videoseal_device='cpu', videoseal_experimental_cpu_cache=True)
+                         .embed_watermark_profile, 'videoseal-repeat32-cpu-cache-experimental-v1')
+        with self.assertRaises(ValidationError):
+            Settings(videoseal_experimental_cpu_cache=True)
+        for invalid in ('false', 'true', 0, 1, None, 0.5):
+            with self.subTest(value=invalid), self.assertRaises(ValidationError):
+                Settings(videoseal_device='cpu', videoseal_experimental_cpu_cache=invalid)
+
+    def test_yaml_cache_setting_keeps_existing_environment_overrides(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.yml'
+            config.write_text('videoseal_device: cpu\nvideoseal_experimental_cpu_cache: true\n', encoding='utf-8')
+            with patch.dict(os.environ, {'VWT_CONFIG': str(config), 'VWT_DATA_DIR': str(root / 'override'),
+                                         'VWT_FFMPEG': 'custom-ffmpeg', 'VWT_FFPROBE': 'custom-ffprobe',
+                                         'VWT_VIDEOSEAL_MODEL': str(root / 'weights')}):
+                settings = load_settings()
+                self.assertEqual(settings.data_dir, (root / 'override').resolve())
+                self.assertEqual(settings.ffmpeg, 'custom-ffmpeg')
+                self.assertEqual(settings.ffprobe, 'custom-ffprobe')
+                self.assertEqual(settings.videoseal_model, root / 'weights')
+                self.assertEqual(settings.embed_watermark_profile, 'videoseal-repeat32-cpu-cache-experimental-v1')

@@ -53,9 +53,21 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
+| `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
 | `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
 
 `VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+
+CPU 缓存实验可显式启用，保持隐形水印逐帧叠加：
+
+```yaml
+videoseal_device: cpu
+videoseal_experimental_cpu_cache: true
+```
+
+开关只接受 YAML 布尔值，字符串 `"false"`、整数及 `true` 与 `auto` 的组合都会在启动时拒绝。API 和 Worker 各自在启动时读取配置；先部署支持双版本的 Worker，再重启使用新配置的 API，新嵌入任务才会记录缓存版本。两者使用相同数据目录、模型及兼容代码。只重启 Worker 不会改变现有 API 的提交策略，配置不热更新。
+
+关闭实验时将开关改为 `false` 并重启 API；新嵌入任务恢复旧模式，已有缓存任务仍由双版本 Worker 完成。相同账号、相同幂等键和请求体的重试返回原任务，保留其版本；调查提取继续使用旧载荷解码配置。不要改写已排队任务的版本。若要回退至不支持缓存路由的旧代码，先排空缓存任务或暂停处理。默认开关保持关闭，实验性能与标准范围见 [验收记录](docs/标准依据与验收范围.md)。
 
 CPU 测试机可先尝试下列组合，修改后重启 Worker。它来自本机短片对照，不保证在其他 CPU 或 CUDA 路径上更快。两个值是各编解码器、滤镜的限制，整条流水线及 PyTorch 会同时使用其他线程，不是整机线程总上限。PyTorch 的现有四线程上限保持原样；导入转封装及 FFprobe 探测沿用既有行为。
 
@@ -125,7 +137,7 @@ vwt-extract 'cache.mp4' --json
 
 只支持 CPU 及已验证的官方模型配置，可与 `--visible-text`、线程参数和 `--experimental-payload64` 同时使用。实验载荷仍要求 16 位编号，读取时仍带 `--experimental-payload64`；读取无需缓存参数，`vwt-extract` 不接受 `--experimental-cpu-cache`。JSON 与退出码不变，已有文件不可覆盖。
 
-程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。Worker 已支持按持久化版本执行旧载荷的缓存任务，HTTP 和 `config.yml` 尚未开放缓存选择，新业务任务仍使用原版本。64 位缓存仍限独立工具，标准符合性仍需完整验收。
+程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。Worker 按持久化版本执行旧载荷的缓存任务，业务新任务可由上述服务端配置选择缓存模式，默认关闭；HTTP 请求体不提供选择字段。64 位缓存仍限独立工具，标准符合性仍需完整验收。
 
 ## 启动水印任务执行器
 

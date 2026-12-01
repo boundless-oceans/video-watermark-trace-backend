@@ -91,13 +91,13 @@ class JobTests(unittest.TestCase):
         self.add_asset("source", "source")
         request = EmbedInput(type="embed", asset_id="source")
         accepted = submit_job(self.data_dir, "owner", "profile-key", request)
-        with patch("vwt_api.jobs.CURRENT_PROFILE_ID", "future-format", create=True):
-            retried = submit_job(self.data_dir, "owner", "profile-key", request)
-            newer = submit_job(self.data_dir, "owner", "new-profile-key", request)
+        cached = "videoseal-repeat32-cpu-cache-experimental-v1"
+        retried = submit_job(self.data_dir, "owner", "profile-key", request, embed_profile_id=cached)
+        newer = submit_job(self.data_dir, "owner", "new-profile-key", request, embed_profile_id=cached)
         self.assertEqual(retried.job_id, accepted.job_id)
         with open_database(self.data_dir) as db:
             self.assertEqual(db.execute("SELECT watermark_profile FROM jobs WHERE job_id = ?",
-                                        (newer.job_id,)).fetchone()[0], "future-format")
+                                        (newer.job_id,)).fetchone()[0], cached)
         first = claim_job(self.data_dir)
         self.assertEqual(getattr(first, "watermark_profile", None), "videoseal-repeat32-v1")
         self.assertEqual(requeue_interrupted_jobs(self.data_dir), 1)
@@ -112,6 +112,18 @@ class JobTests(unittest.TestCase):
             row = db.execute("SELECT watermark_profile FROM export_records WHERE job_id = ?",
                              (resumed.job_id,)).fetchone()
         self.assertEqual(row[0], "videoseal-repeat32-v1")
+
+    def test_new_embed_rejects_unknown_profile_without_overwriting_existing_retry(self):
+        self.add_asset('source', 'source')
+        request = EmbedInput(type='embed', asset_id='source')
+        original = submit_job(self.data_dir, 'owner', 'existing', request)
+        self.assertEqual(submit_job(self.data_dir, 'owner', 'existing', request,
+                                    embed_profile_id='unknown').job_id, original.job_id)
+        for profile in ('unknown', 'videoseal-repeat64-experimental-v1'):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                submit_job(self.data_dir, 'owner', profile, request, embed_profile_id=profile)
+        with open_database(self.data_dir) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
 
     def test_legacy_job_and_export_profiles_are_backfilled_without_overwriting_new_values(self):
         legacy = self.data_dir / "legacy-profile"

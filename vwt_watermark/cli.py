@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .engine import load_videoseal_engine
+
 
 def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description=description)
@@ -30,11 +32,6 @@ def media_tools() -> tuple[str, str]:
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
         raise RuntimeError("ffmpeg and ffprobe must be available on PATH.")
-    try:
-        import torch
-    except ImportError:
-        raise RuntimeError('Install the watermark dependencies with pip install -e ".[watermark]".') from None
-    torch.set_num_threads(min(4, torch.get_num_threads()))
     return str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
 
 
@@ -54,10 +51,9 @@ def main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        from .embed import embed_video
-
-        embed_video(args.input, args.output, bytes.fromhex(args.trace_id), args.model,
-                    ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
+        engine = load_videoseal_engine(args.model)
+        engine.embed(args.input, args.output, bytes.fromhex(args.trace_id),
+                     ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-embed: {error}", file=sys.stderr)
         return 1
@@ -74,9 +70,8 @@ def extract_main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        from .extract import extract_video
-
-        result = extract_video(args.input, args.model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        engine = load_videoseal_engine(args.model)
+        result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-extract: {error}", file=sys.stderr)
         return 1

@@ -9,8 +9,9 @@ import torch
 
 from .media import VideoInfo
 from .payload import COPIES, WORD_BITS
+from .profile import LEGACY_PROFILE
 
-MODEL_SHA256 = "5c7a4581c36fc6090aafdcfb3999123bae5172a4847f22e2da4e7fd1a39d1e1b"
+MODEL_SHA256 = LEGACY_PROFILE.model_sha256
 
 
 class CudaEmbeddingError(RuntimeError):

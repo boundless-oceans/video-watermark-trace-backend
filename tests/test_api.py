@@ -56,7 +56,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.file.parent.mkdir()
         self.file.write_bytes(b"synthetic file for the download test")
         with open_database(self.data_dir) as db, db:
-            db.execute("""INSERT INTO export_records VALUES (
+            db.execute("""INSERT INTO export_records (job_id, artifact_id, trace_id, asset_id, account_id,
+                          permissions_json, issued_at, artifact_ready_at, artifact_expires_at) VALUES (
                 'fixture-job', ?, ?, 'source', 'dev-exporter', '["watermark:embed"]',
                 '2020-01-01T00:00:00Z', '2020-01-01T00:00:01Z', '2099-01-01T00:00:00Z')""",
                 (ARTIFACT_ID, TRACE_ID))

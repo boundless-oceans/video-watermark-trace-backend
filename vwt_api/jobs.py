@@ -13,6 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.result import ExtractResult
+from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE
 
 from .errors import ApiError
 from .exports import CREATE_EXPORTS, EmbedResult, Permission, export_path, register_export
@@ -93,6 +94,7 @@ class ClaimedJob:
     source: Path | None
     trace_id: str | None
     visible_watermark: bool
+    watermark_profile: str = LEGACY_PROFILE.profile_id
 
 
 CREATE_JOBS = """
@@ -108,6 +110,7 @@ CREATE_JOBS = """
         result_json TEXT,
         error_json TEXT,
         permissions_json TEXT,
+        watermark_profile TEXT NOT NULL DEFAULT 'videoseal-repeat32-v1',
         UNIQUE (account_id, idempotency_key)
     )
 """
@@ -127,6 +130,12 @@ def initialize_jobs(data_dir: Path) -> None:
             db.execute("ALTER TABLE jobs ADD COLUMN permissions_json TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, submitted_at, job_id)")
         db.execute(CREATE_EXPORTS)
+        # The literal legacy default must remain stable when the current format changes.
+        for table in ("jobs", "export_records"):
+            profile_columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+            if "watermark_profile" not in profile_columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN watermark_profile TEXT NOT NULL "
+                           "DEFAULT 'videoseal-repeat32-v1'")
         db.execute("""
             CREATE TABLE IF NOT EXISTS trace_reservations (
                 job_id TEXT PRIMARY KEY NOT NULL,
@@ -193,10 +202,10 @@ def submit_job(
         job_id = uuid4().hex
         db.execute(
             """INSERT INTO jobs (job_id, account_id, idempotency_key, type, asset_id,
-                                 visible_watermark, status, submitted_at, permissions_json)
-               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                                 visible_watermark, status, submitted_at, permissions_json, watermark_profile)
+               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
             (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat(),
-             json.dumps(list(permissions)) if permissions is not None else None),
+             json.dumps(list(permissions)) if permissions is not None else None, CURRENT_PROFILE_ID),
         )
         if isinstance(request, EmbedInput):
             reserve_trace_id(db, job_id)
@@ -230,7 +239,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
         job = db.execute(
-            """SELECT j.job_id, j.type, j.visible_watermark, a.filename, r.trace_id FROM jobs AS j
+            """SELECT j.job_id, j.type, j.visible_watermark, j.watermark_profile, a.filename, r.trace_id FROM jobs AS j
                LEFT JOIN assets AS a ON j.asset_id = a.asset_id AND j.account_id = a.account_id
                    AND a.purpose = CASE j.type WHEN 'embed' THEN 'source' ELSE 'sample' END
                LEFT JOIN trace_reservations AS r ON r.job_id = j.job_id
@@ -244,6 +253,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
         return ClaimedJob(
             job_id=job["job_id"], type=job["type"], source=source, trace_id=job["trace_id"],
             visible_watermark=bool(job["visible_watermark"]),
+            watermark_profile=job["watermark_profile"],
         )
 
 

@@ -147,7 +147,10 @@ def run_worker(settings: Settings, *, once: bool) -> None:
             log_event("job_started", job_id=job.job_id, type=job.type, status="running")
             outcome: ExtractResult | JobError | None
             try:
-                if job.type == "embed":
+                if job.watermark_profile != engine.profile_id:
+                    outcome = JobError(code="watermark_profile_unavailable",
+                                       message="当前执行器不支持任务记录的水印版本，请核对部署版本。")
+                elif job.type == "embed":
                     try:
                         outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                     except CpuRetryRequired as error:

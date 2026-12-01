@@ -9,6 +9,7 @@ import torch
 
 from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
+from .profile import LEGACY_PROFILE
 from .videoseal import embed_on_cuda, frame_batches, load_model
 
 
@@ -52,7 +53,7 @@ def embed_video_with_model(
     video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
     if video.codec not in {"h264", "hevc"}:
         raise ValueError("The primary video stream must use H.264 or H.265.")
-    model.blender.scaling_w = 0.4
+    model.blender.scaling_w = LEGACY_PROFILE.embedding_strength
     payload = checked_word(identifier) * COPIES
     message = torch.tensor([[int(bit) for byte in payload for bit in f"{byte:08b}"]], dtype=torch.float32)
     with TemporaryDirectory(prefix=".vwt-", dir=output.parent) as staging:

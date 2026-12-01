@@ -44,7 +44,8 @@ CREATE_EXPORTS = """
         permissions_json TEXT NOT NULL,
         issued_at TEXT NOT NULL,
         artifact_ready_at TEXT NOT NULL,
-        artifact_expires_at TEXT NOT NULL
+        artifact_expires_at TEXT NOT NULL,
+        watermark_profile TEXT NOT NULL DEFAULT 'videoseal-repeat32-v1'
     )
 """
 
@@ -55,7 +56,7 @@ def export_path(data_dir: Path, job_id: str) -> Path:
 
 def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int) -> EmbedResult:
     job = db.execute(
-        """SELECT j.asset_id, j.account_id, j.permissions_json, r.trace_id, r.reserved_at
+        """SELECT j.asset_id, j.account_id, j.permissions_json, j.watermark_profile, r.trace_id, r.reserved_at
            FROM jobs AS j JOIN trace_reservations AS r ON r.job_id = j.job_id
            WHERE j.job_id = ? AND j.type = 'embed' AND j.status = 'running'""",
         (job_id,),
@@ -73,11 +74,11 @@ def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int) -
     permissions_json = job["permissions_json"] or '["watermark:embed"]'
     db.execute(
         """INSERT INTO export_records (job_id, artifact_id, trace_id, asset_id, account_id, permissions_json,
-                                       issued_at, artifact_ready_at, artifact_expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       issued_at, artifact_ready_at, artifact_expires_at, watermark_profile)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, result.artifact_id, result.trace_id, job["asset_id"], job["account_id"], permissions_json,
          job["reserved_at"].replace("+00:00", "Z"), now.isoformat().replace("+00:00", "Z"),
-         result.artifact_expires_at),
+         result.artifact_expires_at, job["watermark_profile"]),
     )
     return result
 

@@ -97,6 +97,8 @@ python -m vwt_api.worker
 
 执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
 
+任务与成品在数据库中记录 `watermark_profile`，当前为 `videoseal-repeat32-v1`，对应算法、载荷版本、模型摘要及嵌入强度的固定定义。API 或 Worker 初始化时自动为旧表增加该列，将既有记录归为旧格式；重复初始化保留已有版本。任务受理后重试、重启和成品登记均沿用记录的版本，Worker 不支持该版本时返回任务错误 `watermark_profile_unavailable`。调查任务记录的是本次使用的解码配置，不代表已识别待查视频的原始格式。该字段目前仅内部使用，尚未提供多算法选择，也未改变视频中的载荷。
+
 默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示实际选用的设备。CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次。后续任务也使用 CPU，直到重启执行器。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult
 from .media import VideoInfo
+from .profile import LEGACY_PROFILE
 
 if TYPE_CHECKING:
     import torch
@@ -15,6 +16,9 @@ class CpuRetryRequired(RuntimeError):
 
 
 class WatermarkEngine(Protocol):
+    @property
+    def profile_id(self) -> str: ...
+
     @property
     def embedding_device(self) -> str: ...
 
@@ -35,6 +39,8 @@ class WatermarkEngine(Protocol):
 
 class VideoSealEngine:
     """Keep CPU extraction and optionally accelerate embedding with a second model."""
+
+    profile_id = LEGACY_PROFILE.profile_id
 
     def __init__(self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None) -> None:
         self._model = model

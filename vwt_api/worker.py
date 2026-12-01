@@ -130,11 +130,13 @@ def run_worker(settings: Settings, *, once: bool) -> None:
     ffmpeg, ffprobe = str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
     with worker_lock(settings.data_dir):
         engine = load_videoseal_engine(settings.videoseal_model, device=settings.videoseal_device,
-                                      on_event=log_event)
+                                      on_event=log_event, ffmpeg_threads=settings.ffmpeg_threads,
+                                      ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         initialize_jobs(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
-                  embedding_device=engine.embedding_device)
+                  embedding_device=engine.embedding_device, ffmpeg_threads=settings.ffmpeg_threads,
+                  ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         while True:
             job = claim_job(settings.data_dir)
             if job is None:

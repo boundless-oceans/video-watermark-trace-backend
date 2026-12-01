@@ -54,6 +54,7 @@ def extract_video_with_model(
     source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
     experimental_payload64: bool = False,
+    ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
 ) -> ExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
@@ -66,9 +67,10 @@ def extract_video_with_model(
     selection = rf"select=isnan(prev_selected_t)+gte(t-prev_selected_t+0.000001\,{sample_interval})"
     filters = [selection, f"scale={video.width}:{video.height}"]
     if time_span is None:
-        decoder = frame_decoder(ffmpeg, source, filters)
+        decoder = frame_decoder(ffmpeg, source, filters, threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
     else:
-        decoder = frame_decoder(ffmpeg, source, filters, time_span=time_span)
+        decoder = frame_decoder(ffmpeg, source, filters, time_span=time_span,
+                                threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
     window_size = max(1, round(min(video.fps, SAMPLE_FPS) * WINDOW_SECONDS))
     matches: dict[str, TraceMatch] = {}
     needs_review = False

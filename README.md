@@ -44,6 +44,8 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
+| `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
+| `ffmpeg_filter_threads` | `0` | 水印处理简单滤镜的线程数；`0` 沿用 FFmpeg 自动行为，正整数限制滤镜线程。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `import_remux_timeout_seconds` | `60` | 导入 H.264 MPEG-PS 录像时，转封装为 MP4 的最长等待时间，单位为秒。 |
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
@@ -54,6 +56,15 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
 
 `VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+
+CPU 测试机可先尝试下列组合，修改后重启 Worker。它来自本机短片对照，不保证在其他 CPU 或 CUDA 路径上更快。两个值是各编解码器、滤镜的限制，整条流水线及 PyTorch 会同时使用其他线程，不是整机线程总上限。PyTorch 的现有四线程上限保持原样；导入转封装及 FFprobe 探测沿用既有行为。
+
+```yaml
+ffmpeg_threads: 4
+ffmpeg_filter_threads: 1
+```
+
+默认配置文件仍保留 `0/0`。Worker 启动日志 `ready` 输出所用数值；这些参数同时用于嵌入、成品抽检/全片回读和调查提取。负数、布尔值或小数在配置加载时拒绝。
 
 ## 本地加水印和提取
 
@@ -82,6 +93,13 @@ vwt-extract 'export.mp4' --json
 - 提取只需待查文件和本地模型，支持 FFmpeg 可解码的 MP4、MOV、MKV 和 WebM。加上 `--json` 时返回 `decode_status` 和 `matches`。匹配项包含候选编号，当前片段起止字段返回 `null`。
 - 提取每秒最多抽取约 8 帧，在约两秒一组的重叠窗口内合并四份重复载荷。校验通过返回 `candidate_found`。重复读数达到原型一致性阈值但校验未通过时返回 `inconclusive`。其余情况返回 `not_detected`。阈值来自小规模合成样本，检测效果仍需用实际视频验证。
 - 两个命令正常完成都返回 `0`。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
+
+独立工具通过 `--ffmpeg-threads`、`--ffmpeg-filter-threads` 设置相同限制，默认均为 `0`。它们不自动读取后端 `config.yml`，保持工具可独立运行；权重和工具路径仍按上文方式提供。可与显性水印或 64 位载荷实验选项一起使用。
+
+```powershell
+vwt-embed 'input.mp4' --output 'export.mp4' --trace-id 31f4e1bf --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+vwt-extract 'export.mp4' --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+```
 
 ## 独立工具的 64 位载荷实验选项
 

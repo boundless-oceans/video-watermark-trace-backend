@@ -27,24 +27,39 @@ class EngineCliTests(unittest.TestCase):
                 def extract(self, src, **kwargs):
                     return {"decode_status": "candidate_found", "matches": [
                         {"trace_id": src.read_bytes().hex(), "start_ms": None, "end_ms": None}]}
-            def load(checkpoint, *, experimental_payload64=False):
+            def load(checkpoint, *, experimental_payload64=False, ffmpeg_threads=0, ffmpeg_filter_threads=0):
                 if not experimental_payload64:
                     raise RuntimeError("Experimental mode was not selected")
+                if (ffmpeg_threads,ffmpeg_filter_threads)!=(4,1):
+                    raise RuntimeError("Thread limits were not passed")
                 return FixtureEngine()
             with (patch.object(cli, "load_videoseal_engine", load),
                   patch.object(cli, "media_tools", return_value=("ffmpeg", "ffprobe"))):
                 out = io.StringIO()
                 with (patch.object(sys, "argv", ["vwt-embed", str(source), "--output", str(output),
-                      "--model", "weights", "--trace-id", "0123456789ABCDEF", "--experimental-payload64", "--json"]),
+                      "--model", "weights", "--trace-id", "0123456789ABCDEF", "--experimental-payload64",
+                      "--ffmpeg-threads", "4", "--ffmpeg-filter-threads", "1", "--json"]),
                       redirect_stdout(out)):
                     self.assertEqual(cli.main(), 0)
                 self.assertEqual(output.read_bytes(), bytes.fromhex("0123456789abcdef"))
                 self.assertEqual(json.loads(out.getvalue())["trace_id"], "0123456789abcdef")
                 out = io.StringIO()
                 with (patch.object(sys, "argv", ["vwt-extract", str(output), "--model", "weights",
-                                                "--experimental-payload64", "--json"]), redirect_stdout(out)):
+                                                "--experimental-payload64", "--ffmpeg-threads", "4",
+                                                "--ffmpeg-filter-threads", "1", "--json"]), redirect_stdout(out)):
                     self.assertEqual(cli.extract_main(), 0)
                 self.assertEqual(json.loads(out.getvalue())["matches"][0]["trace_id"], "0123456789abcdef")
+
+    def test_invalid_thread_limits_fail_before_loading(self):
+        for flag in ('--ffmpeg-threads','--ffmpeg-filter-threads'):
+            for value in ('-1','1.5','true'):
+                with self.subTest(flag=flag,value=value):
+                    with (patch.object(cli,'load_videoseal_engine',side_effect=AssertionError('must not load')),
+                          patch.object(sys,'argv',['vwt-extract','input.mp4','--model','weights',flag,value]),
+                          redirect_stderr(io.StringIO())):
+                        with self.assertRaises(SystemExit) as error:
+                            cli.extract_main()
+                        self.assertEqual(error.exception.code,2)
 
     def test_identifier_length_must_match_explicit_format_before_loading(self):
         for identifier, flags in [("0123456789abcdef", []), ("31f4e1bf", ["--experimental-payload64"]),

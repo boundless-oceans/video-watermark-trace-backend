@@ -18,6 +18,8 @@ class Settings(BaseModel):
     data_dir: Path = Path("data")
     ffmpeg: Annotated[str, Field(strict=True, min_length=1)] = "ffmpeg"
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
+    ffmpeg_threads: Annotated[int, Field(strict=True, ge=0)] = 0
+    ffmpeg_filter_threads: Annotated[int, Field(strict=True, ge=0)] = 0
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30

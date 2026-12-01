@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult
-from .media import VideoInfo
+from .media import VideoInfo, validate_thread_limit
 from .profile import LEGACY_PROFILE, EXPERIMENTAL64_PROFILE
 
 if TYPE_CHECKING:
@@ -43,10 +43,15 @@ class VideoSealEngine:
     def __init__(
         self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None,
         *, experimental_payload64: bool = False,
+        ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
     ) -> None:
+        validate_thread_limit(ffmpeg_threads)
+        validate_thread_limit(ffmpeg_filter_threads)
         self._model = model
         self._cuda_model = cuda_model
         self._experimental_payload64 = experimental_payload64
+        self._ffmpeg_threads = ffmpeg_threads
+        self._ffmpeg_filter_threads = ffmpeg_filter_threads
 
     @property
     def profile_id(self) -> str:
@@ -76,6 +81,7 @@ class VideoSealEngine:
                 ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible_text, font_file=font_file,
                 probe_timeout_seconds=probe_timeout_seconds, use_cuda=self._cuda_model is not None,
                 experimental_payload64=self._experimental_payload64,
+                ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
             )
         except CudaEmbeddingError as error:
             self._cuda_model = None
@@ -89,13 +95,18 @@ class VideoSealEngine:
 
         return extract_video_with_model(source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
                                         probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span,
-                                        experimental_payload64=self._experimental_payload64)
+                                        experimental_payload64=self._experimental_payload64,
+                                        ffmpeg_threads=self._ffmpeg_threads,
+                                        ffmpeg_filter_threads=self._ffmpeg_filter_threads)
 
 
 def load_videoseal_engine(
     checkpoint: Path, *, device: str = "cpu", on_event: Callable[..., None] | None = None,
     experimental_payload64: bool = False,
+    ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
 ) -> VideoSealEngine:
+    validate_thread_limit(ffmpeg_threads)
+    validate_thread_limit(ffmpeg_filter_threads)
     if device not in {"cpu", "auto"}:
         raise ValueError("VideoSeal device must be cpu or auto.")
     try:
@@ -121,4 +132,5 @@ def load_videoseal_engine(
                 details = {"level": "WARNING", "reason": "initialization_failed", "error_type": type(error).__name__}
         if cuda_model is None and on_event is not None:
             on_event(event, **details)
-    return VideoSealEngine(model, cuda_model, experimental_payload64=experimental_payload64)
+    return VideoSealEngine(model, cuda_model, experimental_payload64=experimental_payload64,
+                           ffmpeg_threads=ffmpeg_threads, ffmpeg_filter_threads=ffmpeg_filter_threads)

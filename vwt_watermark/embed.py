@@ -43,6 +43,7 @@ def embed_video_with_model(
     ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
     probe_timeout_seconds: int = 30, use_cuda: bool = False,
     experimental_payload64: bool = False,
+    ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
 ) -> None:
     source, output = source.resolve(strict=True), output.absolute()
     if not source.is_file():
@@ -65,8 +66,9 @@ def embed_video_with_model(
         filters = [f"fps=fps={video.fps}:start_time=0", f"scale={video.width}:{video.height}"]
         if overlay:
             filters.append(overlay)
-        decoder = frame_decoder(ffmpeg, source, filters)
-        encoder = video_encoder(ffmpeg, source, staged_output, video)
+        decoder = frame_decoder(ffmpeg, source, filters, threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
+        encoder = video_encoder(ffmpeg, source, staged_output, video,
+                                threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
         produced = False
         with (
             ffmpeg_process(decoder, directory, decode=True) as reader,

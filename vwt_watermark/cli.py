@@ -12,6 +12,16 @@ from pathlib import Path
 from .engine import load_videoseal_engine
 
 
+def thread_limit(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("thread limit must be an integer") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("thread limit must be nonnegative (0 means automatic)")
+    return number
+
+
 def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description=description)
     parser.add_argument("input", type=Path)
@@ -20,6 +30,8 @@ def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="write one JSON result to standard output")
     parser.add_argument("--experimental-payload64", action="store_true",
                         help="opt in to experimental 64-bit embedding or legacy/64-bit extraction")
+    parser.add_argument("--ffmpeg-threads", type=thread_limit, default=0, help="video codec threads (0: automatic)")
+    parser.add_argument("--ffmpeg-filter-threads", type=thread_limit, default=0, help="filter threads (0: automatic)")
     return parser
 
 
@@ -35,6 +47,17 @@ def media_tools() -> tuple[str, str]:
     if ffmpeg is None or ffprobe is None:
         raise RuntimeError("ffmpeg and ffprobe must be available on PATH.")
     return str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
+
+
+def command_engine(args: argparse.Namespace):
+    options = {}
+    if args.experimental_payload64:
+        options["experimental_payload64"] = True
+    if args.ffmpeg_threads:
+        options["ffmpeg_threads"] = args.ffmpeg_threads
+    if args.ffmpeg_filter_threads:
+        options["ffmpeg_filter_threads"] = args.ffmpeg_filter_threads
+    return load_videoseal_engine(args.model, **options)
 
 
 def main() -> int:
@@ -54,8 +77,7 @@ def main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        engine = (load_videoseal_engine(args.model, experimental_payload64=True)
-                  if args.experimental_payload64 else load_videoseal_engine(args.model))
+        engine = command_engine(args)
         engine.embed(args.input, args.output, bytes.fromhex(args.trace_id),
                      ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -74,8 +96,7 @@ def extract_main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        engine = (load_videoseal_engine(args.model, experimental_payload64=True)
-                  if args.experimental_payload64 else load_videoseal_engine(args.model))
+        engine = command_engine(args)
         result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-extract: {error}", file=sys.stderr)

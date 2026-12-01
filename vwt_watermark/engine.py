@@ -1,51 +1,109 @@
 """Shared watermark operations; heavy dependencies load only when needed."""
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult
+from .media import VideoInfo
 
 if TYPE_CHECKING:
     import torch
 
 
+class CpuRetryRequired(RuntimeError):
+    """The engine disabled its failed accelerator; retry from the source once."""
+
+
 class WatermarkEngine(Protocol):
+    @property
+    def embedding_device(self) -> str: ...
+
+    @property
+    def window_seconds(self) -> float: ...
+
     def embed(
         self, source: Path, output: Path, identifier: bytes, *, ffmpeg: str, ffprobe: str,
         visible_text: str | None = None, font_file: Path | None = None,
+        probe_timeout_seconds: int = 30,
     ) -> None: ...
 
-    def extract(self, source: Path, *, ffmpeg: str, ffprobe: str) -> ExtractResult: ...
+    def extract(
+        self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,
+        video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
+    ) -> ExtractResult: ...
 
 
 class VideoSealEngine:
-    """Reuse a loaded CPU model across embedding and extraction operations."""
+    """Keep CPU extraction and optionally accelerate embedding with a second model."""
 
-    def __init__(self, model: "torch.jit.ScriptModule") -> None:
+    def __init__(self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None) -> None:
         self._model = model
+        self._cuda_model = cuda_model
+
+    @property
+    def embedding_device(self) -> str:
+        return "cpu" if self._cuda_model is None else "cuda"
+
+    @property
+    def window_seconds(self) -> float:
+        from .extract import WINDOW_SECONDS
+
+        return WINDOW_SECONDS
 
     def embed(
         self, source: Path, output: Path, identifier: bytes, *, ffmpeg: str, ffprobe: str,
         visible_text: str | None = None, font_file: Path | None = None,
+        probe_timeout_seconds: int = 30,
     ) -> None:
         from .embed import embed_video_with_model
+        from .videoseal import CudaEmbeddingError
 
-        embed_video_with_model(source, output, identifier, self._model, ffmpeg=ffmpeg,
-                               ffprobe=ffprobe, visible_text=visible_text, font_file=font_file)
+        try:
+            embed_video_with_model(
+                source, output, identifier, self._model if self._cuda_model is None else self._cuda_model,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible_text, font_file=font_file,
+                probe_timeout_seconds=probe_timeout_seconds, use_cuda=self._cuda_model is not None,
+            )
+        except CudaEmbeddingError as error:
+            self._cuda_model = None
+            raise CpuRetryRequired("Retry the export on CPU.") from (error.__cause__ or error)
 
-    def extract(self, source: Path, *, ffmpeg: str, ffprobe: str) -> ExtractResult:
+    def extract(
+        self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,
+        video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
+    ) -> ExtractResult:
         from .extract import extract_video_with_model
 
-        return extract_video_with_model(source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        return extract_video_with_model(source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                        probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span)
 
 
-def load_videoseal_engine(checkpoint: Path) -> VideoSealEngine:
+def load_videoseal_engine(
+    checkpoint: Path, *, device: str = "cpu", on_event: Callable[..., None] | None = None,
+) -> VideoSealEngine:
+    if device not in {"cpu", "auto"}:
+        raise ValueError("VideoSeal device must be cpu or auto.")
     try:
         import torch
     except ImportError:
         raise RuntimeError('Install the watermark dependencies with pip install -e ".[watermark]".') from None
 
-    from .videoseal import load_model
+    from .videoseal import load_model, load_cuda_embedding_model
 
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    return VideoSealEngine(load_model(checkpoint))
+    model = load_model(checkpoint)
+    cuda_model = None
+    if device == "auto":
+        event, details = "cuda_unavailable", {"reason": "pytorch_without_cuda"}
+        if torch.version.cuda is not None:
+            try:
+                if torch.cuda.is_available():
+                    cuda_model = load_cuda_embedding_model(checkpoint)
+                else:
+                    details = {"reason": "cuda_not_visible"}
+            except (OSError, ValueError, RuntimeError, torch.jit.Error) as error:
+                event = "cuda_fallback"
+                details = {"level": "WARNING", "reason": "initialization_failed", "error_type": type(error).__name__}
+        if cuda_model is None and on_event is not None:
+            on_event(event, **details)
+    return VideoSealEngine(model, cuda_model)

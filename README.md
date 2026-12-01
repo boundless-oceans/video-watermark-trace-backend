@@ -95,6 +95,8 @@ python -m vwt_api.worker
 
 也可以在 `config.yml` 的 `videoseal_model` 指定已下载的模型。执行器在启动时加载模型，按排队顺序处理 `embed` 和 `extract`。`python -m vwt_api.worker --once` 处理至多一条待办任务后退出，适合本机检查。每个数据目录运行一个执行器，重启后会重新领取中断的任务。处理状态与耗时以 JSON 日志输出到标准错误。
 
+执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
+
 默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示实际选用的设备。CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次。后续任务也使用 CPU，直到重启执行器。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。

@@ -7,6 +7,7 @@ import torch
 
 from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
+from .payload64 import decode_payload_candidates
 from .result import ExtractResult, TraceMatch
 from .videoseal import frame_batches, load_model
 
@@ -52,6 +53,7 @@ def extract_video(source: Path, checkpoint: Path, *, ffmpeg: str, ffprobe: str) 
 def extract_video_with_model(
     source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
+    experimental_payload64: bool = False,
 ) -> ExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
@@ -81,8 +83,12 @@ def extract_video_with_model(
         for window in detection_windows(scores, window_size):
             saw_frames = True
             trace_id, review_window = read_window(window)
-            if trace_id is not None:
-                matches[trace_id] = {"trace_id": trace_id, "start_ms": None, "end_ms": None}
+            identifiers = [trace_id] if trace_id is not None else []
+            if experimental_payload64:
+                identifiers.extend(candidate.identifier.hex()
+                                   for candidate in decode_payload_candidates(window.mean(dim=0).tolist()))
+            for identifier in identifiers:
+                matches[identifier] = {"trace_id": identifier, "start_ms": None, "end_ms": None}
             needs_review |= review_window
 
     if not saw_frames:

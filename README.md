@@ -76,12 +76,25 @@ vwt-embed 'input.mp4' --output 'visible.mp4' --trace-id 3b83de6b --visible-text 
 vwt-extract 'export.mp4' --json
 ```
 
-- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 接受八位十六进制测试编号。通过 API 提交的导出任务由服务端预留编号，成品通过水印回读校验后才登记供查档。
+- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 默认接受八位十六进制测试编号。通过 API 提交的导出任务由服务端预留编号，成品通过水印回读校验后才登记供查档。
 - 每次导出都嵌入隐形水印。`--visible-text` 可再叠加一段文字。Windows 优先使用系统微软雅黑，也可以用 `--font-file` 指定包含所需字符的字体。
 - 导出支持 MP4、MOV、MKV 中的 H.264/H.265 视频，输出固定帧率的 H.264 MP4。原 AAC 音轨直接复制，其他音轨转为 AAC。保留原片，输出路径的父目录须已存在，已有文件不可覆盖。加上 `--json` 时成功结果包含 `output` 和 `trace_id`。
 - 提取只需待查文件和本地模型，支持 FFmpeg 可解码的 MP4、MOV、MKV 和 WebM。加上 `--json` 时返回 `decode_status` 和 `matches`。匹配项包含候选编号，当前片段起止字段返回 `null`。
 - 提取每秒最多抽取约 8 帧，在约两秒一组的重叠窗口内合并四份重复载荷。校验通过返回 `candidate_found`。重复读数达到原型一致性阈值但校验未通过时返回 `inconclusive`。其余情况返回 `not_detected`。阈值来自小规模合成样本，检测效果仍需用实际视频验证。
 - 两个命令正常完成都返回 `0`。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
+
+## 独立工具的 64 位载荷实验选项
+
+两个独立命令均可显式添加 `--experimental-payload64`。嵌入时必须提供 **16 位十六进制编号**，使用 64 位编号加 64 位校验、重复两份的实验载荷；提取时同时检查旧、新两种格式。省略该选项时仍使用旧格式及旧提取路径。沿用上文的权重环境变量或额外指定 `--model`。
+
+```powershell
+vwt-embed 'input.mp4' --output 'experimental64.mp4' --trace-id 0123456789abcdef --experimental-payload64 --json
+vwt-extract 'experimental64.mp4' --experimental-payload64 --json
+```
+
+JSON 字段及退出码保持原样；新格式候选的 `trace_id` 为完整 16 位小写十六进制字符串，前导零保留。提取继续返回全部候选，不需要原片或预期编号。`inconclusive` 提示仍沿用旧格式的重复位启发式，尚未为 64 位格式独立标定。
+
+此选项只用于独立实验，未开放给 HTTP API 或 Worker，也不会签发或登记正式导出记录。局部视频测试成功不代表完整标准达标或性能改善。正式业务默认仍为 `videoseal-repeat32-v1`。
 
 ## 启动水印任务执行器
 

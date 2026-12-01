@@ -10,6 +10,7 @@ import torch
 from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
 from .profile import LEGACY_PROFILE
+from .payload64 import encode_payload64
 from .videoseal import embed_on_cuda, frame_batches, load_model
 
 
@@ -41,6 +42,7 @@ def embed_video_with_model(
     source: Path, output: Path, identifier: bytes, model: torch.jit.ScriptModule, *,
     ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
     probe_timeout_seconds: int = 30, use_cuda: bool = False,
+    experimental_payload64: bool = False,
 ) -> None:
     source, output = source.resolve(strict=True), output.absolute()
     if not source.is_file():
@@ -54,7 +56,7 @@ def embed_video_with_model(
     if video.codec not in {"h264", "hevc"}:
         raise ValueError("The primary video stream must use H.264 or H.265.")
     model.blender.scaling_w = LEGACY_PROFILE.embedding_strength
-    payload = checked_word(identifier) * COPIES
+    payload = encode_payload64(identifier) if experimental_payload64 else checked_word(identifier) * COPIES
     message = torch.tensor([[int(bit) for byte in payload for bit in f"{byte:08b}"]], dtype=torch.float32)
     with TemporaryDirectory(prefix=".vwt-", dir=output.parent) as staging:
         directory = Path(staging)

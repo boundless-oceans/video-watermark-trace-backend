@@ -21,3 +21,12 @@ LEGACY_PROFILE = WatermarkProfile(
     embedding_strength=0.4,
 )
 CURRENT_PROFILE_ID = LEGACY_PROFILE.profile_id
+
+# CLI opt-in only. The API's current profile remains the legacy format.
+EXPERIMENTAL64_PROFILE = WatermarkProfile(
+    profile_id="videoseal-repeat64-experimental-v1",
+    algorithm=LEGACY_PROFILE.algorithm,
+    payload_version="repeat64-check64-x2-v1",
+    model_sha256=LEGACY_PROFILE.model_sha256,
+    embedding_strength=LEGACY_PROFILE.embedding_strength,
+)

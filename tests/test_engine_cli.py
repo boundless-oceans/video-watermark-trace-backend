@@ -14,6 +14,58 @@ from vwt_watermark import cli
 
 
 class EngineCliTests(unittest.TestCase):
+    def test_experimental_commands_round_trip_all_64_bits(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory)/"source.mp4"
+            output = Path(directory)/"marked.mp4"
+            source.write_bytes(b"source fixture")
+            class FixtureEngine:
+                def embed(self, src, dst, identifier, **kwargs):
+                    if len(identifier) != 8:
+                        raise ValueError("64 bits required")
+                    dst.write_bytes(identifier)
+                def extract(self, src, **kwargs):
+                    return {"decode_status": "candidate_found", "matches": [
+                        {"trace_id": src.read_bytes().hex(), "start_ms": None, "end_ms": None}]}
+            def load(checkpoint, *, experimental_payload64=False):
+                if not experimental_payload64:
+                    raise RuntimeError("Experimental mode was not selected")
+                return FixtureEngine()
+            with (patch.object(cli, "load_videoseal_engine", load),
+                  patch.object(cli, "media_tools", return_value=("ffmpeg", "ffprobe"))):
+                out = io.StringIO()
+                with (patch.object(sys, "argv", ["vwt-embed", str(source), "--output", str(output),
+                      "--model", "weights", "--trace-id", "0123456789ABCDEF", "--experimental-payload64", "--json"]),
+                      redirect_stdout(out)):
+                    self.assertEqual(cli.main(), 0)
+                self.assertEqual(output.read_bytes(), bytes.fromhex("0123456789abcdef"))
+                self.assertEqual(json.loads(out.getvalue())["trace_id"], "0123456789abcdef")
+                out = io.StringIO()
+                with (patch.object(sys, "argv", ["vwt-extract", str(output), "--model", "weights",
+                                                "--experimental-payload64", "--json"]), redirect_stdout(out)):
+                    self.assertEqual(cli.extract_main(), 0)
+                self.assertEqual(json.loads(out.getvalue())["matches"][0]["trace_id"], "0123456789abcdef")
+
+    def test_identifier_length_must_match_explicit_format_before_loading(self):
+        for identifier, flags in [("0123456789abcdef", []), ("31f4e1bf", ["--experimental-payload64"]),
+                                  ("0123456789abcdeg", ["--experimental-payload64"])]:
+            with self.subTest(identifier=identifier, flags=flags):
+                with (patch.object(cli, "load_videoseal_engine", side_effect=AssertionError("must not load")),
+                      patch.object(sys, "argv", ["vwt-embed", "source.mp4", "--output", "out.mp4", "--model", "weights",
+                                                "--trace-id", identifier, *flags]), redirect_stderr(io.StringIO())):
+                    with self.assertRaises(SystemExit) as error:
+                        cli.main()
+                    self.assertEqual(error.exception.code, 2)
+
+    def test_experimental_load_failure_keeps_error_output_and_exit_one(self):
+        with (patch.object(cli, "load_videoseal_engine", side_effect=RuntimeError("experimental unavailable")),
+              patch.object(cli, "media_tools", return_value=("ffmpeg", "ffprobe")),
+              patch.object(sys, "argv", ["vwt-extract", "sample.mp4", "--model", "weights", "--experimental-payload64"]),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(cli.extract_main(), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("experimental unavailable", err.getvalue())
+
     def setUp(self):
         def legacy_call(*args, **kwargs):
             raise RuntimeError("legacy command path bypassed engine")

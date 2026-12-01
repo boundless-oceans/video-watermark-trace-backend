@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult
 from .media import VideoInfo
-from .profile import LEGACY_PROFILE
+from .profile import LEGACY_PROFILE, EXPERIMENTAL64_PROFILE
 
 if TYPE_CHECKING:
     import torch
@@ -40,11 +40,17 @@ class WatermarkEngine(Protocol):
 class VideoSealEngine:
     """Keep CPU extraction and optionally accelerate embedding with a second model."""
 
-    profile_id = LEGACY_PROFILE.profile_id
-
-    def __init__(self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None) -> None:
+    def __init__(
+        self, model: "torch.jit.ScriptModule", cuda_model: "torch.jit.ScriptModule | None" = None,
+        *, experimental_payload64: bool = False,
+    ) -> None:
         self._model = model
         self._cuda_model = cuda_model
+        self._experimental_payload64 = experimental_payload64
+
+    @property
+    def profile_id(self) -> str:
+        return (EXPERIMENTAL64_PROFILE if self._experimental_payload64 else LEGACY_PROFILE).profile_id
 
     @property
     def embedding_device(self) -> str:
@@ -69,6 +75,7 @@ class VideoSealEngine:
                 source, output, identifier, self._model if self._cuda_model is None else self._cuda_model,
                 ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible_text, font_file=font_file,
                 probe_timeout_seconds=probe_timeout_seconds, use_cuda=self._cuda_model is not None,
+                experimental_payload64=self._experimental_payload64,
             )
         except CudaEmbeddingError as error:
             self._cuda_model = None
@@ -81,11 +88,13 @@ class VideoSealEngine:
         from .extract import extract_video_with_model
 
         return extract_video_with_model(source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                                        probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span)
+                                        probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span,
+                                        experimental_payload64=self._experimental_payload64)
 
 
 def load_videoseal_engine(
     checkpoint: Path, *, device: str = "cpu", on_event: Callable[..., None] | None = None,
+    experimental_payload64: bool = False,
 ) -> VideoSealEngine:
     if device not in {"cpu", "auto"}:
         raise ValueError("VideoSeal device must be cpu or auto.")
@@ -112,4 +121,4 @@ def load_videoseal_engine(
                 details = {"level": "WARNING", "reason": "initialization_failed", "error_type": type(error).__name__}
         if cuda_model is None and on_event is not None:
             on_event(event, **details)
-    return VideoSealEngine(model, cuda_model)
+    return VideoSealEngine(model, cuda_model, experimental_payload64=experimental_payload64)

@@ -18,6 +18,8 @@ def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser.add_argument("--model", type=Path, default=os.environ.get("VWT_VIDEOSEAL_MODEL"),
                         help="path to y_256b_img.jit (defaults to VWT_VIDEOSEAL_MODEL)")
     parser.add_argument("--json", action="store_true", help="write one JSON result to standard output")
+    parser.add_argument("--experimental-payload64", action="store_true",
+                        help="opt in to experimental 64-bit embedding or legacy/64-bit extraction")
     return parser
 
 
@@ -38,12 +40,13 @@ def media_tools() -> tuple[str, str]:
 def main() -> int:
     parser = command_parser("vwt-embed", "Export a video with a watermark.")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--trace-id", required=True, help="eight hex digits for a test identifier")
+    parser.add_argument("--trace-id", required=True, help="8 hex digits, or 16 with --experimental-payload64")
     parser.add_argument("--visible-text", help="optional text to draw before embedding")
     parser.add_argument("--font-file", type=Path, help="font for visible text")
     args = parse_args(parser)
-    if not re.fullmatch(r"[0-9a-fA-F]{8}", args.trace_id):
-        parser.error("--trace-id must contain exactly eight hex digits")
+    digits = 16 if args.experimental_payload64 else 8
+    if not re.fullmatch(rf"[0-9a-fA-F]{{{digits}}}", args.trace_id):
+        parser.error(f"--trace-id must contain exactly {digits} hex digits")
     if args.visible_text is not None and (not args.visible_text.strip() or "\x00" in args.visible_text):
         parser.error("--visible-text must contain printable text")
     if args.font_file is not None and args.visible_text is None:
@@ -51,7 +54,8 @@ def main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        engine = load_videoseal_engine(args.model)
+        engine = (load_videoseal_engine(args.model, experimental_payload64=True)
+                  if args.experimental_payload64 else load_videoseal_engine(args.model))
         engine.embed(args.input, args.output, bytes.fromhex(args.trace_id),
                      ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -70,7 +74,8 @@ def extract_main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        engine = load_videoseal_engine(args.model)
+        engine = (load_videoseal_engine(args.model, experimental_payload64=True)
+                  if args.experimental_payload64 else load_videoseal_engine(args.model))
         result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-extract: {error}", file=sys.stderr)

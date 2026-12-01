@@ -1,4 +1,4 @@
-"""Experimental 64-bit codec; not selected by the production video pipeline."""
+"""Experimental 64-bit codec; not selected by the default business pipeline."""
 
 import hashlib
 import math
@@ -6,9 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .payload import COPIES, WORD_BITS, decode_checked_word
-from .profile import LEGACY_PROFILE
+from .profile import LEGACY_PROFILE, EXPERIMENTAL64_PROFILE
 
-PAYLOAD64_VERSION = "repeat64-check64-x2-v1"
+PAYLOAD64_VERSION = EXPERIMENTAL64_PROFILE.payload_version
 _DOMAIN = b"VWT64/v1\x00"
 
 

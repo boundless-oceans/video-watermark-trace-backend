@@ -15,6 +15,7 @@ from time import perf_counter, sleep
 
 from vwt_watermark.result import ExtractResult
 from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
+from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
 from .config import Settings, load_settings
 from .exports import export_path
@@ -74,6 +75,8 @@ def prepare_export(
     visible = f"{settings.visible_watermark_text} | {job.trace_id}" if job.visible_watermark else None
     verified = False
     try:
+        log_event("embedding_started", job_id=job.job_id, watermark_profile=job.watermark_profile,
+                  embedding_device=engine.embedding_device)
         engine.embed(
             job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
@@ -129,13 +132,17 @@ def run_worker(settings: Settings, *, once: bool) -> None:
         raise ValueError("Check the ffmpeg and ffprobe paths in config.yml.")
     ffmpeg, ffprobe = str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
     with worker_lock(settings.data_dir):
-        engine = load_videoseal_engine(settings.videoseal_model, device=settings.videoseal_device,
-                                      on_event=log_event, ffmpeg_threads=settings.ffmpeg_threads,
-                                      ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
+        default_engine = load_videoseal_engine(settings.videoseal_model, device=settings.videoseal_device,
+                                              on_event=log_event, ffmpeg_threads=settings.ffmpeg_threads,
+                                              ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
+        engines: dict[str, WatermarkEngine] = {default_engine.profile_id: default_engine}
         initialize_jobs(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
-                  embedding_device=engine.embedding_device, ffmpeg_threads=settings.ffmpeg_threads,
+                  embedding_device=default_engine.embedding_device,
+                  supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
+                                                        EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id)),
+                  ffmpeg_threads=settings.ffmpeg_threads,
                   ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         while True:
             job = claim_job(settings.data_dir)
@@ -146,16 +153,24 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                 continue
 
             start = perf_counter()
-            log_event("job_started", job_id=job.job_id, type=job.type, status="running")
+            log_event("job_started", job_id=job.job_id, type=job.type, status="running",
+                      watermark_profile=job.watermark_profile)
             outcome: ExtractResult | JobError | None
             try:
-                if job.watermark_profile != engine.profile_id:
+                engine = engines.get(job.watermark_profile)
+                if engine is None and job.watermark_profile == EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id:
+                    # Share weights only; VideoSealEngine creates a new cache for every embed call.
+                    engine = default_engine.cpu_cache_variant()
+                    engines[job.watermark_profile] = engine
+                if engine is None:
                     outcome = JobError(code="watermark_profile_unavailable",
                                        message="当前执行器不支持任务记录的水印版本，请核对部署版本。")
                 elif job.type == "embed":
                     try:
                         outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                     except CpuRetryRequired as error:
+                        if job.watermark_profile != LEGACY_PROFILE.profile_id:
+                            raise
                         log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
                                   error_type=type(error.__cause__ or error).__name__)
                         outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
@@ -178,6 +193,7 @@ def run_worker(settings: Settings, *, once: bool) -> None:
             error_code = outcome.code if isinstance(outcome, JobError) else None
             log_event("job_finished", level="ERROR" if error_code else "INFO", job_id=job.job_id,
                       type=job.type, status=status, error_code=error_code,
+                      watermark_profile=job.watermark_profile,
                       duration_ms=round((perf_counter() - start) * 1000))
             if once:
                 return

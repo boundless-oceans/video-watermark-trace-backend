@@ -57,6 +57,14 @@ class VideoSealEngine:
         self._ffmpeg_threads = ffmpeg_threads
         self._ffmpeg_filter_threads = ffmpeg_filter_threads
 
+    def cpu_cache_variant(self) -> "VideoSealEngine":
+        """Share CPU weights and options, with per-video caches and no GPU state."""
+        return VideoSealEngine(
+            self._model, experimental_payload64=self._experimental_payload64,
+            experimental_cpu_cache=True, ffmpeg_threads=self._ffmpeg_threads,
+            ffmpeg_filter_threads=self._ffmpeg_filter_threads,
+        )
+
     @property
     def profile_id(self) -> str:
         if self._experimental_cpu_cache:

@@ -19,7 +19,7 @@ class ThreadTests(unittest.TestCase):
         received = []
         def load(path,**options):
             received.append((options['ffmpeg_threads'],options['ffmpeg_filter_threads']))
-            return SimpleNamespace(embedding_device='cpu')
+            return VideoSealEngine(object())
         with TemporaryDirectory() as directory:
             with (patch('vwt_api.worker.load_videoseal_engine',load),
                   patch('vwt_api.worker.shutil.which',side_effect=lambda p:p),

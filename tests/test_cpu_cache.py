@@ -14,6 +14,55 @@ from vwt_watermark.engine import VideoSealEngine, load_videoseal_engine
 
 
 class CpuCacheTests(unittest.TestCase):
+    def test_cpu_variant_shares_weights_preserves_options_and_isolates_gpu(self):
+        for payload64 in (False, True):
+            with self.subTest(payload64=payload64):
+                cpu, gpu = object(), object()
+                original = VideoSealEngine(cpu, gpu, experimental_payload64=payload64,
+                                           ffmpeg_threads=4, ffmpeg_filter_threads=1)
+                variant = original.cpu_cache_variant()
+                self.assertEqual(original.embedding_device, 'cuda')
+                self.assertEqual(variant.embedding_device, 'cpu')
+                expected_profile = ('videoseal-repeat64-cpu-cache-experimental-v1' if payload64
+                                    else 'videoseal-repeat32-cpu-cache-experimental-v1')
+                self.assertEqual(variant.profile_id, expected_profile)
+                caches, calls = [], []
+                test = self
+
+                class Cache:
+                    def __init__(self, model):
+                        test.assertIs(model, cpu)
+                        caches.append(self)
+
+                def embed(src, dst, identifier, model, **options):
+                    self.assertIs(model, caches[-1])
+                    self.assertFalse(options['use_cuda'])
+                    calls.append((options['experimental_payload64'], options['ffmpeg_threads'],
+                                  options['ffmpeg_filter_threads']))
+
+                result = {'decode_status': 'not_detected', 'matches': []}
+
+                def extract(src, model, **options):
+                    self.assertIs(model, cpu)
+                    self.assertEqual(options['experimental_payload64'], payload64)
+                    self.assertEqual((options['ffmpeg_threads'], options['ffmpeg_filter_threads']), (4, 1))
+                    return result
+
+                with patch.dict(sys.modules, {
+                    'vwt_watermark.cached_repeat': SimpleNamespace(CachedRepeatEmbedder=Cache),
+                    'vwt_watermark.embed': SimpleNamespace(embed_video_with_model=embed),
+                    'vwt_watermark.extract': SimpleNamespace(extract_video_with_model=extract),
+                    'vwt_watermark.videoseal': SimpleNamespace(CudaEmbeddingError=RuntimeError),
+                }):
+                    for _ in range(2):
+                        variant.embed(Path('source'), Path('output'), b'12345678' if payload64 else b'1234',
+                                      ffmpeg='ffmpeg', ffprobe='ffprobe')
+                    self.assertEqual(variant.extract(Path('sample'), ffmpeg='ffmpeg', ffprobe='ffprobe'), result)
+                self.assertEqual(calls, [(payload64, 4, 1)] * 2)
+                self.assertEqual(len(caches), 2)
+                self.assertIsNot(caches[0], caches[1])
+                self.assertEqual(original.embedding_device, 'cuda')
+
     def test_cli_cache_composes_with_payload_overlay_and_thread_options(self):
         for payload64 in (False, True):
             with self.subTest(payload64=payload64), TemporaryDirectory() as directory:

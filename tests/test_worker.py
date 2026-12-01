@@ -37,7 +37,7 @@ class WorkerReadbackTests(unittest.TestCase):
             self.assertEqual(input_path, source)
             output_path.write_bytes(b"encoded video")
 
-        engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2)
+        engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2, embedding_device="cpu")
         with (
             patch("vwt_watermark.media.probe_video", return_value=SimpleNamespace(duration_seconds=seconds)),
         ):

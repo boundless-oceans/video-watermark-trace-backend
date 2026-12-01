@@ -125,7 +125,7 @@ vwt-extract 'cache.mp4' --json
 
 只支持 CPU 及已验证的官方模型配置，可与 `--visible-text`、线程参数和 `--experimental-payload64` 同时使用。实验载荷仍要求 16 位编号，读取时仍带 `--experimental-payload64`；读取无需缓存参数，`vwt-extract` 不接受 `--experimental-cpu-cache`。JSON 与退出码不变，已有文件不可覆盖。
 
-程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。该选项尚未提供给 Worker、HTTP 或 `config.yml`，默认业务配置仍是原版本，标准符合性仍需完整验收。
+程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。Worker 已支持按持久化版本执行旧载荷的缓存任务，HTTP 和 `config.yml` 尚未开放缓存选择，新业务任务仍使用原版本。64 位缓存仍限独立工具，标准符合性仍需完整验收。
 
 ## 启动水印任务执行器
 
@@ -141,9 +141,11 @@ python -m vwt_api.worker
 
 执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
 
-任务与成品在数据库中记录 `watermark_profile`，当前为 `videoseal-repeat32-v1`，对应算法、载荷版本、模型摘要及嵌入强度的固定定义。API 或 Worker 初始化时自动为旧表增加该列，将既有记录归为旧格式；重复初始化保留已有版本。任务受理后重试、重启和成品登记均沿用记录的版本，Worker 不支持该版本时返回任务错误 `watermark_profile_unavailable`。调查任务记录的是本次使用的解码配置，不代表已识别待查视频的原始格式。该字段目前仅内部使用，尚未提供多算法选择，也未改变视频中的载荷。
+任务与成品在数据库中记录 `watermark_profile`，新任务默认仍为 `videoseal-repeat32-v1`，对应算法、载荷版本、模型摘要及嵌入强度的固定定义。API 或 Worker 初始化时自动为旧表增加该列，将既有记录归为旧格式；重复初始化保留已有版本。任务受理后重试、重启和成品登记均沿用记录的版本，Worker 不支持该版本时返回任务错误 `watermark_profile_unavailable`。调查任务记录的是本次使用的解码配置，不代表已识别待查视频的原始格式。该字段目前仅内部使用，尚未提供多算法选择，也未改变视频中的载荷。
 
-默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示实际选用的设备。CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次。后续任务也使用 CPU，直到重启执行器。成品水印校验、调查提取和本地独立命令均使用 CPU。
+Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。首次遇到缓存任务时，通过 `VideoSealEngine.cpu_cache_variant()` 构造共享 CPU 权重的执行器，之后按任务版本复用执行器，每次导出新建视频缓存；缓存始终使用 CPU。两种模式使用同一旧载荷提取模型。未知版本及 64 位实验版本均明确拒绝，不能通过改写数据库版本来转换已受理任务。
+
+默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示默认执行器的设备；每次 `embedding_started` 记录本次实际设备及任务版本。旧模式 CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次；后续旧模式任务也使用 CPU，直到重启执行器。缓存模式失败不切换为旧传播方式。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
 - 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片未找到本次编号时删除成品。执行器日志事件 `export_watermark_readback` 记录采用的方式。

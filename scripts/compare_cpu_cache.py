@@ -15,6 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.summarize_cache_matrix import summarize
 from scripts.process_metrics import ProcessMetrics, require_psutil
+from scripts.video_quality import measure_quality
 from vwt_watermark.media import probe_video, sample_positions
 
 TRACE = '31f4e1bf'
@@ -93,12 +94,14 @@ def run_task(command, directory, timeout):
 
 
 def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600, task_timeout=180,
-            sample_resources=False):
+            sample_resources=False, measure_quality=False):
     for value in (budget_seconds, task_timeout):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
             raise ValueError('Budgets must be finite positive seconds.')
     if not isinstance(sample_resources, bool):
         raise ValueError('sample_resources must be a boolean.')
+    if not isinstance(measure_quality, bool):
+        raise ValueError('measure_quality must be a boolean.')
     if sample_resources:
         require_psutil()
     source, checkpoint = Path(source).resolve(strict=True), Path(checkpoint).resolve(strict=True)
@@ -117,7 +120,7 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
         kind = 'embed' if index < 4 else 'negative'
         spec = dict(source=str(source), model=str(checkpoint), ffmpeg=ffmpeg, ffprobe=ffprobe,
                     mode=mode, kind=kind, expected_frames=None, duration_seconds=None,
-                    sample_resources=sample_resources)
+                    sample_resources=sample_resources, measure_quality=measure_quality)
         report['tasks'].append(dict(name=f'{index+1}-{kind}-{mode}', kind=kind,
                                     status='not_executed', spec=spec))
     def publish():
@@ -208,6 +211,17 @@ def worker(spec):
     else:
         output = source
     result.update(metrics.result())
+    result['quality'] = {'status': 'not_requested' if spec['kind']=='embed' else 'not_applicable'}
+    if spec['kind']=='embed' and spec.get('measure_quality', False):
+        start = time.perf_counter()
+        try:
+            result['quality'] = measure_quality(spec['ffmpeg'], source, output,
+                                                timeout_seconds=min(30, remaining(deadline)))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            result['quality'] = {'status': 'failed', 'error': str(error)}
+            result['checks'].append({'status': 'processing_failed', 'phase': 'quality', 'error': str(error)})
+        result['quality']['seconds'] = time.perf_counter()-start
+        save(directory/'results.json', result)
     window = min(2., spec['duration_seconds'])
     positions = sample_positions(spec['duration_seconds'], window) if spec['kind']=='embed' else [0.]
     for offset in positions:
@@ -232,6 +246,7 @@ def main():
     parser.add_argument('--budget-seconds', type=float, default=600)
     parser.add_argument('--task-timeout', type=float, default=180)
     parser.add_argument('--sample-resources', action='store_true', help='sample embedding process-tree RSS/CPU; requires benchmark extra')
+    parser.add_argument('--measure-quality', action='store_true', help='compute PSNR/SSIM after export; shares task budget')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
@@ -245,7 +260,7 @@ def main():
             parser.error('ffmpeg and ffprobe must be available.')
         root = compare(args.source, args.checkpoint, args.work_dir, ffmpeg, ffprobe,
                        budget_seconds=args.budget_seconds, task_timeout=args.task_timeout,
-                       sample_resources=args.sample_resources)
+                       sample_resources=args.sample_resources, measure_quality=args.measure_quality)
         print(f'Report directory: {root}', flush=True)
         report = json.loads((root/'results.json').read_text(encoding='utf-8'))
         if report.get('interrupted'):

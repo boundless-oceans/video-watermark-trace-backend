@@ -25,6 +25,7 @@ class CompareTests(unittest.TestCase):
                 def worker(command, target, timeout):
                     spec = json.loads((target/'task.json').read_text())
                     self.assertTrue(spec['sample_resources'])
+                    self.assertTrue(spec['measure_quality'])
                     calls.append(spec['mode'])
                     if fail and len(calls)==1:
                         return {'status': 'processing_failed', 'exit_code': 1}
@@ -41,7 +42,7 @@ class CompareTests(unittest.TestCase):
                      patch('scripts.compare_cpu_cache.run_task', side_effect=worker), \
                      patch('scripts.compare_cpu_cache.require_psutil'), clock, coarse_clock:
                     output = compare(source, checkpoint, root/'runs', 'ffmpeg', 'ffprobe', budget_seconds=budget,
-                                     sample_resources=True)
+                                     sample_resources=True, measure_quality=True)
                 report = json.loads((output/'results.json').read_text())
                 self.assertEqual(len(report['tasks']), 5)
                 self.assertEqual(source.read_bytes(), b'source')
@@ -144,19 +145,31 @@ class CompareTests(unittest.TestCase):
         def extract(*args, **kwargs):
             self.assertFalse(state['active'], 'Readback must not be sampled')
             return {'decode_status': 'candidate_found', 'matches': [{'trace_id': '31f4e1bf'}]}
+        def quality(*args, **kwargs):
+            self.assertFalse(state['active'], 'Quality computation must not be sampled')
+            if state.get('quality_fail'): raise ValueError('quality unavailable')
+            return {'status': 'measured', 'psnr_db': 35., 'ssim': .98, 'psnr_identical': False}
         engine = SimpleNamespace(profile_id='videoseal-repeat32-v1', embed=embed, extract=extract)
         with TemporaryDirectory() as directory:
             root = Path(directory)
             spec = dict(directory=str(root), source=str(root/'source'), model='weights', kind='embed', mode='default',
                         ffmpeg='ffmpeg', ffprobe='ffprobe', expected_frames=50, duration_seconds=2.,
-                        timeout_seconds=10, sample_resources=True)
+                        timeout_seconds=10, sample_resources=True, measure_quality=True)
             with patch.dict(sys.modules, {'vwt_watermark.engine': SimpleNamespace(load_videoseal_engine=load)}), \
                  patch('scripts.compare_cpu_cache.ProcessMetrics', Tracker), \
                  patch('scripts.compare_cpu_cache.count_frames', return_value=50), \
+                 patch('scripts.compare_cpu_cache.measure_quality', side_effect=quality), \
                  patch('scripts.compare_cpu_cache.command'):
                 worker(spec)
                 result = json.loads((root/'results.json').read_text())
                 self.assertEqual(result['peak_tree_rss_mib'], 30.)
+                self.assertEqual(result['quality']['psnr_db'], 35.)
+                state['quality_fail'] = True
+                worker(spec)
+                result = json.loads((root/'results.json').read_text())
+                self.assertEqual(result['quality']['status'], 'failed')
+                self.assertTrue(any(c['status']=='processing_failed' and c['phase']=='quality' for c in result['checks']))
+                self.assertTrue(any(c['status']=='correct' for c in result['checks']))
                 state['fail'] = True
                 with self.assertRaisesRegex(RuntimeError, 'embedding failed'):
                     worker(spec)

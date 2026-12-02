@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from .result import ExtractResult
+from .result import ExtractResult, ResearchExtractResult
 from .media import VideoInfo, validate_thread_limit
 from .profile import (LEGACY_PROFILE, EXPERIMENTAL64_PROFILE,
                       EXPERIMENTAL_CPU_CACHE_PROFILE, EXPERIMENTAL64_CPU_CACHE_PROFILE)
@@ -119,6 +119,19 @@ class VideoSealEngine:
                                         experimental_payload64=self._experimental_payload64,
                                         ffmpeg_threads=self._ffmpeg_threads,
                                         ffmpeg_filter_threads=self._ffmpeg_filter_threads)
+
+
+    def extract_research(
+        self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,
+        video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
+    ) -> ResearchExtractResult:
+        if self._experimental_payload64:
+            raise ValueError('Experimental recovery supports only the legacy 32-bit identifier format.')
+        from .extract import extract_video_research_with_model
+        return extract_video_research_with_model(
+            source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+            probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span,
+            ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads)
 
 
 def load_videoseal_engine(

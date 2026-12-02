@@ -273,13 +273,27 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 ## 有限软判决研究原型
 
-`vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。此标准库函数仍仅用于离线实验，没有接入 CLI、API 或 Worker，不会自动改变现有读取结果。
+`vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。研究能力仅在独立提取 CLI 显式开启，不进入 API 或 Worker，也不会自动改变默认读取结果。
 
 先按分数大于零判 1（零判 0），用现有 32 位编号加 32 位校验规则检查；成功时只返回原候选，`attempts=1`。失败后固定选绝对值最小的 16 位（相同幅度按位序），尝试其中一至三位的所有组合，含原检查共 697 次，不因首次搜索命中停止。结果标记 `research_only=true`，包含研究方法标识、实际次数、弱位位置和全部 `candidates`；每项含 `trace_id` 和 `flipped_positions`。位序从 0 开始、字节高位在前，翻位列表按选中弱位的顺序记录。
 
 候选均仍需通过原校验；无候选、多候选和唯一候选必须由实验分别记录，不能只挑预期编号。弱位排序不是校准概率，32 位校验不是身份认证，增加尝试也增加误识别机会。16/3 根据现有开发样本提出，须用未参与选参的正样本及更多阴性验证；这里没有普适恢复率或标准达标结论。它只适用于旧 64 位字，不能用于 64 位编号实验格式。
 
 若分数来自离线双精度重算，必须保留此数值来源及原读取器决定，不将研究结果冒充生产解码结果。超出三位或不在所选弱位范围的错误不承诺恢复。合成边界、候选保留及调用次数测试见 `tests/test_soft_recovery.py`。
+
+共享引擎另提供显式研究方法 `VideoSealEngine.extract_research(...)`，只支持旧 32 位编号。它与默认 `extract(...)` 共用一次媒体检测流程，返回 `ResearchExtractResult`，保留 `original_result`，并单列 `recovered_matches`、各窗口来源及搜索次数；独立命令可显式启用，不用于 HTTP。只有原始无候选且需要复核的窗口参与搜索，明确未检出窗口标为 `not_eligible`，原始命中窗口标为 `not_needed`。
+
+每文件最多搜索前 32 个符合条件的窗口，恢复函数内校验合计不超过 22,304 次；其余符合条件窗口标为 `budget_skipped`，原解码继续。`budget_exhausted` 表示 32 次窗口调用额度已用完，不保证一定存在被跳过窗口。次数不包含原始解码已有的校验，预算不限制原有整片读取时间。候选保留窗口索引、翻位位置和恢复方法；多项结果不自动合并为唯一责任人。原始结果没有被研究候选改写，默认路径也不保存这些额外窗口记录。研究执行失败时抛出错误，不返回不完整成功结果。
+
+安装或更新本仓库的独立工具后，可以显式调用：
+
+```powershell
+vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-soft-recovery --json --ffmpeg-threads 4 --ffmpeg-filter-threads 1
+```
+
+该选项默认关闭，且不能与 `--experimental-payload64` 组合，加水印命令也不接受它。实验提示只写 stderr；`--json` 的 stdout 为单个完整研究结果。文本模式明确区分 `original:` 与 `recovered:`，保留所有恢复候选和窗口/翻位信息，并显示预算状态。默认不加开关时输出原有 `decode_status/matches`，不会增加研究字段。JSON 中 `original_result` 可以仍为不确定，同时 `recovered_matches` 非空，这表示仅研究恢复产生候选。
+
+命令退出 0 只表示执行完成，无候选或多候选也可能返回 0；不能据此认定身份或标准通过。参数错误返回 2、执行失败返回 1；执行失败时不向 stdout 写局部 JSON。研究能力仍未开放网页或 HTTP，安装版真实媒体烟测和完整误报验收需分别记录。
 
 ## 单短片 CPU 缓存对照
 

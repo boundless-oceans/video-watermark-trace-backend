@@ -5,6 +5,8 @@ from numbers import Real
 
 from .payload import decode_checked_word
 
+RECOVERY_METHOD = 'legacy-word-soft16-flip3-research-v1'
+
 
 def recover_legacy_scores(scores):
     """Try at most three flips among sixteen weakest of 64 aggregated scores.
@@ -29,7 +31,7 @@ def recover_legacy_scores(scores):
     word = 0
     for value in values:
         word = (word << 1) | int(value > 0)
-    result = dict(method='legacy-word-soft16-flip3-research-v1', research_only=True,
+    result = dict(method=RECOVERY_METHOD, research_only=True,
                   mode='original', max_attempts=697, attempts=1, weak_positions=[], candidates=[])
     identifier = decode_checked_word(word.to_bytes(8, 'big'))
     if identifier is not None:

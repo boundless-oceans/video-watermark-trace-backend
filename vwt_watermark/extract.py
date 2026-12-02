@@ -2,13 +2,15 @@
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import torch
 
 from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
 from .payload64 import decode_payload_candidates
-from .result import ExtractResult, TraceMatch
+from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceMatch
+from .recovery import RECOVERY_METHOD, recover_legacy_scores
 from .videoseal import frame_batches, load_model
 
 SAMPLE_FPS = 8
@@ -56,6 +58,30 @@ def extract_video_with_model(
     experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
 ) -> ExtractResult:
+    return cast(ExtractResult, _extract_video_core(
+        source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
+        video=video, time_span=time_span, experimental_payload64=experimental_payload64,
+        ffmpeg_threads=ffmpeg_threads, ffmpeg_filter_threads=ffmpeg_filter_threads))
+
+
+def extract_video_research_with_model(
+    source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
+    probe_timeout_seconds: int = 30, video: VideoInfo | None = None,
+    time_span: tuple[float, float] | None = None,
+    ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
+) -> ResearchExtractResult:
+    return cast(ResearchExtractResult, _extract_video_core(
+        source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
+        video=video, time_span=time_span, ffmpeg_threads=ffmpeg_threads,
+        ffmpeg_filter_threads=ffmpeg_filter_threads, research=True))
+
+
+def _extract_video_core(
+    source: Path, model: torch.jit.ScriptModule, *, ffmpeg: str, ffprobe: str,
+    probe_timeout_seconds: int = 30, video: VideoInfo | None = None,
+    time_span: tuple[float, float] | None = None, experimental_payload64: bool = False,
+    ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0, research: bool = False,
+) -> ExtractResult | ResearchExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
         raise ValueError("The input must be a video file.")
@@ -75,6 +101,12 @@ def extract_video_with_model(
     matches: dict[str, TraceMatch] = {}
     needs_review = False
     saw_frames = False
+    observation: ResearchExtractResult | None = None
+    if research:
+        observation = dict(schema_version=1, research_only=True, recovery_method=RECOVERY_METHOD,
+            original_result={'decode_status': 'not_detected', 'matches': []},
+            recovered_matches=[], windows=[], total_windows=0, searched_windows=0,
+            recovery_attempts=0, max_search_windows=32, max_attempts_per_window=697, budget_exhausted=False)
     with ffmpeg_process(decoder, decode=True) as reader, torch.inference_mode():
         assert reader.stdout is not None
         frames = frame_batches(reader.stdout, video, model.chunk_size)
@@ -92,9 +124,31 @@ def extract_video_with_model(
             for identifier in identifiers:
                 matches[identifier] = {"trace_id": identifier, "start_ms": None, "end_ms": None}
             needs_review |= review_window
+            if observation is not None:
+                index = observation['total_windows']
+                entry: ResearchWindow = dict(window_index=index, sampled_frames=len(window), original_trace_id=trace_id,
+                             original_review=review_window, recovery_status='not_needed', attempts=0, candidates=[])
+                if trace_id is None:
+                    if not review_window:
+                        entry['recovery_status'] = 'not_eligible'
+                    elif observation['searched_windows'] >= 32:
+                        entry['recovery_status'] = 'budget_skipped'
+                    else:
+                        reading = recover_legacy_scores(window.mean(dim=0).reshape(COPIES, WORD_BITS).mean(dim=0).tolist())
+                        entry.update(recovery_status='searched', attempts=reading['attempts'], candidates=reading['candidates'])
+                        observation['searched_windows'] += 1
+                        observation['recovery_attempts'] += reading['attempts']
+                        for candidate in reading['candidates']:
+                            observation['recovered_matches'].append(dict(candidate, window_index=index, recovery_method=RECOVERY_METHOD))
+                observation['windows'].append(entry)
+                observation['total_windows'] += 1
+                observation['budget_exhausted'] = observation['searched_windows'] >= 32
 
     if not saw_frames:
         raise ValueError("The input produced no video frames.")
-    if matches:
-        return {"decode_status": "candidate_found", "matches": list(matches.values())}
-    return {"decode_status": "inconclusive" if needs_review else "not_detected", "matches": []}
+    original_result: ExtractResult = {'decode_status': 'candidate_found', 'matches': list(matches.values())} if matches else {
+        'decode_status': 'inconclusive' if needs_review else 'not_detected', 'matches': []}
+    if observation is not None:
+        observation['original_result'] = original_result
+        return observation
+    return original_result

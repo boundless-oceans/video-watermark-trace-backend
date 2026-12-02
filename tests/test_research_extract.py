@@ -1,0 +1,116 @@
+import io
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+try:
+    import torch
+except ImportError:
+    torch = None
+
+
+@unittest.skipIf(torch is None, 'optional Torch dependency unavailable')
+class ResearchExtractTests(unittest.TestCase):
+    def window(self, error=False):
+        from vwt_watermark.payload import checked_word
+        values=[1. if byte&(1<<bit) else -1. for byte in checked_word(b'abcd')*4 for bit in range(7,-1,-1)]
+        if error:
+            for i in range(4):values[i*64+58]*=-.01
+        return torch.tensor([values]*2)
+
+    def execute(self, windows, research=True, fail=False):
+        from vwt_watermark import extract
+        from vwt_watermark.media import VideoInfo
+        from fractions import Fraction
+        state={'closed':False,'calls':0}
+        @contextmanager
+        def process(*a,**k):
+            try:yield SimpleNamespace(stdout=io.BytesIO())
+            finally:state['closed']=True
+        def detect(batch, video):
+            state['calls']+=1
+            return torch.zeros((len(batch),257,1))
+        def window_stream(batches,size):
+            list(batches)
+            yield from windows
+        with TemporaryDirectory() as directory:
+            source=Path(directory)/'input.mp4';source.write_bytes(b'original')
+            with patch.object(extract,'ffmpeg_process',process), \
+                 patch.object(extract,'frame_batches',return_value=iter([torch.zeros((2,3,1,1))])), \
+                 patch.object(extract,'detection_windows',side_effect=window_stream), \
+                 patch.object(extract,'recover_legacy_scores',side_effect=RuntimeError('recovery failed')) if fail else nullcontext():
+                fn=extract.extract_video_research_with_model if research else extract.extract_video_with_model
+                try:
+                    result=fn(source,SimpleNamespace(chunk_size=4,detect=detect),ffmpeg='ffmpeg',ffprobe='ffprobe',
+                              video=VideoInfo('h264',2,2,Fraction(25),Fraction(1),(),2.))
+                finally:
+                    self.assertEqual(source.read_bytes(),b'original')
+                    self.assertTrue(state['closed'])
+        self.assertEqual(state['calls'],1)
+        return result
+
+    def test_original_and_recovered_evidence_stay_separate(self):
+        windows=[self.window(),self.window(error=True)]
+        baseline=self.execute(windows,research=False)
+        result=self.execute(windows)
+        self.assertEqual(result['original_result'],baseline)
+        self.assertEqual(baseline,{'decode_status':'candidate_found','matches':[{'trace_id':b'abcd'.hex(),'start_ms':None,'end_ms':None}]})
+        self.assertEqual(result['searched_windows'],1)
+        self.assertEqual(result['recovery_attempts'],697)
+        self.assertEqual([w['recovery_status'] for w in result['windows']],['not_needed','searched'])
+        self.assertEqual(result['recovered_matches'][0]['trace_id'],b'abcd'.hex())
+        self.assertEqual(result['recovered_matches'][0]['window_index'],1)
+
+    def test_clear_negative_not_searched_and_default_never_recovers(self):
+        from vwt_watermark import extract
+        # Half positive, half negative copies give agreement .5, below review threshold.
+        window=torch.tensor([[1.]*128+[-1.]*128])
+        with patch.object(extract,'recover_legacy_scores',side_effect=AssertionError('must not search')):
+            result=self.execute([window])
+            baseline=self.execute([self.window(error=True)],research=False)
+        self.assertEqual(result['original_result']['decode_status'],'not_detected')
+        self.assertEqual(result['windows'][0]['recovery_status'],'not_eligible')
+        self.assertEqual(result['recovery_attempts'],0)
+        self.assertEqual(baseline['decode_status'],'inconclusive')
+
+    def test_budget_preserves_original_decisions_and_skips_extra_windows(self):
+        result=self.execute([self.window(error=True)]*33)
+        self.assertEqual(result['total_windows'],33)
+        self.assertEqual(result['searched_windows'],32)
+        self.assertEqual(result['recovery_attempts'],32*697)
+        self.assertTrue(result['budget_exhausted'])
+        self.assertEqual(result['windows'][-1]['recovery_status'],'budget_skipped')
+        self.assertEqual(result['original_result'],{'decode_status':'inconclusive','matches':[]})
+
+    def test_recovery_failure_closes_decoder_and_empty_input_is_error(self):
+        with self.assertRaisesRegex(RuntimeError,'recovery failed'):self.execute([self.window(error=True)],fail=True)
+        with self.assertRaisesRegex(ValueError,'no video frames'):self.execute([])
+
+    def test_engine_rejects_payload64_before_media_access(self):
+        from vwt_watermark.engine import VideoSealEngine
+        with self.assertRaises(ValueError):
+            VideoSealEngine(object(),experimental_payload64=True).extract_research(Path('missing'),ffmpeg='ffmpeg',ffprobe='ffprobe')
+
+    def test_multiple_recovered_candidates_are_not_collapsed(self):
+        from vwt_watermark import extract
+        candidates=[{'trace_id':'01020304','flipped_positions':[0]},
+                    {'trace_id':'05060708','flipped_positions':[1]}]
+        with patch.object(extract,'recover_legacy_scores',return_value={'attempts':697,'candidates':candidates}):
+            result=self.execute([self.window(error=True)])
+        self.assertEqual(result['windows'][0]['candidates'],candidates)
+        self.assertEqual([c['trace_id'] for c in result['recovered_matches']],['01020304','05060708'])
+        self.assertEqual(result['original_result']['matches'],[])
+
+    def test_engine_passes_options_and_uses_cpu_model(self):
+        from vwt_watermark.engine import VideoSealEngine
+        from vwt_watermark import extract
+        cpu=object();engine=VideoSealEngine(cpu,object(),ffmpeg_threads=4,ffmpeg_filter_threads=1)
+        with patch.object(extract,'extract_video_research_with_model',return_value={'fixture':True}) as call:
+            self.assertEqual(engine.extract_research(Path('input'),ffmpeg='ffmpeg',ffprobe='ffprobe',time_span=(0.,2.)),{'fixture':True})
+        self.assertIs(call.call_args.args[1],cpu)
+        self.assertEqual(call.call_args.kwargs['ffmpeg_threads'],4)
+        self.assertEqual(call.call_args.kwargs['ffmpeg_filter_threads'],1)
+        self.assertEqual(call.call_args.kwargs['time_span'],(0.,2.))

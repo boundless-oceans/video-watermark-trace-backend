@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from scripts.soft_recovery import recover_legacy_scores
+from vwt_watermark.recovery import recover_legacy_scores
 from vwt_watermark.payload import checked_word
 
 
@@ -11,6 +11,10 @@ def scores_for(identifier=b'\x01\x02\x03\x04'):
 
 
 class SoftRecoveryTests(unittest.TestCase):
+    def test_source_script_keeps_the_same_function(self):
+        from scripts.soft_recovery import recover_legacy_scores as compatibility
+        self.assertIs(compatibility,recover_legacy_scores)
+
     def test_valid_original_does_not_expand_search(self):
         scores=scores_for();before=scores[:]
         result=recover_legacy_scores(scores)
@@ -46,7 +50,7 @@ class SoftRecoveryTests(unittest.TestCase):
         def validate(word):
             calls.append(word)
             return b'abcd' if len(calls)==2 else b'efgh' if len(calls)==3 else None
-        with patch('scripts.soft_recovery.decode_checked_word',side_effect=validate):
+        with patch('vwt_watermark.recovery.decode_checked_word',side_effect=validate):
             result=recover_legacy_scores([0.]*64)
         self.assertEqual(len(calls),697)
         self.assertEqual(len(set(calls)),697)
@@ -58,6 +62,6 @@ class SoftRecoveryTests(unittest.TestCase):
 
     def test_invalid_inputs_rejected_before_checksum(self):
         for scores in ([],[0.]*63,[0.]*65,[True]*64,['1']*64,[float('nan')]*64,[float('inf')]*64):
-            with self.subTest(value=str(scores)[:25]), patch('scripts.soft_recovery.decode_checked_word') as check:
+            with self.subTest(value=str(scores)[:25]), patch('vwt_watermark.recovery.decode_checked_word') as check:
                 with self.assertRaises(ValueError):recover_legacy_scores(scores)
                 check.assert_not_called()

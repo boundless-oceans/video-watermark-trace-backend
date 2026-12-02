@@ -255,6 +255,22 @@ python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/resul
 
 回读无候选时，提取器的 `inconclusive`（不确定）会单独保留；正样本明确未检出为 `not_detected`，无水印对照明确无候选为 `no_candidate`。不确定结果无论来自正样本还是无水印对照，都不算通过；该启发式也不证明水印存在。任何阴性候选仍记为 `unexpected_candidate`。旧报告若把不确定空结果记成 `not_detected` 或 `no_candidate`，汇总器会依据同项原始 `reading.decode_status` 和空 `matches` 恢复为 `inconclusive`，不修改输入报告；缺少这份原始证据时不推断。
 
+## 离线窗口分数分析
+
+`scripts.score_analysis.analyze_window_scores(scores, expected_packet=None)` 是评测用纯 Python 函数，不运行模型、读取视频或产生候选编号。`scores` 接收非空 N×256 的列表/元组，元素必须为有限数字，不接受布尔值；后续可将捕获的 Torch 窗口转换成列表后分析。本函数不是命令行程序。
+
+返回时间均值、四副本聚合分数、副本一致率和描述性分数幅度；不提供预期载荷时 `errors=null`。可用以下合成输入验证导入，不需要 Torch：
+
+```python
+from scripts.score_analysis import analyze_window_scores
+result = analyze_window_scores([[-1.0] * 256])
+print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
+```
+
+受控正样本可提供 32 字节、四份相同 64 位字组成的 `expected_packet`，仅用于读取结束后的计分。此时返回各副本及聚合后错误数、编号/校验位错误数、错误位置、受影响字节位置和连续错误段。位置从 0 开始，字节内高位在前；0–31 位为编号，32–63 位为校验，原始 256 位按四副本连续排列。错误段包含 `start/length`。这些统计针对窗口时间均值，不是逐帧误码率；预期码字不会参与聚合或修复，输入也不会被修改。该布局不适用于 64 位编号的两副本实验格式。
+
+分析采用 Python 双精度重算，零值按 0 判位；接近零时可能与原 Torch float32 判位不同，返回的 `arithmetic` 明确标注这一点。原提取器独立捕获的候选与状态才是实际读取结果。分数幅度和副本一致率均不是校准概率，也不验证水印身份。本工具不校验预期码字的来源，不能用于阴性样本针对已知编号“找答案”。验证见 `tests/test_score_analysis.py`。
+
 ## 单短片 CPU 缓存对照
 
 安装水印依赖并取得模型后，在仓库根目录运行以下命令。输入应为已获授权、尚未加水印、时长可探测且不超过 30 秒的短片；命令直接使用该文件，不自动裁剪或归一化。建议先从数秒低分辨率视频开始。

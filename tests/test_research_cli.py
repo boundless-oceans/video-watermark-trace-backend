@@ -1,0 +1,70 @@
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from vwt_watermark import cli
+
+
+def fixture():
+    return dict(schema_version=1,research_only=True,recovery_method='research-method',
+        original_result={'decode_status':'inconclusive','matches':[]},
+        recovered_matches=[{'trace_id':v,'window_index':i,'flipped_positions':[i],
+                            'recovery_method':'research-method'} for i,v in enumerate(('01020304','05060708'))],
+        windows=[],total_windows=33,searched_windows=32,recovery_attempts=22304,
+        max_search_windows=32,max_attempts_per_window=697,budget_exhausted=True)
+
+
+class ResearchCliTests(unittest.TestCase):
+    def call(self, args, engine, entry=None):
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(cli,'command_engine',return_value=engine), \
+             patch.object(cli,'media_tools',return_value=('ffmpeg','ffprobe')), \
+             patch.object(sys,'argv',['vwt-extract','input.mp4','--model','model.jit',*args]), \
+             redirect_stdout(out),redirect_stderr(err):
+            code=(entry or cli.extract_main)()
+        return code,out.getvalue(),err.getvalue()
+
+    def test_opt_in_json_preserves_full_research_result_and_uses_only_research(self):
+        engine=SimpleNamespace(extract=Mock(),extract_research=Mock(return_value=fixture()))
+        code,out,err=self.call(['--experimental-soft-recovery','--json'],engine)
+        self.assertEqual(code,0)
+        self.assertEqual(json.loads(out),fixture())
+        self.assertIn('experimental',err.lower())
+        engine.extract.assert_not_called()
+        engine.extract_research.assert_called_once()
+
+    def test_text_distinguishes_sources_all_candidates_and_budget(self):
+        data=fixture();data['original_result']={'decode_status':'candidate_found','matches':[{'trace_id':'11111111','start_ms':None,'end_ms':None}]}
+        code,out,_=self.call(['--experimental-soft-recovery'],SimpleNamespace(extract_research=Mock(return_value=data)))
+        self.assertEqual(code,0)
+        for expected in ('research_only','original: 11111111','recovered: 01020304','recovered: 05060708','budget_exhausted=True'):
+            self.assertIn(expected,out)
+
+    def test_default_output_and_successful_empty_research(self):
+        original={'decode_status':'not_detected','matches':[]}
+        engine=SimpleNamespace(extract=Mock(return_value=original),extract_research=Mock())
+        code,out,err=self.call(['--json'],engine)
+        self.assertEqual((code,json.loads(out),err),(0,original,''))
+        engine.extract_research.assert_not_called()
+        data=fixture();data['recovered_matches']=[];data['original_result']=original
+        self.assertEqual(self.call(['--experimental-soft-recovery','--json'],SimpleNamespace(extract_research=Mock(return_value=data)))[0],0)
+
+    def test_conflicts_and_embed_rejection_happen_before_media_or_model(self):
+        for entry,args in ((cli.extract_main,['--experimental-soft-recovery','--experimental-payload64']),
+                           (cli.main,['--experimental-soft-recovery','--output','out.mp4','--trace-id','01020304'])):
+            with self.subTest(entry=entry.__name__), patch.object(cli,'media_tools') as media, \
+                 patch.object(cli,'command_engine') as load:
+                with patch.object(sys,'argv',['command','input.mp4','--model','model.jit',*args]),redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:entry()
+                self.assertEqual(error.exception.code,2)
+                media.assert_not_called();load.assert_not_called()
+
+    def test_research_error_has_no_partial_stdout(self):
+        engine=SimpleNamespace(extract_research=Mock(side_effect=RuntimeError('failed research')))
+        code,out,err=self.call(['--experimental-soft-recovery','--json'],engine)
+        self.assertEqual((code,out),(1,''))
+        self.assertIn('failed research',err)

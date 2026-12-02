@@ -96,17 +96,35 @@ def main() -> int:
 
 def extract_main() -> int:
     parser = command_parser("vwt-extract", "Extract candidate trace identifiers from a video.")
+    parser.add_argument('--experimental-soft-recovery', action='store_true',
+                        help='legacy-only research recovery; keep original and recovered evidence separate')
     args = parse_args(parser)
+    if args.experimental_soft_recovery and args.experimental_payload64:
+        parser.error('--experimental-soft-recovery cannot be combined with --experimental-payload64')
+    if args.experimental_soft_recovery:
+        print('vwt-extract: experimental recovery; checksum validation does not authenticate an identity.', file=sys.stderr)
     try:
         ffmpeg, ffprobe = media_tools()
 
         engine = command_engine(args)
-        result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        if args.experimental_soft_recovery:
+            result = engine.extract_research(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        else:
+            result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-extract: {error}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(result))
+    elif args.experimental_soft_recovery:
+        print(f"research_only=True method={result['recovery_method']}")
+        print(f"original_result: {result['original_result']['decode_status']}")
+        for match in result['original_result']['matches']:
+            print(f"original: {match['trace_id']}")
+        for match in result['recovered_matches']:
+            print(f"recovered: {match['trace_id']} window={match['window_index']} flips={match['flipped_positions']}")
+        print(f"searched_windows={result['searched_windows']} recovery_attempts={result['recovery_attempts']} "
+              f"budget_exhausted={result['budget_exhausted']}")
     else:
         print(result["decode_status"])
         for match in result["matches"]:

@@ -237,3 +237,113 @@ python scripts/benchmark_export.py --source 'input.mp4' --checkpoint 'test-media
 ```
 
 脚本分别计量纯 FFmpeg 解码和编码、完整嵌入与编码、模型嵌入调用。各组件在流水线中会重叠运行，这些计时不能直接相加或相减。它会把短成品用流复制接成长文件，再对同一成品比较完整回读与片头、中段、片尾抽检，并用无水印成品做对照。默认在 `test-media/export-performance/` 下生成视频和 `results.json`。重复片段用于比较耗时，实际连续长录像的效果需另测。
+
+## 离线汇总 CPU 缓存评测报告
+
+`scripts/summarize_cache_matrix.py` 读取 S 轮这类多样本矩阵 JSON 报告，只需 Python 标准库，不加载 PyTorch、视频或模型。媒体执行入口仍是本地实验脚本，后续单独整理；真实报告和视频不纳入 Git。原 `benchmark_export.py` 的报告结构不同，不适用于此命令。
+
+```powershell
+python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/results.json'
+python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/results.json' --output 'test-media/cache-summary.json'
+```
+
+默认向标准输出打印 JSON，`--output` 创建新文件；已有文件及原报告均受保护，写入失败或输入结构错误返回退出码 2。缺失输出目录不会自动创建。命令成功汇总时返回 0，报告中记录的测试失败仍原样展示；退出码 0 不代表水印或完整验收通过。
+
+摘要按 `samples[].normalized` 与导出任务的 `spec.source` 精确分组，输出每模式的单次时间、均值、纳入次数、排除原因及摘要一致性。已完成且严格帧数和正数计时有效的导出才纳入均值；两种模式各至少两次有效测量才计算耗时变化，负值表示缓存更慢。缺少资源指标为 `null`，不冒充零占用。
+
+`task_states` 和 `checks` 保留失败、超时、未执行及各类读取状态；`all_tasks_completed` 只描述已列出的任务，`all_recorded_checks_passed` 只描述报告里记录的检查，缺少读取证据或已有失败时为 `false`。它们不证明测试矩阵完整、媒体未被改动或标准达标。同模式摘要比较不足两份或缺少摘要时为 `null`。固定算例与异常输入验证见 `tests/test_benchmark_summary.py`。
+
+回读无候选时，提取器的 `inconclusive`（不确定）会单独保留；正样本明确未检出为 `not_detected`，无水印对照明确无候选为 `no_candidate`。不确定结果无论来自正样本还是无水印对照，都不算通过；该启发式也不证明水印存在。任何阴性候选仍记为 `unexpected_candidate`。旧报告若把不确定空结果记成 `not_detected` 或 `no_candidate`，汇总器会依据同项原始 `reading.decode_status` 和空 `matches` 恢复为 `inconclusive`，不修改输入报告；缺少这份原始证据时不推断。
+
+## 离线窗口分数分析
+
+`scripts.score_analysis.analyze_window_scores(scores, expected_packet=None)` 是评测用纯 Python 函数，不运行模型、读取视频或产生候选编号。`scores` 接收非空 N×256 的列表/元组，元素必须为有限数字，不接受布尔值；后续可将捕获的 Torch 窗口转换成列表后分析。本函数不是命令行程序。
+
+返回时间均值、四副本聚合分数、副本一致率和描述性分数幅度；不提供预期载荷时 `errors=null`。可用以下合成输入验证导入，不需要 Torch：
+
+```python
+from scripts.score_analysis import analyze_window_scores
+result = analyze_window_scores([[-1.0] * 256])
+print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
+```
+
+受控正样本可提供 32 字节、四份相同 64 位字组成的 `expected_packet`，仅用于读取结束后的计分。此时返回各副本及聚合后错误数、编号/校验位错误数、错误位置、受影响字节位置和连续错误段。位置从 0 开始，字节内高位在前；0–31 位为编号，32–63 位为校验，原始 256 位按四副本连续排列。错误段包含 `start/length`。这些统计针对窗口时间均值，不是逐帧误码率；预期码字不会参与聚合或修复，输入也不会被修改。该布局不适用于 64 位编号的两副本实验格式。
+
+分析采用 Python 双精度重算，零值按 0 判位；接近零时可能与原 Torch float32 判位不同，返回的 `arithmetic` 明确标注这一点。原提取器独立捕获的候选与状态才是实际读取结果。分数幅度和副本一致率均不是校准概率，也不验证水印身份。本工具不校验预期码字的来源，不能用于阴性样本针对已知编号“找答案”。验证见 `tests/test_score_analysis.py`。
+
+## 有限软判决研究原型
+
+`vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。研究能力仅在独立提取 CLI 显式开启，不进入 API 或 Worker，也不会自动改变默认读取结果。
+
+先按分数大于零判 1（零判 0），用现有 32 位编号加 32 位校验规则检查；成功时只返回原候选，`attempts=1`。失败后固定选绝对值最小的 16 位（相同幅度按位序），尝试其中一至三位的所有组合，含原检查共 697 次，不因首次搜索命中停止。结果标记 `research_only=true`，包含研究方法标识、实际次数、弱位位置和全部 `candidates`；每项含 `trace_id` 和 `flipped_positions`。位序从 0 开始、字节高位在前，翻位列表按选中弱位的顺序记录。
+
+候选均仍需通过原校验；无候选、多候选和唯一候选必须由实验分别记录，不能只挑预期编号。弱位排序不是校准概率，32 位校验不是身份认证，增加尝试也增加误识别机会。16/3 根据现有开发样本提出，须用未参与选参的正样本及更多阴性验证；这里没有普适恢复率或标准达标结论。它只适用于旧 64 位字，不能用于 64 位编号实验格式。
+
+若分数来自离线双精度重算，必须保留此数值来源及原读取器决定，不将研究结果冒充生产解码结果。超出三位或不在所选弱位范围的错误不承诺恢复。合成边界、候选保留及调用次数测试见 `tests/test_soft_recovery.py`。
+
+共享引擎另提供显式研究方法 `VideoSealEngine.extract_research(...)`，只支持旧 32 位编号。它与默认 `extract(...)` 共用一次媒体检测流程，返回 `ResearchExtractResult`，保留 `original_result`，并单列 `recovered_matches`、各窗口来源及搜索次数；独立命令可显式启用，不用于 HTTP。只有原始无候选且需要复核的窗口参与搜索，明确未检出窗口标为 `not_eligible`，原始命中窗口标为 `not_needed`。
+
+每文件最多搜索前 32 个符合条件的窗口，恢复函数内校验合计不超过 22,304 次；其余符合条件窗口标为 `budget_skipped`，原解码继续。`budget_exhausted` 表示 32 次窗口调用额度已用完，不保证一定存在被跳过窗口。次数不包含原始解码已有的校验，预算不限制原有整片读取时间。候选保留窗口索引、翻位位置和恢复方法；多项结果不自动合并为唯一责任人。原始结果没有被研究候选改写，默认路径也不保存这些额外窗口记录。研究执行失败时抛出错误，不返回不完整成功结果。
+
+安装或更新本仓库的独立工具后，可以显式调用：
+
+```powershell
+vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-soft-recovery --json --ffmpeg-threads 4 --ffmpeg-filter-threads 1
+```
+
+该选项默认关闭，且不能与 `--experimental-payload64` 组合，加水印命令也不接受它。实验提示只写 stderr；`--json` 的 stdout 为单个完整研究结果。文本模式明确区分 `original:` 与 `recovered:`，保留所有恢复候选和窗口/翻位信息，并显示预算状态。默认不加开关时输出原有 `decode_status/matches`，不会增加研究字段。JSON 中 `original_result` 可以仍为不确定，同时 `recovered_matches` 非空，这表示仅研究恢复产生候选。
+
+命令退出 0 只表示执行完成，无候选或多候选也可能返回 0；不能据此认定身份或标准通过。参数错误返回 2、执行失败返回 1；执行失败时不向 stdout 写局部 JSON。研究能力仍未开放网页或 HTTP。
+
+安装版烟测已验证实际生成的控制台命令：默认/实验读取保留相同原始结果，学校压缩片可以实验恢复，游戏的四位错误片保持未恢复，原始命中和明确阴性均不额外搜索；源码目录外再次验证一组命令结果相同。临时安装环境共享现有模型依赖，不代表无需 Python/PyTorch 或 U 盘免安装发布。完整误报率与标准验收尚未完成，详情见 `docs/水印引擎实施计划.md` 的 AO 记录。
+
+## 单短片 CPU 缓存对照
+
+安装水印依赖并取得模型后，在仓库根目录运行以下命令。输入应为已获授权、尚未加水印、时长可探测且不超过 30 秒的短片；命令直接使用该文件，不自动裁剪或归一化。建议先从数秒低分辨率视频开始。
+
+```powershell
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --budget-seconds 600 --task-timeout 180
+```
+
+固定串行运行默认→缓存→缓存→默认四次导出，每个任务使用独立 CPU 子进程，最后再对无水印源做一次读取。两种模式均使用旧 32 位载荷、测试编号 `31f4e1bf`、CPU 模型最多四线程、FFmpeg 编解码/滤镜 4/1。读取使用至多两秒窗口；短片三个位置可能重叠，不能当作三个独立视频。加载、嵌入加编码和回读分别计时，输出严格解码并核对原片/成品帧数。冷进程测试不能直接外推长期运行的 Worker 性能。
+
+`--ffmpeg`、`--ffprobe` 可指定工具路径，默认从 PATH 查找；本命令不读取后端 `config.yml`。`--work-dir` 默认为 `test-media/cpu-cache-comparison`，每轮新建独立 `run-*` 子目录，保留原始 `results.json`、可由离线汇总命令读取的 `summary.json`、子任务参数、日志和成品。原片保持不变。
+
+任务超时会终止本次拥有的子进程树，保留失败状态并在剩余预算内继续其他任务；预算耗尽的后续任务保留为未执行。Ctrl+C 中断会清理当前子进程树并保存已有结果。预算覆盖准备、加载、导出及验证，进程终止与报告落盘可能有少量额外开销。
+
+退出码 0 表示本轮全部计划任务执行且记录检查通过，1 表示失败/超时/预算不足、读取未通过或请求的画质计算失败，2 表示输入或配置错误，已捕获的中断返回 130。默认五个任务，不采样内存/CPU，对应字段为 `null`；模型调用细分时间、完整攻击矩阵、长片及标准验收尚未接入。原 `scripts/benchmark_export.py` 保留原行为。
+
+如需采集资源，先在运行评测的 Python 环境手动安装轻量可选依赖，再加开关：
+
+```powershell
+python -m pip install -e ".[benchmark]"
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --sample-resources
+```
+
+采样开关默认关闭，禁用时不导入 psutil；启用但缺依赖时，在探测素材或加载模型前明确报错，不自动安装。采样只覆盖嵌入加编码，加载和回读单独计时；加载后的模型仍驻留内存，因此阶段 RSS 包含模型占用。每 0.2 秒对本进程与递归子进程采样，RSS 求和可能重复计共享页，并会遗漏短峰值；CPU 按单核 100% 计，允许大于 100%，不能当作整机百分比。
+
+原始报告记录 `peak_tree_rss_mib`、`peak_cpu_one_core_100`、`rss_samples`、`cpu_samples`、`sampling_errors` 与 psutil 版本。CPU 首次调用只建立基线；阶段太短时 CPU 可能仍为 null。有任意采样错误时，正式资源字段置 null，`observed_peak_*` 仅保留此前完整采样的观测值供排查，不代表整段测量完整。禁用及无水印读取任务不伪造资源数值。离线汇总沿用非空正式字段，错误及采样次数详原始 JSON；水印检查通过不等于资源测量有效。
+
+画质计算同样默认关闭，可在命令末尾增加 `--measure-quality`，也可与资源采样组合：
+
+```powershell
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --measure-quality
+```
+
+每份成品通过严格帧数核对后，FFmpeg 分别计算 PSNR 和 SSIM；两输入统一为 8 位 YUV420P、按帧序号对齐，不额外缩放，也不重复最后一帧。它衡量包含水印和编码损失在内的像素差异，不评价播放时序、HDR 或完整色彩管理。指标没有内置合格阈值，不能替代人工画质及标准验收。
+
+原始报告各任务的 `result.quality` 保存 `status`、`psnr_db`、`psnr_identical`、`ssim` 和独立计时 `seconds`。PSNR 正无穷表示本次对齐后的 YUV420P 数据没有差异，记录为 `psnr_db: null`、`psnr_identical: true`；不代表原始文件字节相同。SSIM 为有限值，可能低于零。默认状态是 `not_requested`，无水印对照为 `not_applicable`，不会自比较后虚构完美指标。
+
+两个画质调用共用至多 30 秒，并受任务剩余预算及父进程超时约束；耗时不计入导出或资源采样。画质失败会保存错误并追加失败检查，随后在预算内继续水印读取，最终退出码为 1；因此可以分别看到画质故障和编号是否恢复。离线汇总目前不平均画质数值，详情以原始报告为准。
+
+加入剪辑、压缩和缩放后的回读时，增加默认关闭的开关：
+
+```powershell
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --test-transforms
+```
+
+开启后共八个任务，在原五项之后追加默认首份成品、缓存首份成品、无水印原片三组处理；只使用已成功导出的成品，失败任务留下的文件不会参与。每组各生成 `clip1.mp4`（至多一秒）、`crf30.mp4`（至多两秒）、`scale720.mp4`（至多两秒、不超过 1280×720，保持比例并取偶数尺寸、不放大）。三项都重新编码为 H.264 CRF 30，因此剪辑和缩放项也包含编码损失。起点优先取 1.52 秒，短片向前调整，不足请求时长则用实际可用时长。
+
+输出禁止覆盖，经过严格解码、计帧、探测后，读取器只拿处理后文件和至多两秒窗口。预期编号只在提取后比对。每项保存命令、截取位置、实际尺寸/帧数、读取原始结果、处理及读取时间；任务目录的 `transforms.json` 先列出三项计划再逐项更新，完整任务结果进入总报告。处理失败、没有检出、错误或多候选、未执行分别保留；阴性对照只要出现任意候选就判异常。
+
+转换和读取与其他任务共用总预算和子进程超时，不计入原片导出耗时或资源采样；增大测试范围时需自行留足预算。总报告预先保留每组的三项计划；子进程超时、失败或中断时，恢复 `transforms.json` 中已落盘的检查，任务自身仍标记失败或超时，未完成检查不冒充通过。同源派生片不能算作多个独立阴性样本；低分辨率输入可能根本不发生缩小。这是固定小范围回归检查，未覆盖裁剪、旋转、去水印工具或完整标准攻击矩阵，也没有宣称标准达标。

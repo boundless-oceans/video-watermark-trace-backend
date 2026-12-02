@@ -273,7 +273,7 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 ## 有限软判决研究原型
 
-`scripts.soft_recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。此标准库函数仅用于离线实验，没有接入 CLI、API 或 Worker，不会自动改变现有读取结果。
+`vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。此标准库函数仍仅用于离线实验，没有接入 CLI、API 或 Worker，不会自动改变现有读取结果。
 
 先按分数大于零判 1（零判 0），用现有 32 位编号加 32 位校验规则检查；成功时只返回原候选，`attempts=1`。失败后固定选绝对值最小的 16 位（相同幅度按位序），尝试其中一至三位的所有组合，含原检查共 697 次，不因首次搜索命中停止。结果标记 `research_only=true`，包含研究方法标识、实际次数、弱位位置和全部 `candidates`；每项含 `trace_id` 和 `flipped_positions`。位序从 0 开始、字节高位在前，翻位列表按选中弱位的顺序记录。
 

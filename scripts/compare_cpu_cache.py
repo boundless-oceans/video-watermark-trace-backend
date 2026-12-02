@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.summarize_cache_matrix import summarize
 from scripts.process_metrics import ProcessMetrics, require_psutil
 from scripts.video_quality import measure_quality
+from scripts.video_transforms import CASES, planned_checks, run_transforms
 from vwt_watermark.media import probe_video, sample_positions
 
 TRACE = '31f4e1bf'
@@ -69,6 +70,22 @@ def terminate_tree(process):
         process.wait(timeout=5)
 
 
+def partial_transforms(directory):
+    """Recover only this worker's complete, atomically published case list."""
+    try:
+        checks = json.loads((directory/'transforms.json').read_text(encoding='utf-8'))
+        statuses = {'not_executed', 'processing_failed', 'correct', 'wrong_or_extra',
+                    'not_detected', 'unexpected_candidate', 'no_candidate'}
+        if (isinstance(checks, list) and len(checks)==len(CASES)
+                and all(isinstance(check, dict) and check.get('case')==case
+                        and isinstance(check.get('status'), str) and check['status'] in statuses
+                        for case, check in zip(CASES, checks))):
+            return {'result': {'checks': checks}}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def run_task(command, directory, timeout):
     with (directory/'stdout.log').open('w', encoding='utf-8') as out, \
          (directory/'stderr.log').open('w', encoding='utf-8') as err:
@@ -77,7 +94,7 @@ def run_task(command, directory, timeout):
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             terminate_tree(process)
-            return {'status': 'timeout'}
+            return {'status': 'timeout', **partial_transforms(directory)}
         except BaseException:
             terminate_tree(process)
             raise
@@ -90,11 +107,13 @@ def run_task(command, directory, timeout):
                 result.update(status='completed', result=value)
         except (OSError, ValueError):
             pass
+    if result['status'] != 'completed':
+        result.update(partial_transforms(directory))
     return result
 
 
 def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600, task_timeout=180,
-            sample_resources=False, measure_quality=False):
+            sample_resources=False, measure_quality=False, test_transforms=False):
     for value in (budget_seconds, task_timeout):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
             raise ValueError('Budgets must be finite positive seconds.')
@@ -102,6 +121,8 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
         raise ValueError('sample_resources must be a boolean.')
     if not isinstance(measure_quality, bool):
         raise ValueError('measure_quality must be a boolean.')
+    if not isinstance(test_transforms, bool):
+        raise ValueError('test_transforms must be a boolean.')
     if sample_resources:
         require_psutil()
     source, checkpoint = Path(source).resolve(strict=True), Path(checkpoint).resolve(strict=True)
@@ -123,6 +144,17 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
                     sample_resources=sample_resources, measure_quality=measure_quality)
         report['tasks'].append(dict(name=f'{index+1}-{kind}-{mode}', kind=kind,
                                     status='not_executed', spec=spec))
+    if test_transforms:
+        report['scope'] += '; clip/CRF30/scale readback with matched unmarked controls'
+        for index, mode in enumerate(('default', 'cache', 'default')):
+            kind = 'positive' if index < 2 else 'negative'
+            dependency = report['tasks'][index]['name'] if index < 2 else None
+            spec = dict(report['tasks'][index]['spec'], kind=kind, mode=mode, transforms_only=True)
+            if dependency:
+                spec['source'] = str(root/dependency/'marked.mp4')
+            report['tasks'].append(dict(name=f'{index+6}-transforms-{kind}-{mode}', kind=kind,
+                                        status='not_executed', depends_on=dependency, spec=spec,
+                                        result={'checks': planned_checks()}))
     def publish():
         report['wall_seconds'] = time.perf_counter()-start
         save(root/'results.json', report)
@@ -158,6 +190,13 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
     for task in report['tasks']:
         if deadline <= time.perf_counter():
             break
+        dependency = task.get('depends_on')
+        if dependency:
+            parent = next(item for item in report['tasks'] if item['name']==dependency)
+            if parent['status'] != 'completed' or not Path(task['spec']['source']).is_file():
+                task['error'] = 'Verified embedding artifact unavailable; dependency did not complete.'
+                publish()
+                continue
         directory = root/task['name']
         directory.mkdir()
         task['spec']['directory'] = str(directory)
@@ -169,6 +208,7 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
                                  directory, min(timeout, remaining(deadline))))
         except KeyboardInterrupt:
             task.update(status='processing_failed', error='interrupted')
+            task.update(partial_transforms(directory))
             report['interrupted'] = True
             publish()
             break
@@ -194,6 +234,11 @@ def worker(spec):
     result = {'load_seconds': time.perf_counter()-start, 'profile': engine.profile_id, 'checks': [],
               'model_calls_seconds': None, 'peak_tree_rss_mib': None, 'peak_cpu_one_core_100': None}
     directory, source = Path(spec['directory']), Path(spec['source'])
+    if spec.get('transforms_only', False):
+        result['checks'] = run_transforms(engine, spec['ffmpeg'], spec['ffprobe'], source, directory,
+                                          deadline=deadline, negative=spec['kind']=='negative', trace_id=TRACE)
+        save(directory/'results.json', result)
+        return
     if spec['kind'] == 'embed':
         output = directory/'marked.mp4'
         with metrics:
@@ -247,6 +292,7 @@ def main():
     parser.add_argument('--task-timeout', type=float, default=180)
     parser.add_argument('--sample-resources', action='store_true', help='sample embedding process-tree RSS/CPU; requires benchmark extra')
     parser.add_argument('--measure-quality', action='store_true', help='compute PSNR/SSIM after export; shares task budget')
+    parser.add_argument('--test-transforms', action='store_true', help='read clipped/compressed/scaled exports and unmarked controls')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
@@ -260,7 +306,8 @@ def main():
             parser.error('ffmpeg and ffprobe must be available.')
         root = compare(args.source, args.checkpoint, args.work_dir, ffmpeg, ffprobe,
                        budget_seconds=args.budget_seconds, task_timeout=args.task_timeout,
-                       sample_resources=args.sample_resources, measure_quality=args.measure_quality)
+                       sample_resources=args.sample_resources, measure_quality=args.measure_quality,
+                       test_transforms=args.test_transforms)
         print(f'Report directory: {root}', flush=True)
         report = json.loads((root/'results.json').read_text(encoding='utf-8'))
         if report.get('interrupted'):

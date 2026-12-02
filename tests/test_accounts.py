@@ -17,7 +17,9 @@ NOW = datetime(2026, 12, 3, 8, tzinfo=timezone.utc)
 
 class AccountTests(unittest.TestCase):
     def setUp(self):
-        self.directory = TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / "test-media")
+        scratch = Path(__file__).resolve().parents[1] / "test-media"
+        scratch.mkdir(exist_ok=True)
+        self.directory = TemporaryDirectory(dir=scratch)
         self.addCleanup(self.directory.cleanup)
         self.data_dir = Path(self.directory.name)
         accounts.initialize_accounts(self.data_dir)
@@ -210,6 +212,45 @@ class AccountTests(unittest.TestCase):
                             and r["account_id"] == person.account_id for r in rows))
         self.assertEqual(rows[-1]["credential_id"], issued.credential_id)
         self.assertNotIn(issued.token, repr(rows))
+
+    def test_account_listing_includes_disabled_accounts_without_token_material(self):
+        first, second = self.create(), self.create("调查员", ("investigator",))
+        issued = self.issue(first.account_id)
+        accounts.set_account_enabled(self.data_dir, first.account_id, False, actor="admin", now=NOW)
+        listed = {person.account_id: person for person in accounts.list_accounts(self.data_dir)}
+        self.assertEqual(set(listed), {first.account_id, second.account_id})
+        self.assertFalse(listed[first.account_id].enabled)
+        self.assertEqual(listed[second.account_id].permissions, ("watermark:extract", "trace:read"))
+        self.assertNotIn(issued.token, repr(listed))
+        self.assertNotIn(hashlib.sha256(issued.token.encode()).hexdigest(), repr(listed))
+
+    def test_credential_listing_is_scoped_and_retains_expiration_and_revocation(self):
+        first, second = self.create(), self.create("乙")
+        active = self.issue(first.account_id, ttl_hours=2)
+        expired = self.issue(first.account_id, ttl_hours=1)
+        revoked = self.issue(first.account_id)
+        foreign = self.issue(second.account_id)
+        accounts.revoke_token(self.data_dir, revoked.credential_id, actor="admin", now=NOW)
+        future = NOW + timedelta(hours=1)
+        listed = {item.credential_id: item for item in accounts.list_tokens(self.data_dir, first.account_id, now=future)}
+        self.assertEqual(set(listed), {active.credential_id, expired.credential_id, revoked.credential_id})
+        self.assertEqual(listed[active.credential_id].status, "active")
+        self.assertEqual(listed[expired.credential_id].status, "expired")
+        self.assertEqual(listed[revoked.credential_id].status, "revoked")
+        self.assertIsNotNone(listed[revoked.credential_id].revoked_at)
+        self.assertNotIn(foreign.credential_id, listed)
+        self.assertNotIn(active.token, repr(listed))
+        self.assertNotIn(hashlib.sha256(active.token.encode()).hexdigest(), repr(listed))
+        accounts.set_account_enabled(self.data_dir, first.account_id, False, actor="admin", now=NOW)
+        self.assertEqual({item.credential_id: item.status for item in
+                          accounts.list_tokens(self.data_dir, first.account_id, now=future)}[active.credential_id],
+                         "account_disabled")
+        accounts.set_account_enabled(self.data_dir, first.account_id, True, actor="admin", now=NOW)
+        before_creation = {item.credential_id: item.status for item in
+                           accounts.list_tokens(self.data_dir, first.account_id, now=NOW-timedelta(seconds=1))}
+        self.assertEqual(before_creation[active.credential_id], "not_yet_valid")
+        with self.assertRaises(ValueError):
+            accounts.list_tokens(self.data_dir, "0" * 32, now=NOW)
 
 
 if __name__ == "__main__":

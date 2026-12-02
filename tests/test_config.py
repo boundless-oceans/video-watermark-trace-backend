@@ -10,6 +10,13 @@ from vwt_api.config import Settings, load_settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_credential_lifetime_is_a_strict_positive_config_value(self):
+        self.assertEqual(Settings().auth_token_ttl_hours, 24)
+        self.assertEqual(Settings(auth_token_ttl_hours=3).auth_token_ttl_hours, 3)
+        for invalid in (0, -1, True, 1.5, "24", None):
+            with self.subTest(value=invalid), self.assertRaises(ValidationError):
+                Settings(auth_token_ttl_hours=invalid)
+
     def test_cache_defaults_and_cpu_only_policy(self):
         self.assertFalse(Settings().videoseal_experimental_cpu_cache)
         self.assertEqual(Settings().embed_watermark_profile, 'videoseal-repeat32-v1')

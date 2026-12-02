@@ -46,6 +46,21 @@ class IssuedToken:
     token: str = field(repr=False)
 
 
+CredentialStatus = Literal["active", "expired", "revoked", "account_disabled", "not_yet_valid"]
+
+
+@dataclass(frozen=True)
+class CredentialInfo:
+    """A list-safe projection with no secret or stored digest."""
+
+    credential_id: str
+    account_id: str
+    created_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+    status: CredentialStatus
+
+
 def _utc(now: datetime | None) -> datetime:
     if now is None:
         return datetime.now(timezone.utc)
@@ -256,3 +271,37 @@ def revoke_token(data_dir: Path, credential_id: str, *, actor: str, now: datetim
                        (_timestamp(instant), credential_id))
             _record(db, operation="token_revoked", account_id=row["account_id"], actor=operator,
                     now=instant, credential_id=credential_id)
+
+
+def list_accounts(data_dir: Path) -> tuple[LocalAccount, ...]:
+    with _database(data_dir) as db:
+        identifiers = [row[0] for row in db.execute("SELECT account_id FROM local_accounts ORDER BY account_id")]
+        return tuple(_account(db, identifier) for identifier in identifiers)
+
+
+def list_tokens(data_dir: Path, account_id: str, *, now: datetime | None = None) -> tuple[CredentialInfo, ...]:
+    _identifier(account_id)
+    instant = _utc(now)
+    with _database(data_dir) as db:
+        person = _account(db, account_id)
+        rows = db.execute("""SELECT credential_id, account_id, created_at, expires_at, revoked_at
+                             FROM account_credentials WHERE account_id = ? ORDER BY created_at, credential_id""",
+                          (account_id,))
+        result = []
+        for row in rows:
+            created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+            expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+            revoked = (datetime.fromisoformat(row["revoked_at"].replace("Z", "+00:00"))
+                       if row["revoked_at"] is not None else None)
+            if revoked is not None:
+                status: CredentialStatus = "revoked"
+            elif instant >= expires:
+                status = "expired"
+            elif instant < created:
+                status = "not_yet_valid"
+            elif not person.enabled:
+                status = "account_disabled"
+            else:
+                status = "active"
+            result.append(CredentialInfo(row["credential_id"], row["account_id"], created, expires, revoked, status))
+        return tuple(result)

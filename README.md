@@ -51,6 +51,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
+| `auth_token_ttl_hours` | `24` | 本机账号命令签发个人凭证时使用的有效期，单位为小时，必须是正整数。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
 | `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
@@ -162,6 +163,48 @@ Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。�
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
 - 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片未找到本次编号时删除成品。执行器日志事件 `export_watermark_readback` 记录采用的方式。
 - 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
+
+## 本机账号管理命令
+
+在后端仓库使用现有 Python 环境运行 `python -m vwt_api.account_cli`。该命令读取同一份 `config.yml`，支持既有 `VWT_CONFIG`、`VWT_DATA_DIR` 覆盖，凭证有效期由 `auth_token_ttl_hours` 控制。它不会启动 API 或 Worker，也不需要模型和 FFmpeg。
+
+**当前只完成本地账号管理，个人凭证尚未接入 HTTP 认证。** 网页和 HTTP 仍使用下节的联调凭证。列表中的 `active` 表示本地凭证的当前可用状态，不代表已经能用它登录网页。
+
+先创建账号，命令会幂等初始化账号表。以下示例从创建结果取得账号编号，再签发凭证和查询状态：
+
+```powershell
+$vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出员' --roles exporter) | ConvertFrom-Json
+& $vwtPython -m vwt_api.account_cli issue-token $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli list
+& $vwtPython -m vwt_api.account_cli list-tokens $vwtAccount.account_id
+```
+
+所有成功操作向 stdout 输出单个 JSON；只有 `issue-token` 包含明文 `token`，且只在签发时显示一次，提醒写入 stderr。列表不返回明文或摘要，丢失则根据凭证编号撤销后重发。签发结果和凭证应留在本机，不写入仓库或运行日志。
+
+| 子命令 | 参数 | 作用 |
+| --- | --- | --- |
+| `create` | `--name 名称 --roles exporter investigator` | 创建稳定账号；可选一个或两个角色，不能重复。 |
+| `list` | 无 | 查询账号、角色、当前权限及启用状态。 |
+| `set-roles` | `account_id --roles exporter` | 替换该账号的全部角色。 |
+| `disable` / `enable` | `account_id` | 停用或重新启用账号。 |
+| `issue-token` | `account_id` | 按配置有效期签发新的个人凭证。 |
+| `list-tokens` | `account_id` | 仅查询该账号的凭证编号、时间及状态。 |
+| `revoke-token` | `credential_id` | 永久撤销指定凭证，重复执行不重复记录状态变更。 |
+
+`exporter` 具有 `watermark:embed`；`investigator` 具有 `watermark:extract`、`trace:read`。例如停用账号、替换角色和撤销凭证：
+
+```powershell
+& $vwtPython -m vwt_api.account_cli disable $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli enable $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli set-roles $vwtAccount.account_id --roles investigator
+& $vwtPython -m vwt_api.account_cli revoke-token '<credential_id>'
+```
+
+将最后一行的 `<credential_id>` 替换为签发或列表结果里的编号。状态包括 `active`、`expired`、`revoked`、`account_disabled` 和 `not_yet_valid`；已撤销优先显示，随后判断到期、尚未生效及账号停用。重新启用账号可以恢复其未过期、未撤销的凭证；撤销的凭证不会恢复。
+
+执行完成退出 `0`，参数语法错误退出 `2`，配置、目标或数据库等操作错误退出 `1`。`--help` 不读取配置，参数错误不回显误粘贴的凭证；对尚未初始化的目录执行列表等命令报错，不自动创建数据库。有效的 `create` 会先初始化表，创建参数或操作失败不会留下半条账号记录。成功变更和管理事件同事务写入，记录本机用户名及 `local_cli` 来源；本机用户名是采集信息，访问管理命令仍依赖操作系统对数据目录的权限。
+
+如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
 
 ## 本机联调约定
 

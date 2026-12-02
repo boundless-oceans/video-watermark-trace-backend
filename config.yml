@@ -8,6 +8,7 @@ import_remux_timeout_seconds: 60
 export_sample_min_seconds: 30
 asset_retention_hours: 24
 artifact_retention_hours: 24
+auth_token_ttl_hours: 24
 videoseal_model: null
 videoseal_device: auto
 videoseal_experimental_cpu_cache: false

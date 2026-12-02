@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.summarize_cache_matrix import summarize
+from scripts.process_metrics import ProcessMetrics, require_psutil
 from vwt_watermark.media import probe_video, sample_positions
 
 TRACE = '31f4e1bf'
@@ -91,10 +92,15 @@ def run_task(command, directory, timeout):
     return result
 
 
-def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600, task_timeout=180):
+def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600, task_timeout=180,
+            sample_resources=False):
     for value in (budget_seconds, task_timeout):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
             raise ValueError('Budgets must be finite positive seconds.')
+    if not isinstance(sample_resources, bool):
+        raise ValueError('sample_resources must be a boolean.')
+    if sample_resources:
+        require_psutil()
     source, checkpoint = Path(source).resolve(strict=True), Path(checkpoint).resolve(strict=True)
     if not source.is_file() or not checkpoint.is_file():
         raise ValueError('Source and checkpoint must be files.')
@@ -110,7 +116,8 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
     for index, mode in enumerate(('default', 'cache', 'cache', 'default', 'default')):
         kind = 'embed' if index < 4 else 'negative'
         spec = dict(source=str(source), model=str(checkpoint), ffmpeg=ffmpeg, ffprobe=ffprobe,
-                    mode=mode, kind=kind, expected_frames=None, duration_seconds=None)
+                    mode=mode, kind=kind, expected_frames=None, duration_seconds=None,
+                    sample_resources=sample_resources)
         report['tasks'].append(dict(name=f'{index+1}-{kind}-{mode}', kind=kind,
                                     status='not_executed', spec=spec))
     def publish():
@@ -176,6 +183,7 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
 def worker(spec):
     # Heavy dependencies are imported only in the isolated processing child.
     from vwt_watermark.engine import load_videoseal_engine
+    metrics = ProcessMetrics(enabled=spec.get('sample_resources', False) and spec['kind']=='embed')
     deadline = time.perf_counter()+spec['timeout_seconds']
     start = time.perf_counter()
     engine = load_videoseal_engine(Path(spec['model']), device='cpu', experimental_cpu_cache=spec['mode']=='cache',
@@ -185,9 +193,11 @@ def worker(spec):
     directory, source = Path(spec['directory']), Path(spec['source'])
     if spec['kind'] == 'embed':
         output = directory/'marked.mp4'
-        start = time.perf_counter()
-        engine.embed(source, output, bytes.fromhex(TRACE), ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'])
-        result.update(export_seconds=time.perf_counter()-start, output=str(output),
+        with metrics:
+            start = time.perf_counter()
+            engine.embed(source, output, bytes.fromhex(TRACE), ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'])
+            result['export_seconds'] = time.perf_counter()-start
+        result.update(output=str(output),
                       output_sha256=file_hash(output, deadline))
         command([spec['ffmpeg'], '-v', 'error', '-xerror', '-threads:v', '4', '-i', str(output), '-f', 'null', '-'], 30)
         result['strict_frames'] = count_frames(spec['ffprobe'], output, 30)
@@ -197,6 +207,7 @@ def worker(spec):
             raise ValueError('Output/input frame count changed.')
     else:
         output = source
+    result.update(metrics.result())
     window = min(2., spec['duration_seconds'])
     positions = sample_positions(spec['duration_seconds'], window) if spec['kind']=='embed' else [0.]
     for offset in positions:
@@ -220,6 +231,7 @@ def main():
     parser.add_argument('--ffprobe', default='ffprobe')
     parser.add_argument('--budget-seconds', type=float, default=600)
     parser.add_argument('--task-timeout', type=float, default=180)
+    parser.add_argument('--sample-resources', action='store_true', help='sample embedding process-tree RSS/CPU; requires benchmark extra')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
@@ -232,7 +244,8 @@ def main():
         if not ffmpeg or not ffprobe:
             parser.error('ffmpeg and ffprobe must be available.')
         root = compare(args.source, args.checkpoint, args.work_dir, ffmpeg, ffprobe,
-                       budget_seconds=args.budget_seconds, task_timeout=args.task_timeout)
+                       budget_seconds=args.budget_seconds, task_timeout=args.task_timeout,
+                       sample_resources=args.sample_resources)
         print(f'Report directory: {root}', flush=True)
         report = json.loads((root/'results.json').read_text(encoding='utf-8'))
         if report.get('interrupted'):

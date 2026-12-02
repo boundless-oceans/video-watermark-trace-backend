@@ -267,4 +267,15 @@ python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-medi
 
 任务超时会终止本次拥有的子进程树，保留失败状态并在剩余预算内继续其他任务；预算耗尽的后续任务保留为未执行。Ctrl+C 中断会清理当前子进程树并保存已有结果。预算覆盖准备、加载、导出及验证，进程终止与报告落盘可能有少量额外开销。
 
-退出码 0 表示五个计划任务全部执行且本轮记录检查通过，1 表示失败/超时/预算不足或读取未通过，2 表示输入或配置错误，已捕获的中断返回 130。现阶段不采样内存/CPU及模型调用细分时间，对应字段为 `null`；未接入 PSNR/SSIM、攻击矩阵、长片或标准验收。原 `scripts/benchmark_export.py` 保留原行为。
+退出码 0 表示五个计划任务全部执行且本轮记录检查通过，1 表示失败/超时/预算不足或读取未通过，2 表示输入或配置错误，已捕获的中断返回 130。默认不采样内存/CPU，对应字段为 `null`；模型调用细分时间、PSNR/SSIM、攻击矩阵、长片及标准验收尚未接入。原 `scripts/benchmark_export.py` 保留原行为。
+
+如需采集资源，先在运行评测的 Python 环境手动安装轻量可选依赖，再加开关：
+
+```powershell
+python -m pip install -e ".[benchmark]"
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --sample-resources
+```
+
+采样开关默认关闭，禁用时不导入 psutil；启用但缺依赖时，在探测素材或加载模型前明确报错，不自动安装。采样只覆盖嵌入加编码，加载和回读单独计时；加载后的模型仍驻留内存，因此阶段 RSS 包含模型占用。每 0.2 秒对本进程与递归子进程采样，RSS 求和可能重复计共享页，并会遗漏短峰值；CPU 按单核 100% 计，允许大于 100%，不能当作整机百分比。
+
+原始报告记录 `peak_tree_rss_mib`、`peak_cpu_one_core_100`、`rss_samples`、`cpu_samples`、`sampling_errors` 与 psutil 版本。CPU 首次调用只建立基线；阶段太短时 CPU 可能仍为 null。有任意采样错误时，正式资源字段置 null，`observed_peak_*` 仅保留此前完整采样的观测值供排查，不代表整段测量完整。禁用及无水印读取任务不伪造资源数值。离线汇总沿用非空正式字段，错误及采样次数详原始 JSON；水印检查通过不等于资源测量有效。

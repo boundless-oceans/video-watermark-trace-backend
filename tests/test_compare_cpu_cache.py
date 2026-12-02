@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.compare_cpu_cache import compare, run_task, main
+from scripts.compare_cpu_cache import compare, run_task, main, worker
 
 
 class CompareTests(unittest.TestCase):
@@ -24,6 +24,7 @@ class CompareTests(unittest.TestCase):
                 calls = []
                 def worker(command, target, timeout):
                     spec = json.loads((target/'task.json').read_text())
+                    self.assertTrue(spec['sample_resources'])
                     calls.append(spec['mode'])
                     if fail and len(calls)==1:
                         return {'status': 'processing_failed', 'exit_code': 1}
@@ -37,8 +38,10 @@ class CompareTests(unittest.TestCase):
                 coarse_clock = patch('scripts.compare_cpu_cache.time.monotonic', return_value=0.) if budget < 1 else nullcontext()
                 with patch('scripts.compare_cpu_cache.probe_video', return_value=video), \
                      patch('scripts.compare_cpu_cache.count_frames', return_value=50), \
-                     patch('scripts.compare_cpu_cache.run_task', side_effect=worker), clock, coarse_clock:
-                    output = compare(source, checkpoint, root/'runs', 'ffmpeg', 'ffprobe', budget_seconds=budget)
+                     patch('scripts.compare_cpu_cache.run_task', side_effect=worker), \
+                     patch('scripts.compare_cpu_cache.require_psutil'), clock, coarse_clock:
+                    output = compare(source, checkpoint, root/'runs', 'ffmpeg', 'ffprobe', budget_seconds=budget,
+                                     sample_resources=True)
                 report = json.loads((output/'results.json').read_text())
                 self.assertEqual(len(report['tasks']), 5)
                 self.assertEqual(source.read_bytes(), b'source')
@@ -121,3 +124,46 @@ class CompareTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as failure:
                     main()
                 self.assertEqual(failure.exception.code, 2)
+
+    def test_worker_samples_only_embedding_and_stops_on_failure(self):
+        state = {'active': False}
+        test = self
+        class Tracker:
+            def __init__(self, enabled): test.assertTrue(enabled)
+            def __enter__(self): state['active'] = True
+            def __exit__(self, *args): state['active'] = False
+            def result(self):
+                return {'peak_tree_rss_mib': 30., 'peak_cpu_one_core_100': 80., 'sampling_errors': 0}
+        def load(*args, **kwargs):
+            self.assertFalse(state['active'], 'Model loading must not be sampled')
+            return engine
+        def embed(source, output, *args, **kwargs):
+            self.assertTrue(state['active'])
+            if state.get('fail'): raise RuntimeError('embedding failed')
+            output.write_bytes(b'encoded')
+        def extract(*args, **kwargs):
+            self.assertFalse(state['active'], 'Readback must not be sampled')
+            return {'decode_status': 'candidate_found', 'matches': [{'trace_id': '31f4e1bf'}]}
+        engine = SimpleNamespace(profile_id='videoseal-repeat32-v1', embed=embed, extract=extract)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = dict(directory=str(root), source=str(root/'source'), model='weights', kind='embed', mode='default',
+                        ffmpeg='ffmpeg', ffprobe='ffprobe', expected_frames=50, duration_seconds=2.,
+                        timeout_seconds=10, sample_resources=True)
+            with patch.dict(sys.modules, {'vwt_watermark.engine': SimpleNamespace(load_videoseal_engine=load)}), \
+                 patch('scripts.compare_cpu_cache.ProcessMetrics', Tracker), \
+                 patch('scripts.compare_cpu_cache.count_frames', return_value=50), \
+                 patch('scripts.compare_cpu_cache.command'):
+                worker(spec)
+                result = json.loads((root/'results.json').read_text())
+                self.assertEqual(result['peak_tree_rss_mib'], 30.)
+                state['fail'] = True
+                with self.assertRaisesRegex(RuntimeError, 'embedding failed'):
+                    worker(spec)
+                self.assertFalse(state['active'])
+
+    def test_requested_sampling_without_dependency_fails_before_media(self):
+        with patch.dict(sys.modules, {'psutil': None}), \
+             patch('scripts.compare_cpu_cache.probe_video', side_effect=AssertionError('must not probe')):
+            with self.assertRaisesRegex(ValueError, 'benchmark'):
+                compare(Path('source'), Path('weights'), Path('runs'), 'ffmpeg', 'ffprobe', sample_resources=True)

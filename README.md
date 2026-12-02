@@ -237,3 +237,18 @@ python scripts/benchmark_export.py --source 'input.mp4' --checkpoint 'test-media
 ```
 
 脚本分别计量纯 FFmpeg 解码和编码、完整嵌入与编码、模型嵌入调用。各组件在流水线中会重叠运行，这些计时不能直接相加或相减。它会把短成品用流复制接成长文件，再对同一成品比较完整回读与片头、中段、片尾抽检，并用无水印成品做对照。默认在 `test-media/export-performance/` 下生成视频和 `results.json`。重复片段用于比较耗时，实际连续长录像的效果需另测。
+
+## 离线汇总 CPU 缓存评测报告
+
+`scripts/summarize_cache_matrix.py` 读取 S 轮这类多样本矩阵 JSON 报告，只需 Python 标准库，不加载 PyTorch、视频或模型。媒体执行入口仍是本地实验脚本，后续单独整理；真实报告和视频不纳入 Git。原 `benchmark_export.py` 的报告结构不同，不适用于此命令。
+
+```powershell
+python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/results.json'
+python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/results.json' --output 'test-media/cache-summary.json'
+```
+
+默认向标准输出打印 JSON，`--output` 创建新文件；已有文件及原报告均受保护，写入失败或输入结构错误返回退出码 2。缺失输出目录不会自动创建。命令成功汇总时返回 0，报告中记录的测试失败仍原样展示；退出码 0 不代表水印或完整验收通过。
+
+摘要按 `samples[].normalized` 与导出任务的 `spec.source` 精确分组，输出每模式的单次时间、均值、纳入次数、排除原因及摘要一致性。已完成且严格帧数和正数计时有效的导出才纳入均值；两种模式各至少两次有效测量才计算耗时变化，负值表示缓存更慢。缺少资源指标为 `null`，不冒充零占用。
+
+`task_states` 和 `checks` 保留失败、超时、未执行及各类读取状态；`all_tasks_completed` 只描述已列出的任务，`all_recorded_checks_passed` 只描述报告里记录的检查，缺少读取证据或已有失败时为 `false`。它们不证明测试矩阵完整、媒体未被改动或标准达标。同模式摘要比较不足两份或缺少摘要时为 `null`。固定算例与异常输入验证见 `tests/test_benchmark_summary.py`。

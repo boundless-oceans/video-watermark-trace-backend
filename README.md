@@ -51,6 +51,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
+| `auth_mode` | `dev` | `dev` 使用既有联调凭证；`local` 使用本机账号管理命令签发的个人凭证。启动时确定模式，修改后重启 API。 |
 | `auth_token_ttl_hours` | `24` | 本机账号命令签发个人凭证时使用的有效期，单位为小时，必须是正整数。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
@@ -168,7 +169,7 @@ Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。�
 
 在后端仓库使用现有 Python 环境运行 `python -m vwt_api.account_cli`。该命令读取同一份 `config.yml`，支持既有 `VWT_CONFIG`、`VWT_DATA_DIR` 覆盖，凭证有效期由 `auth_token_ttl_hours` 控制。它不会启动 API 或 Worker，也不需要模型和 FFmpeg。
 
-**当前只完成本地账号管理，个人凭证尚未接入 HTTP 认证。** 网页和 HTTP 仍使用下节的联调凭证。列表中的 `active` 表示本地凭证的当前可用状态，不代表已经能用它登录网页。
+个人凭证可在 API 的 `local` 模式使用；默认仍为下节的 `dev` 联调模式。两种模式互不回退，列表中的 `active` 不代表 API 一定已经选择了 `local` 模式。个人凭证仍经原有 Bearer 输入入口传递，没有新增密码登录或账号管理网页。
 
 先创建账号，命令会幂等初始化账号表。以下示例从创建结果取得账号编号，再签发凭证和查询状态：
 
@@ -205,6 +206,29 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 执行完成退出 `0`，参数语法错误退出 `2`，配置、目标或数据库等操作错误退出 `1`。`--help` 不读取配置，参数错误不回显误粘贴的凭证；对尚未初始化的目录执行列表等命令报错，不自动创建数据库。有效的 `create` 会先初始化表，创建参数或操作失败不会留下半条账号记录。成功变更和管理事件同事务写入，记录本机用户名及 `local_cli` 来源；本机用户名是采集信息，访问管理命令仍依赖操作系统对数据目录的权限。
 
 如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
+
+## 使用个人凭证访问 HTTP
+
+在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：
+
+```yaml
+auth_mode: local
+auth_token_ttl_hours: 24
+```
+
+API 启动前，在其终端移除两项联调凭证环境变量。即使变量值为空，`local` 模式也会拒绝启动；不能同时启用两种来源。
+
+```powershell
+Remove-Item Env:VWT_DEV_EXPORT_TOKEN -ErrorAction SilentlyContinue
+Remove-Item Env:VWT_DEV_INVESTIGATOR_TOKEN -ErrorAction SilentlyContinue
+& $vwtPython -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+通过 `Authorization: Bearer <个人凭证>` 调用原有七个接口。`GET /api/v1/me` 仍只返回稳定的 `account_id` 和当前 `permissions`；账号名称和凭证内容不进入响应。账号角色变化、停用、凭证撤销和到期在后续请求认证时检查，不需要重启 API。已有进行中的请求和下载不被中断，已经受理的任务继续使用受理时的归属和权限快照。
+
+凭证缺失或无效仍为 `401 / unauthorized`，缺权限为 `403 / forbidden`，越权访问他人的素材、任务和成品仍按资源返回 `404`。认证存储损坏或不可用返回 `503 / service_unavailable`，不回退联调身份，也不将内部错误或凭证写入响应和 HTTP 日志。`/health` 仍仅代表 HTTP 服务可响应，不能用其 `200` 推断账号存储和视频处理均正常。
+
+恢复联调时设置 `auth_mode: dev`，按下一节配置联调凭证并重启 API；个人账号和凭证记录不会被删除，历史 `dev-exporter` 等归属也不会自动转为某个个人账号。认证模式不热更新，不能只改文件而不重启。
 
 ## 本机联调约定
 

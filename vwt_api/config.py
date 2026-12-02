@@ -27,6 +27,7 @@ class Settings(BaseModel):
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+    auth_mode: Literal["dev", "local"] = "dev"
     auth_token_ttl_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     videoseal_model: Path | None = None
     videoseal_device: Literal["auto", "cpu"] = "auto"

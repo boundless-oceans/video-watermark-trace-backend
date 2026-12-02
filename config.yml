@@ -1,6 +1,8 @@
 data_dir: data
 ffmpeg: ffmpeg
 ffprobe: ffprobe
+ffmpeg_threads: 0
+ffmpeg_filter_threads: 0
 probe_timeout_seconds: 30
 import_remux_timeout_seconds: 60
 export_sample_min_seconds: 30
@@ -8,4 +10,5 @@ asset_retention_hours: 24
 artifact_retention_hours: 24
 videoseal_model: null
 videoseal_device: auto
+videoseal_experimental_cpu_cache: false
 visible_watermark_text: 授权调阅

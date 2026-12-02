@@ -12,9 +12,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import TYPE_CHECKING
 
 from vwt_watermark.result import ExtractResult
+from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
+from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
 from .config import Settings, load_settings
 from .exports import export_path
@@ -27,9 +28,6 @@ from .jobs import (
     initialize_jobs,
     requeue_interrupted_jobs,
 )
-
-if TYPE_CHECKING:
-    import torch
 
 
 @contextmanager
@@ -63,11 +61,8 @@ def log_event(event: str, *, level: str = "INFO", **details: str | int | None) -
 
 
 def prepare_export(
-    job: ClaimedJob, settings: Settings, model: "torch.jit.ScriptModule", *, ffmpeg: str, ffprobe: str,
-    cuda_model: "torch.jit.ScriptModule | None" = None,
+    job: ClaimedJob, settings: Settings, engine: WatermarkEngine, *, ffmpeg: str, ffprobe: str,
 ) -> JobError | None:
-    from vwt_watermark.embed import embed_video_with_model
-
     if job.source is None:
         raise FileNotFoundError
     if job.trace_id is None:
@@ -80,13 +75,15 @@ def prepare_export(
     visible = f"{settings.visible_watermark_text} | {job.trace_id}" if job.visible_watermark else None
     verified = False
     try:
-        embed_video_with_model(
-            job.source, output, bytes.fromhex(job.trace_id), model if cuda_model is None else cuda_model,
+        log_event("embedding_started", job_id=job.job_id, watermark_profile=job.watermark_profile,
+                  embedding_device=engine.embedding_device)
+        engine.embed(
+            job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
-            probe_timeout_seconds=settings.probe_timeout_seconds, use_cuda=cuda_model is not None,
+            probe_timeout_seconds=settings.probe_timeout_seconds,
         )
-        verified, method = verify_export_watermark(output, model, job.trace_id, settings,
-                                                  ffmpeg=ffmpeg, ffprobe=ffprobe)
+        verified, method = verify_export_watermark(output, engine, job.trace_id, settings,
+                                                   ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("export_watermark_readback", job_id=job.job_id, method=method,
                   outcome="verified" if verified else "rejected")
         if not verified:
@@ -98,23 +95,23 @@ def prepare_export(
 
 
 def verify_export_watermark(
-    output: Path, model: "torch.jit.ScriptModule", trace_id: str, settings: Settings,
+    output: Path, engine: WatermarkEngine, trace_id: str, settings: Settings,
     *, ffmpeg: str, ffprobe: str,
 ) -> tuple[bool, str]:
-    from vwt_watermark.extract import WINDOW_SECONDS, extract_video_with_model
     from vwt_watermark.media import probe_video, sample_positions
 
+    window_seconds = engine.window_seconds
     timeout = settings.probe_timeout_seconds
     minimum = settings.export_sample_min_seconds
     video = probe_video(output, ffprobe, timeout_seconds=timeout) if minimum else None
     duration = video.duration_seconds if video else None
     method = "full"
-    if duration is not None and duration >= max(minimum, 3 * WINDOW_SECONDS):
+    if duration is not None and duration >= max(minimum, 3 * window_seconds):
         method = "full_fallback"
         try:
-            for offset in sample_positions(duration, WINDOW_SECONDS):
-                sample = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
-                                                  time_span=(offset, WINDOW_SECONDS))
+            for offset in sample_positions(duration, window_seconds):
+                sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
+                                        time_span=(offset, window_seconds))
                 if [match["trace_id"] for match in sample["matches"]] != [trace_id]:
                     break
             else:
@@ -122,31 +119,9 @@ def verify_export_watermark(
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
             pass
 
-    full = extract_video_with_model(output, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                                   probe_timeout_seconds=timeout, video=video)
+    full = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                          probe_timeout_seconds=timeout, video=video)
     return any(match["trace_id"] == trace_id for match in full["matches"]), method
-
-
-def select_cuda_model(settings: Settings, checkpoint: Path) -> "torch.jit.ScriptModule | None":
-    if settings.videoseal_device == "cpu":
-        return None
-
-    import torch
-
-    from vwt_watermark.videoseal import load_cuda_embedding_model
-
-    if torch.version.cuda is None:
-        log_event("cuda_unavailable", reason="pytorch_without_cuda")
-        return None
-    try:
-        if torch.cuda.is_available():
-            return load_cuda_embedding_model(checkpoint)
-    except (OSError, ValueError, RuntimeError, torch.jit.Error) as error:
-        log_event("cuda_fallback", level="WARNING", reason="initialization_failed",
-                  error_type=type(error).__name__)
-        return None
-    log_event("cuda_unavailable", reason="cuda_not_visible")
-    return None
 
 
 def run_worker(settings: Settings, *, once: bool) -> None:
@@ -156,22 +131,20 @@ def run_worker(settings: Settings, *, once: bool) -> None:
     if ffmpeg is None or ffprobe is None:
         raise ValueError("Check the ffmpeg and ffprobe paths in config.yml.")
     ffmpeg, ffprobe = str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
-    try:
-        import torch
-    except ImportError:
-        raise RuntimeError('Install the watermark dependencies with pip install -e ".[watermark]".') from None
-
-    from vwt_watermark.extract import extract_video_with_model
-    from vwt_watermark.videoseal import CudaEmbeddingError, load_model
-
     with worker_lock(settings.data_dir):
-        torch.set_num_threads(min(4, torch.get_num_threads()))
-        model = load_model(settings.videoseal_model)
-        cuda_model = select_cuda_model(settings, settings.videoseal_model)
+        default_engine = load_videoseal_engine(settings.videoseal_model, device=settings.videoseal_device,
+                                              on_event=log_event, ffmpeg_threads=settings.ffmpeg_threads,
+                                              ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
+        engines: dict[str, WatermarkEngine] = {default_engine.profile_id: default_engine}
         initialize_jobs(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
-                  embedding_device="cpu" if cuda_model is None else "cuda")
+                  configured_embed_profile=settings.embed_watermark_profile,
+                  embedding_device=default_engine.embedding_device,
+                  supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
+                                                        EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id)),
+                  ffmpeg_threads=settings.ffmpeg_threads,
+                  ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         while True:
             job = claim_job(settings.data_dir)
             if job is None:
@@ -181,23 +154,32 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                 continue
 
             start = perf_counter()
-            log_event("job_started", job_id=job.job_id, type=job.type, status="running")
+            log_event("job_started", job_id=job.job_id, type=job.type, status="running",
+                      watermark_profile=job.watermark_profile)
             outcome: ExtractResult | JobError | None
             try:
-                if job.type == "embed":
+                engine = engines.get(job.watermark_profile)
+                if engine is None and job.watermark_profile == EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id:
+                    # Share weights only; VideoSealEngine creates a new cache for every embed call.
+                    engine = default_engine.cpu_cache_variant()
+                    engines[job.watermark_profile] = engine
+                if engine is None:
+                    outcome = JobError(code="watermark_profile_unavailable",
+                                       message="当前执行器不支持任务记录的水印版本，请核对部署版本。")
+                elif job.type == "embed":
                     try:
-                        outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                                                 cuda_model=cuda_model)
-                    except CudaEmbeddingError as error:
-                        cuda_model = None
+                        outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                    except CpuRetryRequired as error:
+                        if job.watermark_profile != LEGACY_PROFILE.profile_id:
+                            raise
                         log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
                                   error_type=type(error.__cause__ or error).__name__)
-                        outcome = prepare_export(job, settings, model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                        outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                 elif job.source is None:
                     raise FileNotFoundError
                 else:
-                    outcome = extract_video_with_model(
-                        job.source, model, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                    outcome = engine.extract(
+                        job.source, ffmpeg=ffmpeg, ffprobe=ffprobe,
                         probe_timeout_seconds=settings.probe_timeout_seconds,
                     )
             except FileNotFoundError:
@@ -212,6 +194,7 @@ def run_worker(settings: Settings, *, once: bool) -> None:
             error_code = outcome.code if isinstance(outcome, JobError) else None
             log_event("job_finished", level="ERROR" if error_code else "INFO", job_id=job.job_id,
                       type=job.type, status=status, error_code=error_code,
+                      watermark_profile=job.watermark_profile,
                       duration_ms=round((perf_counter() - start) * 1000))
             if once:
                 return

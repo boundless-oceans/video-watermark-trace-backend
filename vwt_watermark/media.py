@@ -107,9 +107,19 @@ def ffmpeg_process(
                 process.wait()
 
 
+def validate_thread_limit(value: int) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError("FFmpeg thread limits must be nonnegative integers (0 means automatic).")
+
+
 def frame_decoder(
     ffmpeg: str, source: Path, filters: list[str], *, time_span: tuple[float, float] | None = None,
+    threads: int = 0, filter_threads: int = 0,
 ) -> list[str]:
+    validate_thread_limit(threads)
+    validate_thread_limit(filter_threads)
+    thread_options = (["-threads:v", str(threads)] if threads else [])
+    thread_options += (["-filter_threads", str(filter_threads)] if filter_threads else [])
     seek, limit = [], []
     if time_span is not None:
         start, duration = time_span
@@ -118,19 +128,27 @@ def frame_decoder(
         seek = ["-ss", f"{start:.6f}"]
         limit = ["-t", f"{duration:.6f}"]
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+            *thread_options,
             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm",
             *seek, "-i", str(source), "-map", "0:V:0", "-vf", ",".join(filters),
             "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", *limit, "-"]
 
 
-def video_encoder(ffmpeg: str, source: Path, output: Path, video: VideoInfo) -> list[str]:
+def video_encoder(
+    ffmpeg: str, source: Path, output: Path, video: VideoInfo, *, threads: int = 0, filter_threads: int = 0,
+) -> list[str]:
+    validate_thread_limit(threads)
+    validate_thread_limit(filter_threads)
+    filter_options = ["-filter_threads", str(filter_threads)] if filter_threads else []
+    codec_options = ["-threads:v", str(threads)] if threads else []
     audio_options = []
     for index, codec in enumerate(video.audio_codecs):
         audio_options.extend((f"-c:a:{index}", "copy" if codec == "aac" else "aac"))
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+            *filter_options,
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-video_size", f"{video.width}x{video.height}", "-framerate", str(video.fps), "-i", "-",
             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm", "-i", str(source),
             "-map", "0:v:0", "-map", "1:a?", *audio_options,
             "-vf", f"setsar={video.sample_aspect_ratio}", "-c:v", "libx264", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output)]
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", *codec_options, str(output)]

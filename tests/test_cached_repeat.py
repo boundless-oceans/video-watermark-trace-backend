@@ -1,0 +1,65 @@
+"""Numerical propagation checks; optional when Torch is not installed."""
+import unittest
+from types import SimpleNamespace
+try:
+    import torch
+except ImportError:
+    torch=None
+
+
+@unittest.skipIf(torch is None,'Install watermark dependencies for tensor checks')
+class CachedRepeatTests(unittest.TestCase):
+    def setUp(self):
+        from vwt_watermark.cached_repeat import CachedRepeatEmbedder
+        self.Cache=CachedRepeatEmbedder
+        # A deterministic numerical fixture with a known scalar result per frame.
+        # Anchor Y + message*0.1, mask=0.5, strength=0.4.
+        class Embedder:
+            yuv=True
+            def __call__(self,anchor,message):
+                return (anchor[:,:,:1,:1]+message[:,0,None,None,None]*.1).expand(-1,1,256,256)
+        self.model=SimpleNamespace(video_mode='repeat',step_size=4,img_size=256,lowres_attenuation=True,
+            clamp=True,embedder=Embedder(),rgb2yuv=lambda x:x,
+            attenuation=SimpleNamespace(heatmaps=lambda x,c:torch.full_like(x[:,:1],.5)),
+            blender=lambda x,p:x+p*.4)
+        self.message=torch.ones(1,256)
+
+    def test_every_frame_uses_correct_group_anchor_across_chunks_and_odd_tail(self):
+        frames=torch.arange(17,dtype=torch.float32).div(100)[:,None,None,None].expand(-1,3,256,256)
+        for channels_last in (False,True):
+            with self.subTest(channels_last=channels_last),torch.inference_mode():
+                data=frames.contiguous(memory_format=torch.channels_last if channels_last else torch.contiguous_format)
+                cache=self.Cache(self.model)
+                outputs=[]; offset=0
+                for size in (3,4,4,2,4):
+                    outputs.append(cache.embed(data[offset:offset+size],self.message,True));offset+=size
+                actual=torch.cat(outputs)
+                expected=torch.tensor([.02,.03,.04,.05,.06,.07,.08,.09,
+                                       .116,.126,.136,.146,.156,.166,.176,.186,.212])
+                torch.testing.assert_close(actual,expected[:,None,None,None].expand_as(actual),rtol=0,atol=3e-8)
+                self.assertEqual(self.model.step_size,4)
+
+    def test_input_changes_are_rejected_before_cache_is_used(self):
+        with torch.inference_mode():
+            cache=self.Cache(self.model)
+            frame=torch.zeros(1,3,256,256)
+            cache.embed(frame,self.message,True)
+            for frames,msg in ((frame,torch.zeros(1,256)),(torch.zeros(1,3,258,256),self.message)):
+                with self.subTest(shape=frames.shape),self.assertRaises(ValueError):
+                    cache.embed(frames,msg,True)
+
+    def test_invalid_input_and_unvalidated_model_modes_are_rejected(self):
+        for field,value in (('video_mode','alternate'),('img_size',128),('lowres_attenuation',False)):
+            with self.subTest(field=field):
+                original=getattr(self.model,field);setattr(self.model,field,value)
+                try:
+                    with self.assertRaises(ValueError): self.Cache(self.model)
+                finally: setattr(self.model,field,original)
+        cache=self.Cache(self.model)
+        for frames,msg,is_video in ((torch.zeros(0,3,256,256),self.message,True),
+                (torch.zeros(5,3,256,256),self.message,True),
+                (torch.zeros(1,3,256,256,dtype=torch.float64),self.message,True),
+                (torch.zeros(1,3,256,256),torch.ones(1,255),True),
+                (torch.zeros(1,3,256,256),self.message,False)):
+            with self.subTest(shape=frames.shape,message=msg.shape,is_video=is_video),self.assertRaises(ValueError):
+                cache.embed(frames,msg,is_video)

@@ -1,4 +1,3 @@
-import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,16 +37,12 @@ class WorkerReadbackTests(unittest.TestCase):
             self.assertEqual(input_path, source)
             output_path.write_bytes(b"encoded video")
 
-        modules = {
-            "vwt_watermark.embed": SimpleNamespace(embed_video_with_model=embed),
-            "vwt_watermark.extract": SimpleNamespace(extract_video_with_model=extract, WINDOW_SECONDS=2),
-        }
+        engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2, embedding_device="cpu")
         with (
-            patch.dict(sys.modules, modules),
             patch("vwt_watermark.media.probe_video", return_value=SimpleNamespace(duration_seconds=seconds)),
         ):
             outcome = prepare_export(
-                job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum), object(),
+                job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum), engine,
                 ffmpeg="ffmpeg", ffprobe="ffprobe",
             )
         windows = [call.kwargs.get("time_span") for call in extract.call_args_list]

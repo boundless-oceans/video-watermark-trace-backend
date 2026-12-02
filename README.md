@@ -44,6 +44,8 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
+| `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
+| `ffmpeg_filter_threads` | `0` | 水印处理简单滤镜的线程数；`0` 沿用 FFmpeg 自动行为，正整数限制滤镜线程。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `import_remux_timeout_seconds` | `60` | 导入 H.264 MPEG-PS 录像时，转封装为 MP4 的最长等待时间，单位为秒。 |
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
@@ -51,9 +53,30 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
+| `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
 | `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
 
 `VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
+
+CPU 缓存实验可显式启用，保持隐形水印逐帧叠加：
+
+```yaml
+videoseal_device: cpu
+videoseal_experimental_cpu_cache: true
+```
+
+开关只接受 YAML 布尔值，字符串 `"false"`、整数及 `true` 与 `auto` 的组合都会在启动时拒绝。API 和 Worker 各自在启动时读取配置；先部署支持双版本的 Worker，再重启使用新配置的 API，新嵌入任务才会记录缓存版本。两者使用相同数据目录、模型及兼容代码。只重启 Worker 不会改变现有 API 的提交策略，配置不热更新。
+
+关闭实验时将开关改为 `false` 并重启 API；新嵌入任务恢复旧模式，已有缓存任务仍由双版本 Worker 完成。相同账号、相同幂等键和请求体的重试返回原任务，保留其版本；调查提取继续使用旧载荷解码配置。不要改写已排队任务的版本。若要回退至不支持缓存路由的旧代码，先排空缓存任务或暂停处理。默认开关保持关闭，实验性能与标准范围见 [验收记录](docs/标准依据与验收范围.md)。
+
+CPU 测试机可先尝试下列组合，修改后重启 Worker。它来自本机短片对照，不保证在其他 CPU 或 CUDA 路径上更快。两个值是各编解码器、滤镜的限制，整条流水线及 PyTorch 会同时使用其他线程，不是整机线程总上限。PyTorch 的现有四线程上限保持原样；导入转封装及 FFprobe 探测沿用既有行为。
+
+```yaml
+ffmpeg_threads: 4
+ffmpeg_filter_threads: 1
+```
+
+默认配置文件仍保留 `0/0`。Worker 启动日志 `ready` 输出所用数值；这些参数同时用于嵌入、成品抽检/全片回读和调查提取。负数、布尔值或小数在配置加载时拒绝。
 
 ## 本地加水印和提取
 
@@ -76,12 +99,45 @@ vwt-embed 'input.mp4' --output 'visible.mp4' --trace-id 3b83de6b --visible-text 
 vwt-extract 'export.mp4' --json
 ```
 
-- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 接受八位十六进制测试编号。通过 API 提交的导出任务由服务端预留编号，成品通过水印回读校验后才登记供查档。
+- 也可以在单次调用中用 `--model` 指定权重路径。`--trace-id` 默认接受八位十六进制测试编号。通过 API 提交的导出任务由服务端预留编号，成品通过水印回读校验后才登记供查档。
 - 每次导出都嵌入隐形水印。`--visible-text` 可再叠加一段文字。Windows 优先使用系统微软雅黑，也可以用 `--font-file` 指定包含所需字符的字体。
 - 导出支持 MP4、MOV、MKV 中的 H.264/H.265 视频，输出固定帧率的 H.264 MP4。原 AAC 音轨直接复制，其他音轨转为 AAC。保留原片，输出路径的父目录须已存在，已有文件不可覆盖。加上 `--json` 时成功结果包含 `output` 和 `trace_id`。
 - 提取只需待查文件和本地模型，支持 FFmpeg 可解码的 MP4、MOV、MKV 和 WebM。加上 `--json` 时返回 `decode_status` 和 `matches`。匹配项包含候选编号，当前片段起止字段返回 `null`。
 - 提取每秒最多抽取约 8 帧，在约两秒一组的重叠窗口内合并四份重复载荷。校验通过返回 `candidate_found`。重复读数达到原型一致性阈值但校验未通过时返回 `inconclusive`。其余情况返回 `not_detected`。阈值来自小规模合成样本，检测效果仍需用实际视频验证。
 - 两个命令正常完成都返回 `0`。参数错误退出码为 `2`，处理或文件错误为 `1`，错误信息写入标准错误。
+
+独立工具通过 `--ffmpeg-threads`、`--ffmpeg-filter-threads` 设置相同限制，默认均为 `0`。它们不自动读取后端 `config.yml`，保持工具可独立运行；权重和工具路径仍按上文方式提供。可与显性水印或 64 位载荷实验选项一起使用。
+
+```powershell
+vwt-embed 'input.mp4' --output 'export.mp4' --trace-id 31f4e1bf --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+vwt-extract 'export.mp4' --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+```
+
+## 独立工具的 64 位载荷实验选项
+
+两个独立命令均可显式添加 `--experimental-payload64`。嵌入时必须提供 **16 位十六进制编号**，使用 64 位编号加 64 位校验、重复两份的实验载荷；提取时同时检查旧、新两种格式。省略该选项时仍使用旧格式及旧提取路径。沿用上文的权重环境变量或额外指定 `--model`。
+
+```powershell
+vwt-embed 'input.mp4' --output 'experimental64.mp4' --trace-id 0123456789abcdef --experimental-payload64 --json
+vwt-extract 'experimental64.mp4' --experimental-payload64 --json
+```
+
+JSON 字段及退出码保持原样；新格式候选的 `trace_id` 为完整 16 位小写十六进制字符串，前导零保留。提取继续返回全部候选，不需要原片或预期编号。`inconclusive` 提示仍沿用旧格式的重复位启发式，尚未为 64 位格式独立标定。
+
+此选项只用于独立实验，未开放给 HTTP API 或 Worker，也不会签发或登记正式导出记录。局部视频测试成功不代表完整标准达标或性能改善。正式业务默认仍为 `videoseal-repeat32-v1`。
+
+## 独立工具的 CPU 缓存实验选项
+
+`vwt-embed` 可添加 `--experimental-cpu-cache`，使用八帧一组的扰动预测，并按最多四帧处理感知掩码和叠加。每帧仍叠加水印；这是传播与内存调度实验，耗时取决于设备和素材，尚不承诺稳定提速。省略该选项时沿用原路径。
+
+```powershell
+vwt-embed 'input.mp4' --output 'cache.mp4' --trace-id 31f4e1bf --experimental-cpu-cache --ffmpeg-threads 4 --ffmpeg-filter-threads 1 --json
+vwt-extract 'cache.mp4' --json
+```
+
+只支持 CPU 及已验证的官方模型配置，可与 `--visible-text`、线程参数和 `--experimental-payload64` 同时使用。实验载荷仍要求 16 位编号，读取时仍带 `--experimental-payload64`；读取无需缓存参数，`vwt-extract` 不接受 `--experimental-cpu-cache`。JSON 与退出码不变，已有文件不可覆盖。
+
+程序内复用引擎时，每次导出及重试自动创建新缓存，只复用基础模型；直接调用缓存适配器则必须自行保证每视频一个实例。两种实验配置分别为 `videoseal-repeat32-cpu-cache-experimental-v1` 与 `videoseal-repeat64-cpu-cache-experimental-v1`。Worker 按持久化版本执行旧载荷的缓存任务，业务新任务可由上述服务端配置选择缓存模式，默认关闭；HTTP 请求体不提供选择字段。64 位缓存仍限独立工具，标准符合性仍需完整验收。
 
 ## 启动水印任务执行器
 
@@ -95,7 +151,13 @@ python -m vwt_api.worker
 
 也可以在 `config.yml` 的 `videoseal_model` 指定已下载的模型。执行器在启动时加载模型，按排队顺序处理 `embed` 和 `extract`。`python -m vwt_api.worker --once` 处理至多一条待办任务后退出，适合本机检查。每个数据目录运行一个执行器，重启后会重新领取中断的任务。处理状态与耗时以 JSON 日志输出到标准错误。
 
-默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示实际选用的设备。CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次。后续任务也使用 CPU，直到重启执行器。成品水印校验、调查提取和本地独立命令均使用 CPU。
+执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
+
+任务与成品在数据库中记录 `watermark_profile`，新任务默认仍为 `videoseal-repeat32-v1`，对应算法、载荷版本、模型摘要及嵌入强度的固定定义。API 或 Worker 初始化时自动为旧表增加该列，将既有记录归为旧格式；重复初始化保留已有版本。任务受理后重试、重启和成品登记均沿用记录的版本，Worker 不支持该版本时返回任务错误 `watermark_profile_unavailable`。调查任务记录的是本次使用的解码配置，不代表已识别待查视频的原始格式。该字段目前仅内部使用，尚未提供多算法选择，也未改变视频中的载荷。
+
+Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。首次遇到缓存任务时，通过 `VideoSealEngine.cpu_cache_variant()` 构造共享 CPU 权重的执行器，之后按任务版本复用执行器，每次导出新建视频缓存；缓存始终使用 CPU。两种模式使用同一旧载荷提取模型。未知版本及 64 位实验版本均明确拒绝，不能通过改写数据库版本来转换已受理任务。
+
+默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示默认执行器的设备；每次 `embedding_started` 记录本次实际设备及任务版本。旧模式 CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次；后续旧模式任务也使用 CPU，直到重启执行器。缓存模式失败不切换为旧传播方式。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
 - 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片未找到本次编号时删除成品。执行器日志事件 `export_watermark_readback` 记录采用的方式。

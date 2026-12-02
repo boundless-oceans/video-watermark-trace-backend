@@ -1,11 +1,18 @@
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from types import SimpleNamespace
 
 from vwt_api.cleanup import clean_expired_media
-from vwt_api.jobs import EmbedInput, ExtractInput, claim_job, finish_job, get_job, initialize_jobs, submit_job
+from vwt_api.jobs import EmbedInput, ExtractInput, claim_job, finish_job, finish_export, get_job, initialize_jobs, submit_job, requeue_interrupted_jobs
+from vwt_api.config import Settings
+from vwt_api.exports import export_path
+from vwt_api.worker import run_worker
 from vwt_api.storage import open_database
+from vwt_watermark.engine import VideoSealEngine
 
 
 class JobTests(unittest.TestCase):
@@ -79,3 +86,175 @@ class JobTests(unittest.TestCase):
         with open_database(legacy) as db:
             self.assertEqual(db.execute("SELECT trace_id FROM trace_reservations").fetchall()[0][0], first)
         self.assertEqual(get_job(legacy, "owner", "old-job").status, "queued")
+
+    def test_profile_survives_retry_restart_and_verified_export_registration(self):
+        self.add_asset("source", "source")
+        request = EmbedInput(type="embed", asset_id="source")
+        accepted = submit_job(self.data_dir, "owner", "profile-key", request)
+        cached = "videoseal-repeat32-cpu-cache-experimental-v1"
+        retried = submit_job(self.data_dir, "owner", "profile-key", request, embed_profile_id=cached)
+        newer = submit_job(self.data_dir, "owner", "new-profile-key", request, embed_profile_id=cached)
+        self.assertEqual(retried.job_id, accepted.job_id)
+        with open_database(self.data_dir) as db:
+            self.assertEqual(db.execute("SELECT watermark_profile FROM jobs WHERE job_id = ?",
+                                        (newer.job_id,)).fetchone()[0], cached)
+        first = claim_job(self.data_dir)
+        self.assertEqual(getattr(first, "watermark_profile", None), "videoseal-repeat32-v1")
+        self.assertEqual(requeue_interrupted_jobs(self.data_dir), 1)
+        initialize_jobs(self.data_dir)
+        resumed = claim_job(self.data_dir)
+        self.assertEqual(resumed.watermark_profile, first.watermark_profile)
+        output = export_path(self.data_dir, resumed.job_id)
+        output.parent.mkdir()
+        output.write_bytes(b"verified export fixture")
+        self.assertEqual(finish_export(self.data_dir, resumed, 24), "succeeded")
+        with open_database(self.data_dir) as db:
+            row = db.execute("SELECT watermark_profile FROM export_records WHERE job_id = ?",
+                             (resumed.job_id,)).fetchone()
+        self.assertEqual(row[0], "videoseal-repeat32-v1")
+
+    def test_new_embed_rejects_unknown_profile_without_overwriting_existing_retry(self):
+        self.add_asset('source', 'source')
+        request = EmbedInput(type='embed', asset_id='source')
+        original = submit_job(self.data_dir, 'owner', 'existing', request)
+        self.assertEqual(submit_job(self.data_dir, 'owner', 'existing', request,
+                                    embed_profile_id='unknown').job_id, original.job_id)
+        for profile in ('unknown', 'videoseal-repeat64-experimental-v1'):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                submit_job(self.data_dir, 'owner', profile, request, embed_profile_id=profile)
+        with open_database(self.data_dir) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
+
+    def test_legacy_job_and_export_profiles_are_backfilled_without_overwriting_new_values(self):
+        legacy = self.data_dir / "legacy-profile"
+        with open_database(legacy) as db, db:
+            db.executescript("""
+                CREATE TABLE jobs (job_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                    type TEXT NOT NULL, asset_id TEXT NOT NULL, visible_watermark INTEGER NOT NULL,
+                    status TEXT NOT NULL, submitted_at TEXT NOT NULL, UNIQUE(account_id,idempotency_key));
+                INSERT INTO jobs VALUES ('old', 'owner', 'key', 'embed', 'asset', 0, 'succeeded', '2020');
+                CREATE TABLE export_records (job_id TEXT PRIMARY KEY, artifact_id TEXT, trace_id TEXT,
+                    asset_id TEXT, account_id TEXT, permissions_json TEXT, issued_at TEXT,
+                    artifact_ready_at TEXT, artifact_expires_at TEXT);
+                INSERT INTO export_records VALUES ('old','artifact','12345678','asset','owner','[]','2020','2020','2099');
+            """)
+        initialize_jobs(legacy)
+        with open_database(legacy) as db, db:
+            self.assertEqual(db.execute("SELECT watermark_profile FROM jobs").fetchone()[0], "videoseal-repeat32-v1")
+            self.assertEqual(db.execute("SELECT watermark_profile FROM export_records").fetchone()[0], "videoseal-repeat32-v1")
+            db.execute("UPDATE jobs SET watermark_profile = 'future-format'")
+            db.execute("UPDATE export_records SET watermark_profile = 'future-format'")
+        initialize_jobs(legacy)
+        with open_database(legacy) as db:
+            self.assertEqual(db.execute("SELECT watermark_profile FROM jobs").fetchone()[0], "future-format")
+            self.assertEqual(db.execute("SELECT watermark_profile FROM export_records").fetchone()[0], "future-format")
+
+    def test_worker_rejects_an_unavailable_profile_before_touching_media(self):
+        self.add_asset("source", "source")
+        accepted = submit_job(self.data_dir, "owner", "unsupported", EmbedInput(type="embed", asset_id="source"))
+        with open_database(self.data_dir) as db, db:
+            db.execute("UPDATE jobs SET watermark_profile = 'future-format'")
+        engine = SimpleNamespace(profile_id="videoseal-repeat32-v1", embedding_device="cpu")
+        with (patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
+              patch("vwt_api.worker.shutil.which", side_effect=lambda p: p),
+              patch("vwt_api.worker.log_event")):
+            run_worker(Settings(data_dir=self.data_dir, videoseal_model=Path("unused")), once=True)
+        result = get_job(self.data_dir, "owner", accepted.job_id)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error.code, "watermark_profile_unavailable")
+        self.assertFalse(export_path(self.data_dir, accepted.job_id).exists())
+
+    def test_worker_routes_mixed_profiles_and_cleans_failed_cache_exports(self):
+        self.add_asset('source', 'source')
+        self.add_asset('sample', 'sample')
+        legacy = 'videoseal-repeat32-v1'
+        cached = 'videoseal-repeat32-cpu-cache-experimental-v1'
+        cases = [('old-one', legacy), ('cache-interrupted', cached), ('cache-one', cached),
+                 ('old-two', legacy), ('cache-unreadable', cached), ('cache-two', cached),
+                 ('unknown', 'future-format'), ('payload64', 'videoseal-repeat64-experimental-v1')]
+        jobs, profiles, identifiers = {}, {}, {}
+        for index, (name, profile) in enumerate(cases):
+            job_id = submit_job(self.data_dir, 'owner', name, EmbedInput(type='embed', asset_id='source')).job_id
+            jobs[name], profiles[job_id] = job_id, profile
+            # Fixture for persisted profiles accepted by a future submission policy.
+            with open_database(self.data_dir) as db, db:
+                db.execute('UPDATE jobs SET watermark_profile = ?, submitted_at = ? WHERE job_id = ?',
+                           (profile, f'2026-12-01T00:00:{index:02d}+00:00', job_id))
+                identifiers[name] = db.execute('SELECT trace_id FROM trace_reservations WHERE job_id = ?',
+                                              (job_id,)).fetchone()[0]
+        investigation = submit_job(self.data_dir, 'owner', 'investigate',
+                                   ExtractInput(type='extract', asset_id='sample')).job_id
+        profiles[investigation] = legacy
+        cpu, gpu = object(), object()
+        engine = VideoSealEngine(cpu, gpu, ffmpeg_threads=4, ffmpeg_filter_threads=1)
+        caches, attempts = [], []
+        test = self
+
+        class Cache:
+            def __init__(self, model):
+                test.assertIs(model, cpu)
+                self.used = False
+                caches.append(self)
+
+        def embed(source, output, identifier, model, *, use_cuda, **options):
+            self.assertEqual((options['ffmpeg_threads'], options['ffmpeg_filter_threads']), (4, 1))
+            self.assertFalse(output.exists())
+            is_cached = isinstance(model, Cache)
+            if is_cached:
+                self.assertFalse(model.used, 'Previous video cache leaked into a new task')
+                model.used = True
+                self.assertFalse(use_cuda)
+            else:
+                self.assertIs(model, gpu)
+                self.assertTrue(use_cuda)
+            attempts.append((output.stem, cached if is_cached else legacy))
+            output.write_bytes(identifier)
+            if identifier.hex() == identifiers['cache-interrupted']:
+                raise RuntimeError('Interrupted after writing a partial cached export')
+
+        def extract(source, model, **options):
+            self.assertIs(model, cpu)
+            if source.stem == jobs['cache-unreadable'] or source.parent.name == 'assets':
+                return {'decode_status': 'not_detected', 'matches': []}
+            return {'decode_status': 'candidate_found', 'matches': [
+                {'trace_id': source.read_bytes().hex(), 'start_ms': None, 'end_ms': None},
+            ]}
+
+        with (
+            patch.dict(sys.modules, {
+                'vwt_watermark.cached_repeat': SimpleNamespace(CachedRepeatEmbedder=Cache),
+                'vwt_watermark.embed': SimpleNamespace(embed_video_with_model=embed),
+                'vwt_watermark.extract': SimpleNamespace(extract_video_with_model=extract, WINDOW_SECONDS=2),
+                'vwt_watermark.videoseal': SimpleNamespace(CudaEmbeddingError=type('CudaFailure', (RuntimeError,), {})),
+            }),
+            patch('vwt_api.worker.load_videoseal_engine', return_value=engine) as load,
+            patch('vwt_api.worker.shutil.which', side_effect=lambda value: value),
+            patch('vwt_api.worker.sleep', side_effect=KeyboardInterrupt),
+            patch('vwt_api.worker.log_event') as events,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run_worker(Settings(data_dir=self.data_dir, videoseal_model=Path('unused'),
+                                    export_sample_min_seconds=0, ffmpeg_threads=4, ffmpeg_filter_threads=1), once=False)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(attempts, [(jobs[name], profile) for name, profile in cases[:6]])
+        self.assertEqual(len(caches), 4)
+        for name in ('old-one', 'cache-one', 'old-two', 'cache-two'):
+            self.assertEqual(get_job(self.data_dir, 'owner', jobs[name]).status, 'succeeded')
+            self.assertEqual(export_path(self.data_dir, jobs[name]).read_bytes().hex(), identifiers[name])
+        for name, code in [('cache-interrupted', 'processing_failed'),
+                           ('cache-unreadable', 'watermark_verification_failed'),
+                           ('unknown', 'watermark_profile_unavailable'), ('payload64', 'watermark_profile_unavailable')]:
+            self.assertEqual(get_job(self.data_dir, 'owner', jobs[name]).error.code, code)
+            self.assertFalse(export_path(self.data_dir, jobs[name]).exists())
+        self.assertEqual(get_job(self.data_dir, 'owner', investigation).result['matches'], [])
+        with open_database(self.data_dir) as db:
+            records = {row['job_id']: row['watermark_profile']
+                       for row in db.execute('SELECT job_id, watermark_profile FROM export_records')}
+        self.assertEqual(records, {jobs[name]: profile for name, profile in cases
+                                   if name in ('old-one', 'cache-one', 'old-two', 'cache-two')})
+        for event in events.call_args_list:
+            if event.args[0] in ('job_started', 'job_finished'):
+                self.assertEqual(event.kwargs.get('watermark_profile'), profiles[event.kwargs['job_id']])
+        embeddings = [event.kwargs for event in events.call_args_list if event.args[0] == 'embedding_started']
+        self.assertEqual([(event['job_id'], event['embedding_device']) for event in embeddings],
+                         [(jobs[name], 'cpu' if profile == cached else 'cuda') for name, profile in cases[:6]])

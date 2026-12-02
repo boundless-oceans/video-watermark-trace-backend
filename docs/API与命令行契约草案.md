@@ -144,6 +144,32 @@ vwt-extract "sample.mp4" --json
 - `vwt-extract` 只需要待查片段与本地工具自带的解码配置，无需原始录像或调用后端。结果字段与 API 中的提取 `result` 一致。正式身份与操作记录由具备权限的人员通过主系统查询。
 - 加上 `--json` 时，标准输出提供一条 JSON 结果，日志进标准错误。退出码 `0` 表示命令按预期运行，包含未检出或无法确认，`1` 表示处理或文件错误，`2` 表示命令参数错误。自动化先看退出码，再读取 `decode_status`。
 
+### FFmpeg 线程选项
+
+两个命令还支持 `--ffmpeg-threads N` 和 `--ffmpeg-filter-threads N`，默认 `0` 表示沿用自动行为，正整数分别限制视频编解码和简单滤镜线程。负数或非整数返回参数退出码 2。参数仅作用于本次独立工具调用，不自动读取后端配置，也不改变 HTTP 契约。Worker 在 `config.yml` 使用对应的 `ffmpeg_threads` 和 `ffmpeg_filter_threads`。
+
+### 64 位载荷实验入口
+
+CLI 增加可选参数 `--experimental-payload64`，不改变 HTTP 契约、默认格式或默认 JSON 结构。嵌入时该选项要求 `--trace-id` 为 16 位十六进制，省略时仍要求 8 位；不匹配返回参数退出码 2。提取时开启该选项会检查旧、新两种载荷，返回所有校验通过的候选；新编号保留为完整 16 位小写字符串。开始、结束时间仍可为空。
+
+```powershell
+vwt-embed 'input.mp4' --output 'experimental64.mp4' --trace-id 0123456789abcdef --experimental-payload64 --json
+vwt-extract 'sample.mp4' --experimental-payload64 --json
+```
+
+模型指定方式、显性水印叠加、已有输出不可覆盖和退出码沿用既有命令。当前实验入口只使用 CPU，不自动生成正式编号或业务查档记录；API/Worker 仍采用旧格式。无法确认的启发式提示沿用旧格式，64 位格式尚未独立标定。实验模式并非所有水印算法的自动识别，也不表示通过标准完整验收。
+
+### CPU 缓存实验入口
+
+仅 `vwt-embed` 新增 `--experimental-cpu-cache`，默认关闭。开启后用 CPU 每八帧首帧预测一次扰动，按最多四帧处理，逐帧叠加隐形水印。只支持当前已验证的官方 YUV/256/repeat/低分辨率感知掩码配置；不匹配的配置返回处理错误。可以与显性水印、FFmpeg 线程选项和 64 位实验载荷组合使用。
+
+```powershell
+vwt-embed 'input.mp4' --output 'cache.mp4' --trace-id 31f4e1bf --experimental-cpu-cache --json
+vwt-extract 'cache.mp4' --json
+```
+
+提取不需要缓存开关；向 `vwt-extract` 传该参数返回退出码 2。64 位载荷读取仍需 `--experimental-payload64`。嵌入返回结构、输出保护和退出码不变。共用引擎每次导出和重试新建缓存，基础模型的传播间隔及提取配置不被改写。独立 CLI 不登记业务查档记录。服务端可用 `videoseal_experimental_cpu_cache: true` 配合 `videoseal_device: cpu` 为新嵌入任务选择旧载荷缓存版本，默认关闭；HTTP 字段不变。既有任务及同一幂等请求沿用已存版本，调查提取不随嵌入开关变化，Worker 按任务版本执行并回读、登记。启停和重启顺序见 README。此实验入口不承诺稳定性能改善或标准达标。
+
 ## 开工时的验证顺序
 
 按约定先在后端仓库放可供前端读取的 OpenAPI 契约和模拟样例。水印原型用同一原片生成两个编号不同的成品，再分别从原样和裁剪压缩样本提取。前端按同一份契约覆盖导入、排队、失败、未检出和候选命中。联调再验证重复提交只产生一条任务、跨账号资源访问受限、成品到期后仍可按授权查询其溯源记录。

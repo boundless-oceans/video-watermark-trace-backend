@@ -9,6 +9,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .engine import load_videoseal_engine
+
+
+def thread_limit(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("thread limit must be an integer") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("thread limit must be nonnegative (0 means automatic)")
+    return number
+
 
 def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description=description)
@@ -16,6 +28,10 @@ def command_parser(prog: str, description: str) -> argparse.ArgumentParser:
     parser.add_argument("--model", type=Path, default=os.environ.get("VWT_VIDEOSEAL_MODEL"),
                         help="path to y_256b_img.jit (defaults to VWT_VIDEOSEAL_MODEL)")
     parser.add_argument("--json", action="store_true", help="write one JSON result to standard output")
+    parser.add_argument("--experimental-payload64", action="store_true",
+                        help="opt in to experimental 64-bit embedding or legacy/64-bit extraction")
+    parser.add_argument("--ffmpeg-threads", type=thread_limit, default=0, help="video codec threads (0: automatic)")
+    parser.add_argument("--ffmpeg-filter-threads", type=thread_limit, default=0, help="filter threads (0: automatic)")
     return parser
 
 
@@ -30,23 +46,34 @@ def media_tools() -> tuple[str, str]:
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
         raise RuntimeError("ffmpeg and ffprobe must be available on PATH.")
-    try:
-        import torch
-    except ImportError:
-        raise RuntimeError('Install the watermark dependencies with pip install -e ".[watermark]".') from None
-    torch.set_num_threads(min(4, torch.get_num_threads()))
     return str(Path(ffmpeg).resolve()), str(Path(ffprobe).resolve())
+
+
+def command_engine(args: argparse.Namespace):
+    options = {}
+    if args.experimental_payload64:
+        options["experimental_payload64"] = True
+    if getattr(args, "experimental_cpu_cache", False):
+        options["experimental_cpu_cache"] = True
+    if args.ffmpeg_threads:
+        options["ffmpeg_threads"] = args.ffmpeg_threads
+    if args.ffmpeg_filter_threads:
+        options["ffmpeg_filter_threads"] = args.ffmpeg_filter_threads
+    return load_videoseal_engine(args.model, **options)
 
 
 def main() -> int:
     parser = command_parser("vwt-embed", "Export a video with a watermark.")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--trace-id", required=True, help="eight hex digits for a test identifier")
+    parser.add_argument("--trace-id", required=True, help="8 hex digits, or 16 with --experimental-payload64")
     parser.add_argument("--visible-text", help="optional text to draw before embedding")
     parser.add_argument("--font-file", type=Path, help="font for visible text")
+    parser.add_argument("--experimental-cpu-cache", action="store_true",
+                        help="opt in to CPU-only eight-frame propagation with four-frame batches")
     args = parse_args(parser)
-    if not re.fullmatch(r"[0-9a-fA-F]{8}", args.trace_id):
-        parser.error("--trace-id must contain exactly eight hex digits")
+    digits = 16 if args.experimental_payload64 else 8
+    if not re.fullmatch(rf"[0-9a-fA-F]{{{digits}}}", args.trace_id):
+        parser.error(f"--trace-id must contain exactly {digits} hex digits")
     if args.visible_text is not None and (not args.visible_text.strip() or "\x00" in args.visible_text):
         parser.error("--visible-text must contain printable text")
     if args.font_file is not None and args.visible_text is None:
@@ -54,10 +81,9 @@ def main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        from .embed import embed_video
-
-        embed_video(args.input, args.output, bytes.fromhex(args.trace_id), args.model,
-                    ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
+        engine = command_engine(args)
+        engine.embed(args.input, args.output, bytes.fromhex(args.trace_id),
+                     ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=args.visible_text, font_file=args.font_file)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-embed: {error}", file=sys.stderr)
         return 1
@@ -74,9 +100,8 @@ def extract_main() -> int:
     try:
         ffmpeg, ffprobe = media_tools()
 
-        from .extract import extract_video
-
-        result = extract_video(args.input, args.model, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        engine = command_engine(args)
+        result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"vwt-extract: {error}", file=sys.stderr)
         return 1

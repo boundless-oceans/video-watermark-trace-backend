@@ -9,7 +9,7 @@ from scripts.video_transforms import run_transforms
 
 
 class TransformTests(unittest.TestCase):
-    def run_cases(self, *, negative=False, ids=None, fail=False, expired=False):
+    def run_cases(self, *, negative=False, ids=None, fail=False, expired=False, inconclusive=False):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             commands, reads = [], []
@@ -27,7 +27,8 @@ class TransformTests(unittest.TestCase):
                 self.assertEqual(Path(path).parent, root)
                 self.assertNotIn('trace_id', kwargs)
                 reads.append(path)
-                return {'decode_status': 'candidate_found', 'matches': [{'trace_id': v} for v in (ids or [])]}
+                return {'decode_status': 'inconclusive' if inconclusive else 'candidate_found' if ids else 'not_detected',
+                        'matches': [{'trace_id': v} for v in (ids or [])]}
             with patch('scripts.video_transforms.time.perf_counter', return_value=0.), \
                  patch('scripts.video_transforms.probe_video', return_value=SimpleNamespace(width=320,height=192,duration_seconds=.5)), \
                  patch('scripts.video_transforms.subprocess.run', side_effect=command):
@@ -43,6 +44,11 @@ class TransformTests(unittest.TestCase):
         conversions = [c for c in commands if '-c:v' in c]
         self.assertTrue(all(c[c.index('-t')+1]=='0.5' for c in conversions))
         self.assertEqual(conversions[2][conversions[2].index('-vf')+1], 'scale=320:192')
+
+    def test_inconclusive_is_preserved_in_positive_and_negative_controls(self):
+        for negative in (False, True):
+            checks, _, _ = self.run_cases(negative=negative, inconclusive=True)
+            self.assertEqual([c['status'] for c in checks], ['inconclusive']*3)
 
     def test_failure_preserves_following_cases_and_budget_preserves_all_names(self):
         checks, _, _ = self.run_cases(ids=['31f4e1bf'], fail=True)

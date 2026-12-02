@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.summarize_cache_matrix import summarize
 from scripts.process_metrics import ProcessMetrics, require_psutil
 from scripts.video_quality import measure_quality
-from scripts.video_transforms import CASES, planned_checks, run_transforms
+from scripts.video_transforms import CASES, classify_reading, planned_checks, run_transforms
 from vwt_watermark.media import probe_video, sample_positions
 
 TRACE = '31f4e1bf'
@@ -75,7 +75,7 @@ def partial_transforms(directory):
     try:
         checks = json.loads((directory/'transforms.json').read_text(encoding='utf-8'))
         statuses = {'not_executed', 'processing_failed', 'correct', 'wrong_or_extra',
-                    'not_detected', 'unexpected_candidate', 'no_candidate'}
+                    'not_detected', 'inconclusive', 'unexpected_candidate', 'no_candidate'}
         if (isinstance(checks, list) and len(checks)==len(CASES)
                 and all(isinstance(check, dict) and check.get('case')==case
                         and isinstance(check.get('status'), str) and check['status'] in statuses
@@ -272,10 +272,7 @@ def worker(spec):
     for offset in positions:
         start = time.perf_counter()
         reading = engine.extract(output, ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'], time_span=(offset, window))
-        ids = [match['trace_id'] for match in reading['matches']]
-        status = ('correct' if ids == [TRACE] else 'wrong_or_extra' if ids else 'not_detected')
-        if spec['kind']=='negative':
-            status = 'unexpected_candidate' if ids else 'no_candidate'
+        status = classify_reading(reading, TRACE, negative=spec['kind']=='negative')
         result['checks'].append(dict(status=status, offset_seconds=offset, window_seconds=window,
                                      read_seconds=time.perf_counter()-start, reading=reading))
         save(directory/'results.json', result)

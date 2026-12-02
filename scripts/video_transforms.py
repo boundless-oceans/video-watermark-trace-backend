@@ -14,6 +14,18 @@ def planned_checks():
     return [{'case': name, 'status': 'not_executed'} for name in CASES]
 
 
+def classify_reading(reading, trace_id, *, negative=False):
+    """Evaluate candidates while retaining the extractor's uncertain outcome."""
+    ids = [match['trace_id'] for match in reading['matches']]
+    if ids:
+        if negative:
+            return 'unexpected_candidate'
+        return 'correct' if ids == [trace_id] else 'wrong_or_extra'
+    if reading['decode_status'] == 'inconclusive':
+        return 'inconclusive'
+    return 'no_candidate' if negative else 'not_detected'
+
+
 def run_transforms(engine, ffmpeg, ffprobe, source, directory, *, deadline,
                    negative=False, trace_id='31f4e1bf'):
     """Keep every planned case, including failures and cases outside the budget."""
@@ -86,10 +98,7 @@ def run_transforms(engine, ffmpeg, ffprobe, source, directory, *, deadline,
             remaining()
             read_start = time.perf_counter()
             reading = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, time_span=(0., min(2., read_duration)))
-            ids = [match['trace_id'] for match in reading['matches']]
-            status = 'correct' if ids == [trace_id] else 'wrong_or_extra' if ids else 'not_detected'
-            if negative:
-                status = 'unexpected_candidate' if ids else 'no_candidate'
+            status = classify_reading(reading, trace_id, negative=negative)
             check.update(status=status, read_seconds=time.perf_counter()-read_start, reading=reading)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             check.update(status='processing_failed', error=str(error))

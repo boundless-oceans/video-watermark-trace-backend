@@ -49,6 +49,11 @@ def summarize(report: dict) -> dict:
             if not isinstance(check, dict) or not isinstance(check.get('status'), str):
                 raise ValueError('Each check needs a status string.')
             status = check['status']
+            # Old runners collapsed uncertain empty reads into missing/clean reads.
+            reading = check.get('reading')
+            if (status in ('not_detected', 'no_candidate') and isinstance(reading, dict)
+                    and reading.get('decode_status') == 'inconclusive' and reading.get('matches') == []):
+                status = 'inconclusive'
             counts[task['kind']][status] += 1
             expected = 'no_candidate' if task['kind'] == 'negative' else 'correct'
             if status != expected:

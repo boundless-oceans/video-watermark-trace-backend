@@ -14,6 +14,21 @@ from scripts.compare_cpu_cache import compare, run_task, main, worker
 
 
 class CompareTests(unittest.TestCase):
+    def test_worker_and_timeout_recovery_preserve_inconclusive(self):
+        engine = SimpleNamespace(profile_id='test', extract=lambda *a,**k: {'decode_status':'inconclusive','matches':[]})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = dict(directory=str(root),source='source',model='model',kind='negative',mode='default',
+                        ffmpeg='ffmpeg',ffprobe='ffprobe',duration_seconds=2.,timeout_seconds=10)
+            with patch.dict(sys.modules, {'vwt_watermark.engine':SimpleNamespace(load_videoseal_engine=lambda *a,**k:engine)}):
+                worker(spec)
+            result = json.loads((root/'results.json').read_text())
+            self.assertEqual(result['checks'][0]['status'], 'inconclusive')
+            from scripts.compare_cpu_cache import partial_transforms
+            checks = [{'case':name,'status':'inconclusive'} for name in ('clip1','crf30','scale720')]
+            (root/'transforms.json').write_text(json.dumps(checks))
+            self.assertEqual(partial_transforms(root)['result']['checks'], checks)
+
     def test_failed_or_timed_child_preserves_incremental_transform_checks(self):
         checks = [{'case':'clip1','status':'correct'}, {'case':'crf30','status':'not_executed'},
                   {'case':'scale720','status':'not_executed'}]

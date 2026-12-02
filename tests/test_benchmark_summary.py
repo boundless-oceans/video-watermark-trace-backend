@@ -25,6 +25,18 @@ def fixture():
 
 
 class SummaryTests(unittest.TestCase):
+    def test_inconclusive_new_and_legacy_reports_do_not_pass_or_mutate(self):
+        for kind, old_status in (('positive','not_detected'), ('negative','no_candidate')):
+            for status in ('inconclusive', old_status):
+                report = fixture()
+                report['tasks'].append({'kind':kind, 'status':'completed', 'spec':{},
+                    'result':{'checks':[{'status':status, 'reading':{'decode_status':'inconclusive','matches':[]}}]}})
+                before = copy.deepcopy(report)
+                result = summarize(report)
+                self.assertEqual(result['checks'][kind]['inconclusive'], 1)
+                self.assertFalse(result['all_recorded_checks_passed'])
+                self.assertEqual(report, before)
+
     def test_known_measurements_preserve_runs_and_compute_per_sample_means(self):
         result = summarize(fixture())
         scene = result['samples']['scene']

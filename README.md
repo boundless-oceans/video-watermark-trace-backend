@@ -253,6 +253,8 @@ python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/resul
 
 `task_states` 和 `checks` 保留失败、超时、未执行及各类读取状态；`all_tasks_completed` 只描述已列出的任务，`all_recorded_checks_passed` 只描述报告里记录的检查，缺少读取证据或已有失败时为 `false`。它们不证明测试矩阵完整、媒体未被改动或标准达标。同模式摘要比较不足两份或缺少摘要时为 `null`。固定算例与异常输入验证见 `tests/test_benchmark_summary.py`。
 
+回读无候选时，提取器的 `inconclusive`（不确定）会单独保留；正样本明确未检出为 `not_detected`，无水印对照明确无候选为 `no_candidate`。不确定结果无论来自正样本还是无水印对照，都不算通过；该启发式也不证明水印存在。任何阴性候选仍记为 `unexpected_candidate`。旧报告若把不确定空结果记成 `not_detected` 或 `no_candidate`，汇总器会依据同项原始 `reading.decode_status` 和空 `matches` 恢复为 `inconclusive`，不修改输入报告；缺少这份原始证据时不推断。
+
 ## 单短片 CPU 缓存对照
 
 安装水印依赖并取得模型后，在仓库根目录运行以下命令。输入应为已获授权、尚未加水印、时长可探测且不超过 30 秒的短片；命令直接使用该文件，不自动裁剪或归一化。建议先从数秒低分辨率视频开始。

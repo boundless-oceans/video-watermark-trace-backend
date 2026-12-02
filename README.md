@@ -252,3 +252,19 @@ python scripts/summarize_cache_matrix.py 'test-media/cache-matrix-0u5yiwch/resul
 摘要按 `samples[].normalized` 与导出任务的 `spec.source` 精确分组，输出每模式的单次时间、均值、纳入次数、排除原因及摘要一致性。已完成且严格帧数和正数计时有效的导出才纳入均值；两种模式各至少两次有效测量才计算耗时变化，负值表示缓存更慢。缺少资源指标为 `null`，不冒充零占用。
 
 `task_states` 和 `checks` 保留失败、超时、未执行及各类读取状态；`all_tasks_completed` 只描述已列出的任务，`all_recorded_checks_passed` 只描述报告里记录的检查，缺少读取证据或已有失败时为 `false`。它们不证明测试矩阵完整、媒体未被改动或标准达标。同模式摘要比较不足两份或缺少摘要时为 `null`。固定算例与异常输入验证见 `tests/test_benchmark_summary.py`。
+
+## 单短片 CPU 缓存对照
+
+安装水印依赖并取得模型后，在仓库根目录运行以下命令。输入应为已获授权、尚未加水印、时长可探测且不超过 30 秒的短片；命令直接使用该文件，不自动裁剪或归一化。建议先从数秒低分辨率视频开始。
+
+```powershell
+python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-media/models/y_256b_img.jit' --budget-seconds 600 --task-timeout 180
+```
+
+固定串行运行默认→缓存→缓存→默认四次导出，每个任务使用独立 CPU 子进程，最后再对无水印源做一次读取。两种模式均使用旧 32 位载荷、测试编号 `31f4e1bf`、CPU 模型最多四线程、FFmpeg 编解码/滤镜 4/1。读取使用至多两秒窗口；短片三个位置可能重叠，不能当作三个独立视频。加载、嵌入加编码和回读分别计时，输出严格解码并核对原片/成品帧数。冷进程测试不能直接外推长期运行的 Worker 性能。
+
+`--ffmpeg`、`--ffprobe` 可指定工具路径，默认从 PATH 查找；本命令不读取后端 `config.yml`。`--work-dir` 默认为 `test-media/cpu-cache-comparison`，每轮新建独立 `run-*` 子目录，保留原始 `results.json`、可由离线汇总命令读取的 `summary.json`、子任务参数、日志和成品。原片保持不变。
+
+任务超时会终止本次拥有的子进程树，保留失败状态并在剩余预算内继续其他任务；预算耗尽的后续任务保留为未执行。Ctrl+C 中断会清理当前子进程树并保存已有结果。预算覆盖准备、加载、导出及验证，进程终止与报告落盘可能有少量额外开销。
+
+退出码 0 表示五个计划任务全部执行且本轮记录检查通过，1 表示失败/超时/预算不足或读取未通过，2 表示输入或配置错误，已捕获的中断返回 130。现阶段不采样内存/CPU及模型调用细分时间，对应字段为 `null`；未接入 PSNR/SSIM、攻击矩阵、长片或标准验收。原 `scripts/benchmark_export.py` 保留原行为。

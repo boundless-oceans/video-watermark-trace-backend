@@ -2,6 +2,24 @@
 
 [`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
 
+## 在 Windows 上联调演示
+
+将前后端仓库放在同一父目录。按下文准备后端 Conda 环境、FFmpeg、FFprobe 和 VideoSeal 权重，并按前端 README 安装前端依赖。前端仓库的启动脚本会使用同一份后端配置启动 API、Worker 和 Vite。在前端终端运行：
+
+```powershell
+conda activate vwt
+node scripts/start-local-demo.mjs --check
+node scripts/start-local-demo.mjs
+```
+
+先确认检查通过，再启动服务。若 API 和 Worker 使用不同的 Python，按前端 README 的 `.env.demo.local` 示例指定两者，或使用脚本的 `--python` 和 `--worker-python` 参数。检查会确认模型文件可读，实际启动还会加载模型。等终端显示「本地演示已就绪」后，从浏览器打开 `http://127.0.0.1:5173`，切到「真实模式」。
+
+使用 `local` 模式时，先按下文创建导出和调查账号并签发个人凭证。管理命令须使用与启动脚本相同的 `VWT_CONFIG` 和 `VWT_DATA_DIR`。演示可用几秒钟的授权 H.264 MP4。用导出账号上传并下载成品，再切换调查账号，提取成品中的编号并查档，核对导出账号与成品记录。结束时在启动终端输入 `q` 并回车。
+
+2026-12-03 在现有 Windows 环境验证了前端启动脚本的 `--check`、实际启动和 `q` 退出。通过 Vite 代理使用两个临时个人账号，完成 3 秒、640×384 合成视频的 CPU 水印导出、成品下载、提取和查档，核对了编号、导出账号和受理时的权限。提交任务至轮询成功分别约为导出 34 秒、提取 10 秒，包含排队和成品回读等环节。此耗时仅对应本机单次演示。换机时仍需按本节准备依赖并运行环境检查。
+
+如果只启动后端或需要单独排查服务，在后端仓库按下面的步骤运行。
+
 ## 启动后端原型
 
 首次在后端目录创建 Conda 环境。环境使用 Python 3.10，应用依赖统一从 `requirements.txt` 安装。 [Conda 环境文档](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html)

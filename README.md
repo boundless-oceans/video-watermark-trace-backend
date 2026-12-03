@@ -51,6 +51,8 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
+| `auth_mode` | `dev` | `dev` 使用既有联调凭证；`local` 使用本机账号管理命令签发的个人凭证。启动时确定模式，修改后重启 API。 |
+| `auth_token_ttl_hours` | `24` | 本机账号命令签发个人凭证时使用的有效期，单位为小时，必须是正整数。 |
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
 | `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
@@ -162,6 +164,83 @@ Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。�
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
 - 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片未找到本次编号时删除成品。执行器日志事件 `export_watermark_readback` 记录采用的方式。
 - 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
+
+## 本机账号管理命令
+
+在后端仓库使用现有 Python 环境运行 `python -m vwt_api.account_cli`。该命令读取同一份 `config.yml`，支持既有 `VWT_CONFIG`、`VWT_DATA_DIR` 覆盖，凭证有效期由 `auth_token_ttl_hours` 控制。它不会启动 API 或 Worker，也不需要模型和 FFmpeg。
+
+个人凭证可在 API 的 `local` 模式使用；默认仍为下节的 `dev` 联调模式。两种模式互不回退，列表中的 `active` 不代表 API 一定已经选择了 `local` 模式。个人凭证仍经原有 Bearer 输入入口传递，没有新增密码登录或账号管理网页。
+
+先创建账号，命令会幂等初始化账号表。以下示例从创建结果取得账号编号，再签发凭证和查询状态：
+
+```powershell
+$vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出员' --roles exporter) | ConvertFrom-Json
+& $vwtPython -m vwt_api.account_cli issue-token $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli list
+& $vwtPython -m vwt_api.account_cli list-tokens $vwtAccount.account_id
+```
+
+所有成功操作向 stdout 输出单个 JSON；只有 `issue-token` 包含明文 `token`，且只在签发时显示一次，提醒写入 stderr。列表不返回明文或摘要，丢失则根据凭证编号撤销后重发。签发结果和凭证应留在本机，不写入仓库或运行日志。
+
+| 子命令 | 参数 | 作用 |
+| --- | --- | --- |
+| `create` | `--name 名称 --roles exporter investigator` | 创建稳定账号；可选一个或两个角色，不能重复。 |
+| `list` | 无 | 查询账号、角色、当前权限及启用状态。 |
+| `set-roles` | `account_id --roles exporter` | 替换该账号的全部角色。 |
+| `disable` / `enable` | `account_id` | 停用或重新启用账号。 |
+| `issue-token` | `account_id` | 按配置有效期签发新的个人凭证。 |
+| `list-tokens` | `account_id` | 仅查询该账号的凭证编号、时间及状态。 |
+| `revoke-token` | `credential_id` | 永久撤销指定凭证，重复执行不重复记录状态变更。 |
+
+`exporter` 具有 `watermark:embed`；`investigator` 具有 `watermark:extract`、`trace:read`。例如停用账号、替换角色和撤销凭证：
+
+```powershell
+& $vwtPython -m vwt_api.account_cli disable $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli enable $vwtAccount.account_id
+& $vwtPython -m vwt_api.account_cli set-roles $vwtAccount.account_id --roles investigator
+& $vwtPython -m vwt_api.account_cli revoke-token '<credential_id>'
+```
+
+将最后一行的 `<credential_id>` 替换为签发或列表结果里的编号。状态包括 `active`、`expired`、`revoked`、`account_disabled` 和 `not_yet_valid`；已撤销优先显示，随后判断到期、尚未生效及账号停用。重新启用账号可以恢复其未过期、未撤销的凭证；撤销的凭证不会恢复。
+
+执行完成退出 `0`，参数语法错误退出 `2`，配置、目标或数据库等操作错误退出 `1`。`--help` 不读取配置，参数错误不回显误粘贴的凭证；对尚未初始化的目录执行列表等命令报错，不自动创建数据库。有效的 `create` 会先初始化表，创建参数或操作失败不会留下半条账号记录。成功变更和管理事件同事务写入，记录本机用户名及 `local_cli` 来源；本机用户名是采集信息，访问管理命令仍依赖操作系统对数据目录的权限。
+
+如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
+
+## 使用个人凭证访问 HTTP
+
+在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：
+
+```yaml
+auth_mode: local
+auth_token_ttl_hours: 24
+```
+
+API 启动前，在其终端移除两项联调凭证环境变量。即使变量值为空，`local` 模式也会拒绝启动；不能同时启用两种来源。
+
+```powershell
+Remove-Item Env:VWT_DEV_EXPORT_TOKEN -ErrorAction SilentlyContinue
+Remove-Item Env:VWT_DEV_INVESTIGATOR_TOKEN -ErrorAction SilentlyContinue
+& $vwtPython -m uvicorn vwt_api.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+通过 `Authorization: Bearer <个人凭证>` 调用原有七个接口。`GET /api/v1/me` 仍只返回稳定的 `account_id` 和当前 `permissions`；账号名称和凭证内容不进入响应。账号角色变化、停用、凭证撤销和到期在后续请求认证时检查，不需要重启 API。已有进行中的请求和下载不被中断，已经受理的任务继续使用受理时的归属和权限快照。
+
+凭证缺失或无效仍为 `401 / unauthorized`，缺权限为 `403 / forbidden`，越权访问他人的素材、任务和成品仍按资源返回 `404`。认证存储损坏或不可用返回 `503 / service_unavailable`，不回退联调身份，也不将内部错误或凭证写入响应和 HTTP 日志。`/health` 仍仅代表 HTTP 服务可响应，不能用其 `200` 推断账号存储和视频处理均正常。
+
+恢复联调时设置 `auth_mode: dev`，按下一节配置联调凭证并重启 API；个人账号和凭证记录不会被删除，历史 `dev-exporter` 等归属也不会自动转为某个个人账号。认证模式不热更新，不能只改文件而不重启。
+
+## 个人账号接入验收记录
+
+2026-12-03，对后端 `7d5c417..dfc5f88` 和前端 `74483c6` 完成本机账号联调。API 与 Vite 仅绑定本机回环地址，使用独立临时数据库，通过实际账号命令创建两名导出账号及一名调查账号。没有修改日常运行数据。
+
+- 实际 HTTP 请求验证三个账号的身份、停用/启用、角色变更和凭证撤销，不以 ASGI 内部请求代替本轮网络联调。
+- 浏览器验证个人账号进入对应页面，重新验证后刷新权限菜单；旧调查页面在权限移除后仍被后端以 403 拒绝。菜单不会因管理员修改角色自动推送更新，需重新验证账号。
+- 临时将凭证表移离原名以模拟存储故障，账号验证显示暂不可用并保留凭证，健康检查仍显示服务可达；恢复表后可以重新验证。随后撤销已登录凭证，业务请求返回 401，页面清除凭证和会话，提示重新验证。
+- 全量 143 项 unittest 通过；干净受跟踪源码副本模拟不可导入 Torch 时，同样发现 143 项，133 项通过、10 项可选依赖测试跳过。该检查复用现有测试依赖，不等同于远端 GitHub Actions 或全新操作系统安装验收。
+- 分支只读审查未发现重要正确性、安全或兼容性问题。结束后已停止本轮启动的服务并撤销全部测试凭证，HTTP 日志未包含测试凭证。
+
+本轮验收范围是账号接入及前后端身份/错误处理，没有重跑真实视频导出、模型鲁棒性、终端阻断或便携打包验收，也未实现密码登录、统一身份或防篡改审计。
 
 ## 本机联调约定
 

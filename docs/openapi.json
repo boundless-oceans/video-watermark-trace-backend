@@ -79,6 +79,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -289,6 +292,9 @@
           },
           "422": {
             "$ref": "#/components/responses/InvalidRequest"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -412,6 +418,9 @@
           },
           "404": {
             "$ref": "#/components/responses/JobNotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -462,6 +471,9 @@
           },
           "404": {
             "$ref": "#/components/responses/ArtifactNotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -517,6 +529,9 @@
           },
           "404": {
             "$ref": "#/components/responses/TraceNotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -527,7 +542,7 @@
       "LocalBearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "联调时由后端开发者为导出账号和调查账号配置两份不同的不透明凭证，经私下发放后在浏览器联调会话临时填入。通过 Authorization: Bearer <token> 传递。"
+        "description": "通过 Authorization: Bearer <token> 传递不透明凭证。服务端启动配置选择 dev 联调凭证或 local 个人凭证，两种来源不互相回退；个人凭证由本机管理命令签发。"
       }
     },
     "responses": {
@@ -962,7 +977,7 @@
         }
       },
       "Unavailable": {
-        "description": "媒体探测服务暂不可用",
+        "description": "媒体探测或身份校验服务暂不可用",
         "content": {
           "application/json": {
             "schema": {
@@ -996,6 +1011,14 @@
                   "error": {
                     "code": "service_unavailable",
                     "message": "媒体探测服务暂不可用，请稍后重试。"
+                  }
+                }
+              },
+              "authentication": {
+                "value": {
+                  "error": {
+                    "code": "service_unavailable",
+                    "message": "身份校验服务暂不可用，请稍后重试。"
                   }
                 }
               }

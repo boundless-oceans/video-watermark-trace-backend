@@ -20,6 +20,7 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import FileResponse, JSONResponse
 
+from .accounts import authenticate_token, initialize_accounts
 from .assets import Asset, invalid_request, parse_upload, register_asset
 from .audit import AccessEvent, initialize_audit, record_access
 from .config import load_settings
@@ -46,11 +47,23 @@ class UnauthorizedError(BaseModel):
     error: UnauthorizedDetail
 
 
+class ServiceUnavailableDetail(BaseModel):
+    code: Literal["service_unavailable"] = "service_unavailable"
+    message: str = "身份校验服务暂不可用，请稍后重试。"
+
+
+class ServiceUnavailableError(BaseModel):
+    error: ServiceUnavailableDetail
+
+
 class Unauthorized(Exception):
     """The bearer credential is missing or invalid."""
 
 
-bearer = HTTPBearer(auto_error=False, scheme_name="LocalBearer")
+bearer = HTTPBearer(auto_error=False, scheme_name="LocalBearer", description=(
+    "通过 Authorization: Bearer <token> 传递不透明凭证。服务端启动配置选择 dev 联调凭证或 local 个人凭证，"
+    "两种来源不互相回退；个人凭证由本机管理命令签发。"
+))
 request_logger = logging.getLogger("vwt.http")
 request_logger.setLevel(logging.INFO)
 request_logger.propagate = False
@@ -59,6 +72,9 @@ request_logger.addHandler(logging.StreamHandler())
 AUDITED_OPERATIONS: dict[str, tuple[AccessEvent, str]] = {
     "downloadArtifact": ("artifact_download_requested", "artifact_id"),
     "getTrace": ("trace_lookup", "trace_id"),
+}
+AUTH_FAILURE_RESPONSES = {
+    503: {"model": ServiceUnavailableError, "description": "媒体探测或身份校验服务暂不可用"},
 }
 
 
@@ -86,7 +102,13 @@ def local_accounts() -> dict[bytes, Account]:
 
 def create_app() -> FastAPI:
     settings = load_settings()
-    accounts = local_accounts()
+    if settings.auth_mode == "local":
+        if any(name in os.environ for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN")):
+            raise ValueError("Remove VWT_DEV_EXPORT_TOKEN and VWT_DEV_INVESTIGATOR_TOKEN for local authentication.")
+        initialize_accounts(settings.data_dir)
+        dev_accounts = {}
+    else:
+        dev_accounts = local_accounts()
     initialize_jobs(settings.data_dir)
     initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
@@ -96,11 +118,21 @@ def create_app() -> FastAPI:
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> Account:
         if credentials is not None:
-            supplied = credentials.credentials.encode("utf-8")
             account = None
-            for token, candidate in accounts.items():
-                if compare_digest(supplied, token):
-                    account = candidate
+            if settings.auth_mode == "local":
+                try:
+                    person = await run_in_threadpool(authenticate_token, settings.data_dir, credentials.credentials)
+                except (OSError, ValueError, sqlite3.Error):
+                    # Unavailable/corrupt storage is not an invalid credential, and
+                    # must never cause a fallback to the development accounts.
+                    raise ApiError(503, "service_unavailable", "身份校验服务暂不可用，请稍后重试。") from None
+                if person is not None:
+                    account = Account(account_id=person.account_id, permissions=list(person.permissions))
+            else:
+                supplied = credentials.credentials.encode("utf-8")
+                for token, candidate in dev_accounts.items():
+                    if compare_digest(supplied, token):
+                        account = candidate
             if account is not None:
                 request.state.account_id = account.account_id
                 return account
@@ -177,6 +209,7 @@ def create_app() -> FastAPI:
         "/api/v1/me",
         operation_id="getCurrentAccount",
         responses={
+            **AUTH_FAILURE_RESPONSES,
             401: {
                 "model": UnauthorizedError,
                 "description": "缺少凭证，或凭证无效",
@@ -191,6 +224,7 @@ def create_app() -> FastAPI:
         "/api/v1/assets",
         operation_id="uploadAsset",
         status_code=201,
+        responses=AUTH_FAILURE_RESPONSES,
         openapi_extra={
             "requestBody": {"required": True, "content": {"multipart/form-data": {
                 "schema": {"type": "object", "required": ["file", "purpose"], "properties": {
@@ -218,7 +252,7 @@ def create_app() -> FastAPI:
 
     @app.post(
         "/api/v1/jobs", operation_id="createJob", status_code=202,
-        responses={202: {"headers": {"Location": {"schema": {"type": "string"}}}}},
+        responses={**AUTH_FAILURE_RESPONSES, 202: {"headers": {"Location": {"schema": {"type": "string"}}}}},
     )
     async def create_job(
         request: Request,
@@ -236,7 +270,7 @@ def create_app() -> FastAPI:
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job
 
-    @app.get("/api/v1/jobs/{job_id}", operation_id="getJob")
+    @app.get("/api/v1/jobs/{job_id}", operation_id="getJob", responses=AUTH_FAILURE_RESPONSES)
     async def read_job(
         job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
     ) -> Job:
@@ -249,7 +283,7 @@ def create_app() -> FastAPI:
 
     @app.get(
         "/api/v1/artifacts/{artifact_id}", operation_id="downloadArtifact", response_class=FileResponse,
-        responses={200: {
+        responses={**AUTH_FAILURE_RESPONSES, 200: {
             "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}},
             "headers": {"Content-Disposition": {"schema": {"type": "string"}}},
         }},
@@ -263,7 +297,7 @@ def create_app() -> FastAPI:
         return FileResponse(path, media_type="video/mp4", filename="watermarked-video.mp4",
                             headers={"Cache-Control": "private, no-store"})
 
-    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace")
+    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace", responses=AUTH_FAILURE_RESPONSES)
     async def read_trace_record(
         trace_id: str, account: Annotated[Account, Depends(authenticated_account)],
     ) -> TraceRecord:

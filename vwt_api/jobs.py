@@ -17,6 +17,7 @@ from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE, EXPERIMENT
 
 from .errors import ApiError
 from .exports import CREATE_EXPORTS, EmbedResult, Permission, export_path, register_export
+from .recordings import can_access_recording, initialize_recording_sources
 from .storage import open_database
 
 JobType = Literal["embed", "extract"]
@@ -121,6 +122,7 @@ def initialize_jobs(data_dir: Path) -> None:
         # API and worker may open a pre-existing database at the same time.
         db.execute("BEGIN IMMEDIATE")
         db.execute(CREATE_JOBS)
+        initialize_recording_sources(db)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
         if "result_json" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN result_json TEXT")
@@ -192,7 +194,9 @@ def submit_job(
                 raise ValueError("Unsupported embedding watermark profile.")
 
         asset = db.execute(
-            "SELECT purpose, expires_at, filename FROM assets WHERE asset_id = ? AND account_id = ?",
+            """SELECT a.purpose, a.expires_at, a.filename, s.recording_id FROM assets AS a
+               LEFT JOIN recording_sources AS s ON a.asset_id = s.asset_id
+               WHERE a.asset_id = ? AND a.account_id = ?""",
             (request.asset_id, owner),
         ).fetchone()
         now = datetime.now(timezone.utc)
@@ -200,6 +204,7 @@ def submit_job(
             asset is None
             or datetime.fromisoformat(asset["expires_at"].replace("Z", "+00:00")) <= now
             or not (data_dir / "assets" / asset["filename"]).is_file()
+            or (asset["recording_id"] is not None and not can_access_recording(db, asset["recording_id"], owner))
         ):
             raise ApiError(404, "asset_not_found", "该素材不可用，请重新选择文件。")
         expected_purpose = "source" if request.type == "embed" else "sample"

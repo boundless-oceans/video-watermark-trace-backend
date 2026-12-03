@@ -1,12 +1,14 @@
-"""Validate and register uploaded video assets."""
+"""Validate and register uploads and authorized recording copies."""
 
+import hashlib
 import json
 import subprocess
 from collections.abc import AsyncGenerator
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import BinaryIO, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -18,6 +20,7 @@ from starlette.requests import Request
 from .config import Settings
 
 from .errors import ApiError
+from .recordings import Recording, RecordingUnavailable, can_access_recording, open_recording
 from .storage import open_database
 
 Purpose = Literal["source", "sample"]
@@ -142,6 +145,18 @@ def remux_mpeg_ps(source: Path, output: Path, settings: Settings) -> None:
 def register_asset(
     file: UploadFile, purpose: Purpose, owner: str, settings: Settings,
 ) -> Asset:
+    return _register_source(nullcontext((None, file.file)), purpose, owner, settings)
+
+
+def stage_recording(root: Path, recording_id: str, owner: str, settings: Settings) -> Asset:
+    source = open_recording(settings.data_dir, root, recording_id, owner)
+    return _register_source(source, "source", owner, settings)
+
+
+def _register_source(
+    source: AbstractContextManager[tuple[Recording | None, BinaryIO]],
+    purpose: Purpose, owner: str, settings: Settings,
+) -> Asset:
     asset_id = uuid4().hex
     data_dir = settings.data_dir
     media_dir = data_dir / "assets"
@@ -149,12 +164,15 @@ def register_asset(
     with TemporaryDirectory(dir=media_dir) as staging:
         staged = Path(staging) / "upload.bin"
         size = 0
-        with staged.open("wb") as output:
-            while chunk := file.file.read(1024 * 1024):
+        with source as (recording, stream), staged.open("wb") as output:
+            digest = hashlib.sha256() if recording is not None else None
+            while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
                     raise file_too_large()
                 output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
         if size == 0:
             raise invalid_request()
 
@@ -171,15 +189,31 @@ def register_asset(
         final = media_dir / filename
         expiry = datetime.now(timezone.utc) + timedelta(hours=settings.asset_retention_hours)
         expires_at = expiry.isoformat().replace("+00:00", "Z")
-        with open_database(data_dir) as db:
-            staged.replace(final)
-            try:
+        placed = False
+        try:
+            with open_database(data_dir) as db:
                 with db:
+                    if recording is not None:
+                        # Serialize the final authorization check with grant changes.
+                        db.execute("BEGIN IMMEDIATE")
+                        if not can_access_recording(db, recording.recording_id, owner):
+                            raise RecordingUnavailable("Recording unavailable.")
+                    staged.replace(final)
+                    placed = True
                     db.execute(
                         "INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (asset_id, purpose, owner, filename, size, codec, expires_at),
                     )
-            except BaseException:
+                    if recording is not None and digest is not None:
+                        db.execute(
+                            """INSERT INTO recording_sources
+                               (asset_id, recording_id, camera_id, starts_at, ends_at, source_sha256)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (asset_id, recording.recording_id, recording.camera_id,
+                             recording.starts_at.isoformat(), recording.ends_at.isoformat(), digest.hexdigest()),
+                        )
+        except BaseException:
+            if placed:
                 final.unlink(missing_ok=True)
-                raise
+            raise
     return Asset(asset_id=asset_id, purpose=purpose, expires_at=expires_at)

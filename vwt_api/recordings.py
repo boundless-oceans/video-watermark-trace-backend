@@ -27,6 +27,12 @@ class Recording:
     ends_at: datetime
 
 
+@dataclass(frozen=True)
+class RecordingSource:
+    recording: Recording
+    source_sha256: str
+
+
 AUTHORIZED = """
     FROM recordings AS r
     JOIN recording_access AS g ON g.recording_id = r.recording_id
@@ -57,6 +63,27 @@ def initialize_recordings(data_dir: Path) -> None:
                 PRIMARY KEY (account_id, recording_id)
             )
         """)
+        initialize_recording_sources(db)
+
+
+def initialize_recording_sources(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS recording_sources (
+            asset_id TEXT PRIMARY KEY NOT NULL REFERENCES assets(asset_id),
+            recording_id TEXT NOT NULL,
+            camera_id TEXT NOT NULL,
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL
+        )
+    """)
+
+
+def get_recording_source(data_dir: Path, asset_id: str) -> RecordingSource | None:
+    """Read a retained snapshot independently of the current catalog and media files."""
+    with open_database(data_dir) as db:
+        row = db.execute("SELECT * FROM recording_sources WHERE asset_id = ?", (asset_id,)).fetchone()
+    return RecordingSource(_entry(row), row["source_sha256"]) if row is not None else None
 
 
 def _utc(value: datetime) -> datetime:
@@ -173,6 +200,11 @@ def list_recordings(data_dir: Path, account_id: str) -> tuple[Recording, ...]:
         return tuple(_entry(row) for row in db.execute(
             "SELECT r.recording_id, r.camera_id, r.starts_at, r.ends_at" + AUTHORIZED
             + " ORDER BY r.starts_at DESC, r.recording_id", (account_id,)))
+
+
+def can_access_recording(db: sqlite3.Connection, recording_id: str, account_id: str) -> bool:
+    return db.execute("SELECT 1" + AUTHORIZED + " AND r.recording_id = ?",
+                      (account_id, recording_id)).fetchone() is not None
 
 
 @contextmanager

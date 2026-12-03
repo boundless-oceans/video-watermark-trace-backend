@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
+[`docs/openapi.json`](docs/openapi.json) 是 HTTP 契约，包含请求和响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持历史录像选择、水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
 
 ## 在 Windows 上联调演示
 
@@ -236,7 +236,9 @@ python -m vwt_api.recording_cli grant $vwtRecording.recording_id '<个人账号�
 python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号编号>'
 ```
 
-登记成功会返回录像编号、机位和 UTC 时段。保存录像编号供授权使用。登记后的默认状态为无授权，获准账号还需处于启用状态并具备导出角色。撤销只移除该账号的录像授权。目录管理目前由本机命令提供，网页选录像接口待联调。
+登记成功会返回录像编号、机位和 UTC 时段。保存录像编号供授权使用。登记后的默认状态为无授权，获准账号还需处于启用状态并具备导出角色。撤销只移除该账号的录像授权。
+
+获准的 `local` 个人导出账号可用 `GET /api/v1/recordings` 获取目录，然后向 `POST /api/v1/recordings/{recording_id}/assets` 发送无正文请求。拿到响应中的 `asset_id` 后，用既有任务接口生成带水印成品。暂存独立使用 150 秒客户端预算可覆盖默认探测和转封装预算并给文件复制留出时间。暂存超时可手动重试，已经成功返回素材编号时，重试任务提交应复用该素材编号和原幂等键。查档时仅对目录来源的成品返回 `recording_source`。
 
 ## 使用个人凭证访问 HTTP
 

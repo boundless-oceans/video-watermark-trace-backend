@@ -10,6 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from .errors import ApiError
+from .recordings import Recording, get_recording_source
 from .storage import open_database
 
 Permission = Literal["watermark:embed", "watermark:extract", "trace:read"]
@@ -32,6 +33,7 @@ class TraceRecord(BaseModel):
     issued_at: str
     artifact_ready_at: str
     requested_by: TraceRequester
+    recording_source: Recording | None = None
 
 
 CREATE_EXPORTS = """
@@ -106,9 +108,10 @@ def get_trace(data_dir: Path, trace_id: str) -> TraceRecord:
         ).fetchone()
     if row is None:
         raise ApiError(404, "trace_not_found", "找不到对应的水印登记记录。")
+    source = get_recording_source(data_dir, row["asset_id"])
     return TraceRecord(
         trace_id=trace_id, asset_id=row["asset_id"], issued_at=row["issued_at"],
         artifact_ready_at=row["artifact_ready_at"], requested_by=TraceRequester(
             account_id=row["account_id"], permissions_at_request=json.loads(row["permissions_json"]),
-        ),
+        ), recording_source=source.recording if source is not None else None,
     )

@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated, Literal
@@ -21,12 +22,13 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import FileResponse, JSONResponse
 
 from .accounts import authenticate_token, initialize_accounts
-from .assets import Asset, invalid_request, parse_upload, register_asset
+from .assets import Asset, invalid_request, parse_upload, register_asset, stage_recording
 from .audit import AccessEvent, initialize_audit, record_access
 from .config import load_settings
 from .errors import ApiError
 from .exports import Permission, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
+from .recordings import Recording, RecordingUnavailable, initialize_recordings, list_recordings
 
 
 class Health(BaseModel):
@@ -36,6 +38,10 @@ class Health(BaseModel):
 class Account(BaseModel):
     account_id: str
     permissions: list[Permission]
+
+
+class RecordingCatalog(BaseModel):
+    recordings: tuple[Recording, ...]
 
 
 class UnauthorizedDetail(BaseModel):
@@ -105,7 +111,10 @@ def create_app() -> FastAPI:
     if settings.auth_mode == "local":
         if any(name in os.environ for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN")):
             raise ValueError("Remove VWT_DEV_EXPORT_TOKEN and VWT_DEV_INVESTIGATOR_TOKEN for local authentication.")
-        initialize_accounts(settings.data_dir)
+        if settings.recordings_root is None:
+            initialize_accounts(settings.data_dir)
+        else:
+            initialize_recordings(settings.data_dir)
         dev_accounts = {}
     else:
         dev_accounts = local_accounts()
@@ -220,6 +229,41 @@ def create_app() -> FastAPI:
     async def get_me(account: Annotated[Account, Depends(authenticated_account)]) -> Account:
         return account
 
+    def recording_root(account: Account) -> Path:
+        if settings.auth_mode != "local":
+            raise ApiError(403, "local_account_required", "此入口需要个人账号。")
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
+        root = settings.recordings_root
+        try:
+            if root is not None and root.is_dir():
+                return root
+        except OSError:
+            pass
+        raise ApiError(503, "service_unavailable", "录像目录暂不可用。")
+
+    @app.get("/api/v1/recordings", operation_id="listRecordings", responses=AUTH_FAILURE_RESPONSES)
+    async def read_recording_catalog(account: Annotated[Account, Depends(authenticated_account)]) -> RecordingCatalog:
+        recording_root(account)
+        try:
+            rows = await run_in_threadpool(list_recordings, settings.data_dir, account.account_id)
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像目录暂不可用。") from None
+        return RecordingCatalog(recordings=rows)
+
+    @app.post("/api/v1/recordings/{recording_id}/assets", operation_id="stageRecordingAsset", status_code=201,
+              responses=AUTH_FAILURE_RESPONSES)
+    async def stage_recording_asset(
+        recording_id: str, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> Asset:
+        root = recording_root(account)
+        try:
+            return await run_in_threadpool(stage_recording, root, recording_id, account.account_id, settings)
+        except RecordingUnavailable:
+            raise ApiError(404, "recording_not_found", "找不到可用的录像，请重新选择。") from None
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像暂存服务暂不可用。") from None
+
     @app.post(
         "/api/v1/assets",
         operation_id="uploadAsset",
@@ -297,7 +341,8 @@ def create_app() -> FastAPI:
         return FileResponse(path, media_type="video/mp4", filename="watermarked-video.mp4",
                             headers={"Cache-Control": "private, no-store"})
 
-    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace", responses=AUTH_FAILURE_RESPONSES)
+    @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace", responses=AUTH_FAILURE_RESPONSES,
+             response_model_exclude_none=True)
     async def read_trace_record(
         trace_id: str, account: Annotated[Account, Depends(authenticated_account)],
     ) -> TraceRecord:

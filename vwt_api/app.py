@@ -28,7 +28,9 @@ from .config import load_settings
 from .errors import ApiError
 from .exports import Permission, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
-from .recordings import Recording, RecordingUnavailable, initialize_recordings, list_recordings
+from .recordings import (
+    Recording, RecordingUnavailable, initialize_recordings, list_recordings, validate_recordings_root,
+)
 
 
 class Health(BaseModel):
@@ -229,22 +231,22 @@ def create_app() -> FastAPI:
     async def get_me(account: Annotated[Account, Depends(authenticated_account)]) -> Account:
         return account
 
-    def recording_root(account: Account) -> Path:
+    async def recording_root(account: Account) -> Path:
         if settings.auth_mode != "local":
             raise ApiError(403, "local_account_required", "此入口需要个人账号。")
         if "watermark:embed" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
         root = settings.recordings_root
-        try:
-            if root is not None and root.is_dir():
-                return root
-        except OSError:
-            pass
+        if root is not None:
+            try:
+                return await run_in_threadpool(validate_recordings_root, settings.data_dir, root)
+            except (OSError, ValueError, RuntimeError):
+                pass
         raise ApiError(503, "service_unavailable", "录像目录暂不可用。")
 
     @app.get("/api/v1/recordings", operation_id="listRecordings", responses=AUTH_FAILURE_RESPONSES)
     async def read_recording_catalog(account: Annotated[Account, Depends(authenticated_account)]) -> RecordingCatalog:
-        recording_root(account)
+        await recording_root(account)
         try:
             rows = await run_in_threadpool(list_recordings, settings.data_dir, account.account_id)
         except (OSError, sqlite3.Error):
@@ -256,7 +258,7 @@ def create_app() -> FastAPI:
     async def stage_recording_asset(
         recording_id: str, account: Annotated[Account, Depends(authenticated_account)],
     ) -> Asset:
-        root = recording_root(account)
+        root = await recording_root(account)
         try:
             return await run_in_threadpool(stage_recording, root, recording_id, account.account_id, settings)
         except RecordingUnavailable:

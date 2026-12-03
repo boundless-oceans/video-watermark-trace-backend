@@ -99,13 +99,18 @@ def _plain(path: Path) -> os.stat_result:
     return info
 
 
-def _source_path(data_dir: Path, root: Path, relative: str) -> Path:
+def validate_recordings_root(data_dir: Path, root: Path) -> Path:
     root = root.absolute()
     data = data_dir.resolve()
     if root != root.resolve(strict=True) or data.is_relative_to(root) or root.is_relative_to(data):
         raise ValueError("The recording directory must be separate from backend data and use a direct path.")
     if not stat.S_ISDIR(_plain(root).st_mode):
         raise ValueError("The recording root must be a directory.")
+    return root
+
+
+def _source_path(data_dir: Path, root: Path, relative: str) -> Path:
+    root = validate_recordings_root(data_dir, root)
     subpath = PureWindowsPath(relative)
     if (subpath.anchor or not subpath.parts or any(
         part == ".." or ":" in part or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()

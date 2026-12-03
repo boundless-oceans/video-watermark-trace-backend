@@ -100,3 +100,13 @@ class RecordingsApiTests(unittest.TestCase):
         trace = contract["components"]["schemas"]["TraceRecord"]
         self.assertIn("recording_source", trace["properties"])
         self.assertNotIn("recording_source", trace["required"])
+
+    def test_invalid_root_reports_catalog_unavailable_on_both_routes(self):
+        invalid_root = self.data / "originals"
+        invalid_root.mkdir()
+        invalid = self.make_client(str(invalid_root))
+        for response in (invalid.get("/api/v1/recordings", headers=self.owner_headers),
+                         invalid.post(self.path, headers=self.owner_headers)):
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["error"]["code"], "service_unavailable")
+            self.assertNotIn(str(invalid_root), response.text)

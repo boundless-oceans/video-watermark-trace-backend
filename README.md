@@ -1,6 +1,6 @@
 # 录像水印后端
 
-[`docs/openapi.json`](docs/openapi.json) 是首轮联调的 HTTP 契约，包含七个操作和前端可用的请求、响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
+[`docs/openapi.json`](docs/openapi.json) 是 HTTP 契约，包含请求和响应示例。设计背景和独立工具命令见 [API 与命令行契约草案](docs/API与命令行契约草案.md)。后端支持历史录像选择、水印导出、成品下载、样本提取和授权查档。水印嵌入和提取也可通过独立命令运行。
 
 ## 在 Windows 上联调演示
 
@@ -60,6 +60,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | 字段 | 默认值 | 用途 |
 | --- | --- | --- |
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
+| `recordings_root` | `null` | 本机录像登记命令的原片根目录。建议使用与 `data_dir` 独立的绝对路径。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
@@ -224,6 +225,20 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 执行完成退出 `0`，参数语法错误退出 `2`，配置、目标或数据库等操作错误退出 `1`。`--help` 不读取配置，参数错误不回显误粘贴的凭证；对尚未初始化的目录执行列表等命令报错，不自动创建数据库。有效的 `create` 会先初始化表，创建参数或操作失败不会留下半条账号记录。成功变更和管理事件同事务写入，记录本机用户名及 `local_cli` 来源；本机用户名是采集信息，访问管理命令仍依赖操作系统对数据目录的权限。
 
 如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
+
+## 管理服务端录像目录
+
+在后端配置中设置 `recordings_root`，例如 `D:/video-originals`。把已封存且获准使用的录像放在该目录内，从后端目录使用与账号管理相同的配置执行以下命令。录像时段须带时区，路径相对于原片目录。
+
+```powershell
+$vwtRecording = python -m vwt_api.recording_cli register 'samples/clip.mp4' --camera 'CAM-01' --start '2026-12-03T10:00:00+08:00' --end '2026-12-03T10:00:03+08:00' | ConvertFrom-Json
+python -m vwt_api.recording_cli grant $vwtRecording.recording_id '<个人账号编号>'
+python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号编号>'
+```
+
+登记成功会返回录像编号、机位和 UTC 时段。保存录像编号供授权使用。登记后的默认状态为无授权，获准账号还需处于启用状态并具备导出角色。撤销只移除该账号的录像授权。
+
+获准的 `local` 个人导出账号可用 `GET /api/v1/recordings` 获取目录，然后向 `POST /api/v1/recordings/{recording_id}/assets` 发送无正文请求。拿到响应中的 `asset_id` 后，用既有任务接口生成带水印成品。暂存独立使用 150 秒客户端预算可覆盖默认探测和转封装预算并给文件复制留出时间。暂存超时可手动重试，已经成功返回素材编号时，重试任务提交应复用该素材编号和原幂等键。查档时仅对目录来源的成品返回 `recording_source`。
 
 ## 使用个人凭证访问 HTTP
 

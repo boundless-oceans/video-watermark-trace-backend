@@ -535,6 +535,135 @@
           }
         }
       }
+    },
+    "/api/v1/recordings": {
+      "get": {
+        "operationId": "listRecordings",
+        "summary": "查询本账号获准访问的历史录像",
+        "description": "需 local 个人账号。全局按 starts_at 倒序，同一开始时间按 recording_id 升序。没有授权时返回空数组。",
+        "responses": {
+          "200": {
+            "description": "已授权的历史录像",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingCatalog"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RecordingForbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/recordings/{recording_id}/assets": {
+      "parameters": [
+        {
+          "name": "recording_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "stageRecordingAsset",
+        "summary": "将获准录像暂存为导出素材",
+        "description": "请求无正文。每次成功暂存产生新素材。默认配置下建议客户端给暂存请求 150 秒预算，超时后可手动重试。拿到素材后，任务提交重试复用同一 asset_id 和 Idempotency-Key。",
+        "responses": {
+          "201": {
+            "description": "已登记 purpose 为 source 的素材",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RecordingForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/RecordingNotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/FileTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMedia"
+          },
+          "422": {
+            "description": "字段校验失败、文件无法识别或未找到视频轨",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid_request",
+                            "media_probe_failed"
+                          ]
+                        },
+                        "message": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "invalidRequest": {
+                    "value": {
+                      "error": {
+                        "code": "invalid_request",
+                        "message": "请选择非空文件并指定素材用途。"
+                      }
+                    }
+                  },
+                  "mediaProbeFailed": {
+                    "value": {
+                      "error": {
+                        "code": "media_probe_failed",
+                        "message": "无法识别该文件或未找到视频轨。"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1025,6 +1154,73 @@
             }
           }
         }
+      },
+      "RecordingForbidden": {
+        "description": "需要个人账号及录像导出权限",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "local_account_required",
+                        "forbidden"
+                      ]
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "RecordingNotFound": {
+        "description": "录像未登记、未获授权或原片不可用",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "recording_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1501,6 +1697,48 @@
           },
           "requested_by": {
             "$ref": "#/components/schemas/TraceRequester"
+          },
+          "recording_source": {
+            "$ref": "#/components/schemas/Recording",
+            "description": "目录录像来源。手工上传的历史记录省略此字段。"
+          }
+        }
+      },
+      "Recording": {
+        "type": "object",
+        "required": [
+          "recording_id",
+          "camera_id",
+          "starts_at",
+          "ends_at"
+        ],
+        "properties": {
+          "recording_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "camera_id": {
+            "type": "string"
+          },
+          "starts_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "ends_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "RecordingCatalog": {
+        "type": "object",
+        "required": [
+          "recordings"
+        ],
+        "properties": {
+          "recordings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Recording"
+            }
           }
         }
       }

@@ -125,6 +125,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(self.trace_url, headers=self.investigator)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["requested_by"]["account_id"], "dev-exporter")
+        self.assertNotIn("recording_source", response.json())
         response = await self.client.get("/api/v1/traces/bad-input", headers=self.investigator)
         self.assertEqual(response.status_code, 404)
 

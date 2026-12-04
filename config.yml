@@ -1,4 +1,5 @@
 data_dir: data
+recordings_root: null
 ffmpeg: ffmpeg
 ffprobe: ffprobe
 ffmpeg_threads: 0

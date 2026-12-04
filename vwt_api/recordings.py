@@ -12,6 +12,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from .accounts import initialize_accounts
+from .playback import initialize_playback
 from .storage import open_database
 
 
@@ -64,6 +65,7 @@ def initialize_recordings(data_dir: Path) -> None:
             )
         """)
         initialize_recording_sources(db)
+        initialize_playback(db)
 
 
 def initialize_recording_sources(db: sqlite3.Connection) -> None:

@@ -1,12 +1,15 @@
 """Private playback queue sharing the export queue's trace ID namespace."""
 
+import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .jobs import AcceptedJob, reserve_trace_id
-from .playback import PlaybackUnavailable, require_playback_session
+from pydantic import BaseModel
+
+from .jobs import AcceptedJob, JobStatus, reserve_trace_id
+from .playback import PlaybackUnavailable, insert_playback_session, require_playback_session
 from .storage import open_database
 
 
@@ -18,6 +21,25 @@ class ClaimedPlaybackJob:
     trace_id: str
 
 
+class PlaybackState(BaseModel):
+    session_id: str
+    recording_id: str
+    expires_at: datetime
+    status: JobStatus
+    error_code: str | None
+
+
+def _insert_job(db: sqlite3.Connection, session_id: str, now: datetime) -> AcceptedJob:
+    job_id = uuid4().hex
+    db.execute(
+        """INSERT INTO playback_jobs (job_id, session_id, status, submitted_at)
+           VALUES (?, ?, 'queued', ?)""",
+        (job_id, session_id, now.isoformat()),
+    )
+    reserve_trace_id(db, job_id)
+    return AcceptedJob(job_id=job_id, status="queued")
+
+
 def enqueue_playback_job(data_dir: Path, session_id: str, account_id: str) -> AcceptedJob:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -27,14 +49,28 @@ def enqueue_playback_job(data_dir: Path, session_id: str, account_id: str) -> Ac
                               (session_id,)).fetchone()
         if existing is not None:
             return AcceptedJob(job_id=existing["job_id"], status=existing["status"])
-        job_id = uuid4().hex
-        db.execute(
-            """INSERT INTO playback_jobs (job_id, session_id, status, submitted_at)
-               VALUES (?, ?, 'queued', ?)""",
-            (job_id, session_id, now.isoformat()),
-        )
-        reserve_trace_id(db, job_id)
-        return AcceptedJob(job_id=job_id, status="queued")
+        return _insert_job(db, session_id, now)
+
+
+def start_playback(data_dir: Path, recording_id: str, account_id: str, *, ttl: timedelta) -> PlaybackState:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        session = insert_playback_session(db, recording_id, account_id, ttl=ttl)
+        queued = _insert_job(db, session.session_id, session.created_at)
+        return PlaybackState(session_id=session.session_id, recording_id=recording_id,
+                             expires_at=session.expires_at, status=queued.status, error_code=None)
+
+
+def get_playback_state(data_dir: Path, session_id: str, account_id: str) -> PlaybackState:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN")
+        session = require_playback_session(db, session_id, account_id)
+        row = db.execute("SELECT status, error_code FROM playback_jobs WHERE session_id = ?",
+                         (session_id,)).fetchone()
+        if row is None:
+            raise PlaybackUnavailable("Playback session unavailable.")
+        return PlaybackState(session_id=session_id, recording_id=session.recording_id,
+                             expires_at=session.expires_at, status=row["status"], error_code=row["error_code"])
 
 
 def requeue_playback_jobs(data_dir: Path) -> int:

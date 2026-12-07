@@ -1,5 +1,6 @@
 data_dir: data
 recordings_root: null
+playback_session_ttl_minutes: 30
 ffmpeg: ffmpeg
 ffprobe: ffprobe
 ffmpeg_threads: 0

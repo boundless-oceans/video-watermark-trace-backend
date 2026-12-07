@@ -120,21 +120,28 @@ def _utc(now: datetime | None) -> datetime:
 def create_playback_session(
     data_dir: Path, recording_id: str, account_id: str, *, ttl: timedelta, now: datetime | None = None,
 ) -> PlaybackSession:
-    if ttl <= timedelta(0):
-        raise ValueError("Playback lifetime must be positive.")
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        start = _utc(now)
-        session = PlaybackSession(uuid4().hex, recording_id, account_id, start, start + ttl)
-        inserted = db.execute(
-            """INSERT INTO playback_sessions (session_id, recording_id, account_id, grant_id, created_at, expires_at)
-               SELECT ?, p.recording_id, p.account_id, p.grant_id, ?, ?
-               FROM playback_access AS p JOIN local_accounts AS a ON a.account_id = p.account_id
-               WHERE p.recording_id = ? AND p.account_id = ? AND a.enabled = 1""",
-            (session.session_id, start.isoformat(), session.expires_at.isoformat(), recording_id, account_id),
-        )
-        if inserted.rowcount != 1:
-            raise PlaybackUnavailable("Recording unavailable for playback.")
+        return insert_playback_session(db, recording_id, account_id, ttl=ttl, now=now)
+
+
+def insert_playback_session(
+    db: sqlite3.Connection, recording_id: str, account_id: str, *, ttl: timedelta, now: datetime | None = None,
+) -> PlaybackSession:
+    """Insert a session inside the caller's write transaction."""
+    if ttl <= timedelta(0):
+        raise ValueError("Playback lifetime must be positive.")
+    start = _utc(now)
+    session = PlaybackSession(uuid4().hex, recording_id, account_id, start, start + ttl)
+    inserted = db.execute(
+        """INSERT INTO playback_sessions (session_id, recording_id, account_id, grant_id, created_at, expires_at)
+           SELECT ?, p.recording_id, p.account_id, p.grant_id, ?, ?
+           FROM playback_access AS p JOIN local_accounts AS a ON a.account_id = p.account_id
+           WHERE p.recording_id = ? AND p.account_id = ? AND a.enabled = 1""",
+        (session.session_id, start.isoformat(), session.expires_at.isoformat(), recording_id, account_id),
+    )
+    if inserted.rowcount != 1:
+        raise PlaybackUnavailable("Recording unavailable for playback.")
     return session
 
 

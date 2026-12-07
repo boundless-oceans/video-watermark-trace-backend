@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import compare_digest
 from time import perf_counter
@@ -28,6 +28,8 @@ from .config import load_settings
 from .errors import ApiError
 from .exports import Permission, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
+from .playback import PlaybackUnavailable
+from .playback_jobs import PlaybackState, get_playback_state, start_playback
 from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_recordings, validate_recordings_root,
 )
@@ -231,11 +233,11 @@ def create_app() -> FastAPI:
     async def get_me(account: Annotated[Account, Depends(authenticated_account)]) -> Account:
         return account
 
-    async def recording_root(account: Account) -> Path:
+    def require_local_account() -> None:
         if settings.auth_mode != "local":
             raise ApiError(403, "local_account_required", "此入口需要个人账号。")
-        if "watermark:embed" not in account.permissions:
-            raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
+
+    async def configured_recording_root() -> Path:
         root = settings.recordings_root
         if root is not None:
             try:
@@ -243,6 +245,43 @@ def create_app() -> FastAPI:
             except (OSError, ValueError, RuntimeError):
                 pass
         raise ApiError(503, "service_unavailable", "录像目录暂不可用。")
+
+    async def recording_root(account: Account) -> Path:
+        require_local_account()
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
+        return await configured_recording_root()
+
+    @app.post("/api/v1/recordings/{recording_id}/playback-sessions", operation_id="startPlayback",
+              status_code=202, responses=AUTH_FAILURE_RESPONSES)
+    async def create_playback(
+        recording_id: str, response: Response, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> PlaybackState:
+        require_local_account()
+        await configured_recording_root()
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await run_in_threadpool(start_playback, settings.data_dir, recording_id, account.account_id,
+                                           ttl=timedelta(minutes=settings.playback_session_ttl_minutes))
+        except PlaybackUnavailable:
+            raise ApiError(404, "recording_not_found", "找不到可调阅的录像。") from None
+        except (OSError, sqlite3.Error, RuntimeError):
+            raise ApiError(503, "service_unavailable", "录像调阅服务暂不可用。") from None
+
+    @app.get("/api/v1/playback-sessions/{session_id}", operation_id="getPlaybackState",
+             responses=AUTH_FAILURE_RESPONSES)
+    async def read_playback(
+        session_id: str, response: Response, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> PlaybackState:
+        require_local_account()
+        await configured_recording_root()
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await run_in_threadpool(get_playback_state, settings.data_dir, session_id, account.account_id)
+        except PlaybackUnavailable:
+            raise ApiError(404, "playback_not_found", "找不到可访问的调阅会话。") from None
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像调阅服务暂不可用。") from None
 
     @app.get("/api/v1/recordings", operation_id="listRecordings", responses=AUTH_FAILURE_RESPONSES)
     async def read_recording_catalog(account: Annotated[Account, Depends(authenticated_account)]) -> RecordingCatalog:

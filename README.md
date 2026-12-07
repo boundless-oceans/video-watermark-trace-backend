@@ -61,6 +61,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | --- | --- | --- |
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
 | `recordings_root` | `null` | 本机录像登记命令的原片根目录。建议使用与 `data_dir` 独立的绝对路径。 |
+| `playback_session_ttl_minutes` | `30` | 调阅会话自申请起的有效分钟数，取值 1 至 1440。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
@@ -250,6 +251,8 @@ python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个
 ```
 
 调阅会话要求账号已启用。撤权会使已有会话失效，重新授权后需创建新会话。调阅授权发生变更时，`data_dir/assets.sqlite3` 的 `playback_access_events` 表在同一事务内记录 UTC 时间、本机操作系统用户名、操作、录像编号和目标账号编号。重复授予或撤销同一授权只返回当前结果。当前命令用于管理授权，浏览器播放入口仍待接入。
+
+获准调阅的个人账号可以向 `POST /api/v1/recordings/{recording_id}/playback-sessions` 发送无正文请求，同步创建会话并将准备任务排队。每次申请创建新会话，客户端不应自动重试。用返回的 `session_id` 请求 `GET /api/v1/playback-sessions/{session_id}` 查看准备状态，查询时重新校验会话归属、授权和有效期。本阶段接口只返回状态，视频读取入口另行接入。
 
 ## 使用个人凭证访问 HTTP
 

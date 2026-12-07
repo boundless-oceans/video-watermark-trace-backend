@@ -19,6 +19,7 @@ class Settings(BaseModel):
 
     data_dir: Path = Path("data")
     recordings_root: Path | None = None
+    playback_session_ttl_minutes: Annotated[int, Field(strict=True, ge=1, le=1440)] = 30
     ffmpeg: Annotated[str, Field(strict=True, min_length=1)] = "ffmpeg"
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
     ffmpeg_threads: Annotated[int, Field(strict=True, ge=0)] = 0

@@ -664,6 +664,90 @@
           }
         }
       }
+    },
+    "/api/v1/recordings/{recording_id}/playback-sessions": {
+      "parameters": [
+        {
+          "name": "recording_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "startPlayback",
+        "summary": "申请历史录像调阅",
+        "description": "需使用获准调阅这条录像的个人账号。请求无正文。每次申请创建新会话，请勿自动重试。",
+        "responses": {
+          "202": {
+            "description": "申请历史录像调阅",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackState"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RecordingForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/RecordingNotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/playback-sessions/{session_id}": {
+      "parameters": [
+        {
+          "name": "session_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getPlaybackState",
+        "summary": "查询历史录像调阅状态",
+        "description": "仅会话所属账号可查询。会话到期、撤权或不存在时返回 404。",
+        "responses": {
+          "200": {
+            "description": "查询历史录像调阅状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybackState"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RecordingForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/PlaybackNotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1221,6 +1305,38 @@
             }
           }
         }
+      },
+      "PlaybackNotFound": {
+        "description": "找不到可访问的调阅会话",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "const": "playback_not_found"
+                    },
+                    "message": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1739,6 +1855,36 @@
             "items": {
               "$ref": "#/components/schemas/Recording"
             }
+          }
+        }
+      },
+      "PlaybackState": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "recording_id",
+          "expires_at",
+          "status",
+          "error_code"
+        ],
+        "properties": {
+          "session_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "recording_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

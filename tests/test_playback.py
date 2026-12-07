@@ -8,7 +8,10 @@ from vwt_api.accounts import create_account, set_account_enabled
 from vwt_api.playback import (
     PlaybackUnavailable, create_playback_session, get_playback_session, set_playback_access,
 )
-from vwt_api.recordings import initialize_recordings, register_recording, set_recording_access
+from vwt_api.recordings import (
+    RecordingUnavailable, initialize_recordings, list_recordings, open_playback_recording,
+    register_recording, set_recording_access,
+)
 from vwt_api.storage import open_database
 
 
@@ -20,7 +23,9 @@ class PlaybackTests(unittest.TestCase):
         self.data = root / "data"
         originals = root / "originals"
         originals.mkdir()
-        (originals / "clip.mp4").write_bytes(b"recording fixture")
+        self.originals = originals
+        self.source = originals / "clip.mp4"
+        self.source.write_bytes(b"recording fixture")
         self.now = datetime(2026, 12, 4, tzinfo=timezone.utc)
         self.ttl = timedelta(minutes=5)
         initialize_recordings(self.data)
@@ -103,3 +108,39 @@ class PlaybackTests(unittest.TestCase):
             set_playback_access(self.data, self.recording, self.other, allowed=True, actor="test")
         with self.assertRaises(PlaybackUnavailable):
             create_playback_session(self.data, self.recording, self.other, ttl=self.ttl, now=self.now)
+
+    def open_source(self, session, account=None):
+        return open_playback_recording(self.data, self.originals, session.session_id, account or self.owner)
+
+    def test_viewing_session_opens_registered_original_without_export_grant(self):
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        self.assertEqual(list_recordings(self.data, self.owner), ())
+        with self.open_source(session) as (recording, stream):
+            self.assertEqual(recording.recording_id, self.recording)
+            self.assertEqual(stream.read(), b"recording fixture")
+        self.assertTrue(stream.closed)
+        with self.assertRaises(PlaybackUnavailable), self.open_source(session, self.other):
+            self.fail("Foreign session must not open an original.")
+        expired = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl,
+                                          now=datetime.now(timezone.utc) - 2 * self.ttl)
+        with self.assertRaises(PlaybackUnavailable), self.open_source(expired):
+            self.fail("Expired session must not open an original.")
+
+    def test_revocation_during_read_invalidates_preparation(self):
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        with self.assertRaises(PlaybackUnavailable), self.open_source(session) as (_, stream):
+            self.assertEqual(stream.read(), b"recording fixture")
+            self.grant(False)
+            self.grant()
+        self.assertTrue(stream.closed)
+
+    def test_source_change_during_read_invalidates_preparation(self):
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        with self.assertRaises(RecordingUnavailable), self.open_source(session) as (_, stream):
+            self.assertEqual(stream.read(), b"recording fixture")
+            self.source.write_bytes(b"modified recording fixture")
+        with self.assertRaises(RecordingUnavailable), self.open_source(session):
+            self.fail("Changed source must not open again.")

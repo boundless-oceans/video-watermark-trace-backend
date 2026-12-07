@@ -11,12 +11,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
 
 from vwt_watermark.result import ExtractResult
 from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
+from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
+from .assets import prepare_media
 from .config import Settings, load_settings
 from .exports import export_path
 from .jobs import (
@@ -28,6 +31,8 @@ from .jobs import (
     initialize_jobs,
     requeue_interrupted_jobs,
 )
+from .playback import PlaybackUnavailable, get_playback_session
+from .recordings import open_playback_recording
 
 
 @contextmanager
@@ -92,6 +97,37 @@ def prepare_export(
     finally:
         if not verified:
             output.unlink(missing_ok=True)
+
+
+@contextmanager
+def prepare_playback_copy(
+    session_id: str, account_id: str, trace_id: str, settings: Settings, engine: WatermarkEngine,
+    *, ffmpeg: str, ffprobe: str,
+) -> Iterator[Path]:
+    """Yield a verified private MP4 for use within a playback worker step."""
+    payload = bytes.fromhex(trace_id)
+    if len(payload) != TRACE_BYTES or payload.hex() != trace_id:
+        raise ValueError("Invalid playback trace ID.")
+    root = settings.recordings_root
+    if root is None:
+        raise PlaybackUnavailable("Recording directory unavailable.")
+    working = settings.data_dir / "playback"
+    working.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=working) as directory:
+        staging = Path(directory)
+        source = open_playback_recording(settings.data_dir, root, session_id, account_id)
+        media = prepare_media(source, staging, settings)
+        output = staging / "marked.mp4"
+        engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                     visible_text=f"{settings.visible_watermark_text} | {trace_id}",
+                     probe_timeout_seconds=settings.probe_timeout_seconds)
+        verified, method = verify_export_watermark(output, engine, trace_id, settings, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        log_event("playback_watermark_readback", session_id=session_id, method=method,
+                  outcome="verified" if verified else "rejected")
+        if not verified:
+            raise RuntimeError("Playback watermark verification failed.")
+        get_playback_session(settings.data_dir, session_id, account_id)
+        yield output
 
 
 def verify_export_watermark(

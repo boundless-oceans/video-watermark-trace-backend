@@ -3,8 +3,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from vwt_api.accounts import create_account, set_account_enabled
+from vwt_api.config import Settings
 from vwt_api.playback import (
     PlaybackUnavailable, create_playback_session, get_playback_session, set_playback_access,
 )
@@ -13,6 +16,7 @@ from vwt_api.recordings import (
     register_recording, set_recording_access,
 )
 from vwt_api.storage import open_database
+from vwt_api.worker import prepare_playback_copy
 
 
 class PlaybackTests(unittest.TestCase):
@@ -144,3 +148,44 @@ class PlaybackTests(unittest.TestCase):
             self.source.write_bytes(b"modified recording fixture")
         with self.assertRaises(RecordingUnavailable), self.open_source(session):
             self.fail("Changed source must not open again.")
+
+    def prepare_copy(self, engine):
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        settings = Settings(data_dir=self.data, recordings_root=self.originals, export_sample_min_seconds=0)
+        return prepare_playback_copy(session.session_id, self.owner, "31f4e1bf", settings, engine,
+                                     ffmpeg="ffmpeg", ffprobe="ffprobe")
+
+    def test_prepares_verified_copy_with_session_identifier_and_cleans_up(self):
+        def embed(source, output, payload, **kwargs):
+            self.assertNotEqual(source, self.source)
+            self.assertEqual(source.read_bytes(), b"recording fixture")
+            self.assertEqual(payload.hex(), "31f4e1bf")
+            self.assertIn("31f4e1bf", kwargs["visible_text"])
+            output.write_bytes(b"marked")
+
+        engine = SimpleNamespace(embed=embed, window_seconds=2,
+                                 extract=Mock(return_value={"matches": [{"trace_id": "31f4e1bf"}]}))
+        with patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")):
+            with self.prepare_copy(engine) as output:
+                self.assertEqual(output.read_bytes(), b"marked")
+                self.assertEqual(self.source.read_bytes(), b"recording fixture")
+        self.assertFalse(output.exists())
+        self.assertFalse((self.data / "artifacts").exists())
+
+    def test_failed_readback_or_revocation_does_not_yield_or_leave_media(self):
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                def embed(source, output, payload, **kwargs):
+                    output.write_bytes(b"marked")
+                    if revoke:
+                        self.grant(False)
+
+                matches = [{"trace_id": "31f4e1bf" if revoke else "12345678"}]
+                engine = SimpleNamespace(embed=embed, window_seconds=2,
+                                         extract=Mock(return_value={"matches": matches}))
+                error = PlaybackUnavailable if revoke else RuntimeError
+                with (patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+                      self.assertRaises(error), self.prepare_copy(engine)):
+                    self.fail("Unverified or revoked media must never be handed to the caller.")
+                self.assertEqual(tuple((self.data / "playback").iterdir()), ())

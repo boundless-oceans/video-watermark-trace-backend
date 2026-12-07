@@ -51,6 +51,16 @@ def initialize_playback(db: sqlite3.Connection) -> None:
             account_id TEXT NOT NULL REFERENCES local_accounts(account_id)
         )
     """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS playback_jobs (
+            job_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL UNIQUE REFERENCES playback_sessions(session_id),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+            submitted_at TEXT NOT NULL,
+            error_code TEXT
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS playback_jobs_by_status ON playback_jobs(status, submitted_at, job_id)")
 
 
 def set_playback_access(
@@ -118,14 +128,20 @@ def get_playback_session(
     data_dir: Path, session_id: str, account_id: str, *, now: datetime | None = None,
 ) -> PlaybackSession:
     with open_database(data_dir) as db:
-        row = db.execute(
-            """SELECT s.* FROM playback_sessions AS s
-               JOIN playback_access AS p ON p.recording_id = s.recording_id
-                    AND p.account_id = s.account_id AND p.grant_id = s.grant_id
-               JOIN local_accounts AS a ON a.account_id = s.account_id
-               WHERE s.session_id = ? AND s.account_id = ? AND a.enabled = 1""",
-            (session_id, account_id),
-        ).fetchone()
+        return require_playback_session(db, session_id, account_id, now=now)
+
+
+def require_playback_session(
+    db: sqlite3.Connection, session_id: str, account_id: str, *, now: datetime | None = None,
+) -> PlaybackSession:
+    row = db.execute(
+        """SELECT s.* FROM playback_sessions AS s
+           JOIN playback_access AS p ON p.recording_id = s.recording_id
+                AND p.account_id = s.account_id AND p.grant_id = s.grant_id
+           JOIN local_accounts AS a ON a.account_id = s.account_id
+           WHERE s.session_id = ? AND s.account_id = ? AND a.enabled = 1""",
+        (session_id, account_id),
+    ).fetchone()
     # A grant restored after revocation has a different ID, so old sessions stay closed.
     if row is not None:
         created = datetime.fromisoformat(row["created_at"])

@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,9 +9,11 @@ from unittest.mock import Mock, patch
 
 from vwt_api.accounts import create_account, set_account_enabled
 from vwt_api.config import Settings
+from vwt_api.jobs import initialize_jobs, reserve_trace_id
 from vwt_api.playback import (
     PlaybackUnavailable, create_playback_session, get_playback_session, set_playback_access,
 )
+from vwt_api.playback_jobs import claim_playback_job, enqueue_playback_job, requeue_playback_jobs
 from vwt_api.recordings import (
     RecordingUnavailable, initialize_recordings, list_recordings, open_playback_recording,
     register_recording, set_recording_access,
@@ -189,3 +192,44 @@ class PlaybackTests(unittest.TestCase):
                       self.assertRaises(error), self.prepare_copy(engine)):
                     self.fail("Unverified or revoked media must never be handed to the caller.")
                 self.assertEqual(tuple((self.data / "playback").iterdir()), ())
+
+    def test_playback_queue_reuses_reservation_across_retries_and_recovery(self):
+        initialize_jobs(self.data)
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        with self.assertRaises(PlaybackUnavailable):
+            enqueue_playback_job(self.data, session.session_id, self.other)
+        with open_database(self.data) as db, db:
+            reserve_trace_id(db, "example-export")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            retries = [pool.submit(enqueue_playback_job, self.data, session.session_id, self.owner)
+                       for _ in range(4)]
+            queued, *duplicates = [retry.result() for retry in retries]
+        self.assertEqual(queued.status, "queued")
+        self.assertEqual(duplicates, [queued] * 3)
+        claimed = claim_playback_job(self.data)
+        self.assertEqual((claimed.job_id, claimed.session_id, claimed.account_id),
+                         (queued.job_id, session.session_id, self.owner))
+        self.assertIsNone(claim_playback_job(self.data))
+        self.assertEqual(requeue_playback_jobs(self.data), 1)
+        self.assertEqual(claim_playback_job(self.data), claimed)
+        with open_database(self.data) as db:
+            reserved = db.execute("SELECT trace_id FROM trace_reservations ORDER BY job_id").fetchall()
+        self.assertEqual(len({row["trace_id"] for row in reserved}), 2)
+        self.assertIn(claimed.trace_id, {row["trace_id"] for row in reserved})
+
+    def test_playback_queue_skips_revoked_session(self):
+        initialize_jobs(self.data)
+        self.grant()
+        stale = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        rejected = enqueue_playback_job(self.data, stale.session_id, self.owner)
+        self.grant(False)
+        self.grant()
+        fresh = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        accepted = enqueue_playback_job(self.data, fresh.session_id, self.owner)
+        self.assertEqual(claim_playback_job(self.data).job_id, accepted.job_id)
+        self.assertIsNone(claim_playback_job(self.data))
+        with open_database(self.data) as db:
+            row = db.execute("SELECT status, error_code FROM playback_jobs WHERE job_id = ?",
+                             (rejected.job_id,)).fetchone()
+        self.assertEqual(tuple(row), ("failed", "playback_unavailable"))

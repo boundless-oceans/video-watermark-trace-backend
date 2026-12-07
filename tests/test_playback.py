@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from vwt_api.accounts import create_account, set_account_enabled
+from vwt_api.cleanup import clean_expired_media
 from vwt_api.config import Settings
 from vwt_api.jobs import initialize_jobs, reserve_trace_id
 from vwt_api.playback import (
@@ -303,3 +304,39 @@ class PlaybackTests(unittest.TestCase):
         self.assertFalse((working / f"{job.job_id}.mp4").exists())
         with open_database(self.data) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM playback_records").fetchone()[0], 0)
+
+    def test_cleanup_removes_expired_playback_files_and_keeps_trace(self):
+        initialize_jobs(self.data)
+        self.grant()
+        working = self.data / "playback"
+        working.mkdir()
+        completed = []
+        for _ in range(2):
+            session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+            enqueue_playback_job(self.data, session.session_id, self.owner)
+            job = claim_playback_job(self.data)
+            prepared = working / "prepared.mp4"
+            prepared.write_bytes(b"verified playback")
+            finish_playback_job(self.data, job, prepared)
+            completed.append(job)
+        expired, active = completed
+        # A stopped worker can leave the renamed file before its transaction commits.
+        interrupted = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        enqueue_playback_job(self.data, interrupted.session_id, self.owner)
+        orphan = claim_playback_job(self.data)
+        (working / f"{orphan.job_id}.mp4").write_bytes(b"not registered")
+        unrelated = working / "untouched.mp4"
+        unrelated.write_bytes(b"not managed")
+        with open_database(self.data) as db, db:
+            db.executemany("UPDATE playback_sessions SET expires_at = ? WHERE session_id = ?",
+                           [("2000-01-01T00:00:00+00:00", job.session_id) for job in (expired, orphan)])
+        filenames = {f"{job.job_id}.mp4" for job in (expired, orphan)}
+        self.assertEqual(set(clean_expired_media(self.data, apply=False)["playback"]), filenames)
+        self.assertTrue(all((working / name).is_file() for name in filenames))
+        self.assertEqual(set(clean_expired_media(self.data, apply=True)["playback"]), filenames)
+        self.assertEqual(clean_expired_media(self.data, apply=True)["playback"], [])
+        self.assertEqual(set(path.name for path in working.iterdir()), {f"{active.job_id}.mp4", unrelated.name})
+        with open_database(self.data) as db:
+            self.assertEqual(db.execute("SELECT trace_id FROM playback_records WHERE job_id = ?",
+                                        (expired.job_id,)).fetchone()["trace_id"], expired.trace_id)
+            self.assertEqual(db.execute("SELECT count(*) FROM trace_reservations").fetchone()[0], 3)

@@ -252,9 +252,11 @@ python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个
 
 调阅会话要求账号已启用。撤权会使已有会话失效，重新授权后需创建新会话。调阅授权发生变更时，`data_dir/assets.sqlite3` 的 `playback_access_events` 表在同一事务内记录 UTC 时间、本机操作系统用户名、操作、录像编号和目标账号编号。重复授予或撤销同一授权只返回当前结果。当前命令用于管理授权，浏览器播放入口仍待接入。
 
-获准调阅的个人账号可以向 `POST /api/v1/recordings/{recording_id}/playback-sessions` 发送无正文请求，同步创建会话并将准备任务排队。每次申请创建新会话，客户端不应自动重试。用返回的 `session_id` 请求 `GET /api/v1/playback-sessions/{session_id}` 查看准备状态，查询时重新校验会话归属、授权和有效期。本阶段接口只返回状态，视频读取入口另行接入。
+获准调阅的个人账号可以向 `POST /api/v1/recordings/{recording_id}/playback-sessions` 发送无正文请求，同步创建会话并将准备任务排队。每次申请创建新会话，客户端不应自动重试。用返回的 `session_id` 请求 `GET /api/v1/playback-sessions/{session_id}` 查看准备状态，查询时重新校验会话归属、授权和有效期。
 
 用 `GET /api/v1/playback-recordings` 获取当前个人账号可调阅的录像。结果字段与导出目录一致，按起始时间倒序排列，同一时间按录像编号升序排列。没有调阅授权时返回空列表。申请会话时会重新检查所选录像的授权。
+
+状态变为 `succeeded` 后，带个人 Bearer 凭证请求 `GET /api/v1/playback-sessions/{session_id}/media`。每次读取复核调阅权限并记录 `playback_media_requested` 审计。普通请求返回 MP4，单段 `Range` 返回 `206`，范围无效返回 `416`。会话过期或撤权后的新请求会被拒绝。客户端已经收到的视频字节仍可在本机缓冲中保留。浏览器接入时通过请求头传凭证，URL 中只放会话编号。
 
 ## 使用个人凭证访问 HTTP
 

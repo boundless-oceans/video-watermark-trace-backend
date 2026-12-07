@@ -29,7 +29,8 @@ from .errors import ApiError
 from .exports import Permission, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
 from .playback import PlaybackUnavailable
-from .playback_jobs import PlaybackState, get_playback_state, start_playback
+from .playback_jobs import PlaybackState, get_playback_state, open_playback_media, start_playback
+from .playback_media import playback_media_response
 from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
@@ -83,6 +84,7 @@ request_logger.addHandler(logging.StreamHandler())
 AUDITED_OPERATIONS: dict[str, tuple[AccessEvent, str]] = {
     "downloadArtifact": ("artifact_download_requested", "artifact_id"),
     "getTrace": ("trace_lookup", "trace_id"),
+    "getPlaybackMedia": ("playback_media_requested", "session_id"),
 }
 AUTH_FAILURE_RESPONSES = {
     503: {"model": ServiceUnavailableError, "description": "媒体探测或身份校验服务暂不可用"},
@@ -297,6 +299,30 @@ def create_app() -> FastAPI:
             raise ApiError(404, "playback_not_found", "找不到可访问的调阅会话。") from None
         except (OSError, sqlite3.Error):
             raise ApiError(503, "service_unavailable", "录像调阅服务暂不可用。") from None
+
+    @app.get(
+        "/api/v1/playback-sessions/{session_id}/media", operation_id="getPlaybackMedia", response_class=Response,
+        responses={
+            **AUTH_FAILURE_RESPONSES,
+            200: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+            206: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+            416: {"description": "所请求的字节范围无效或不可满足"},
+        },
+    )
+    async def read_playback_media(
+        session_id: str, account: Annotated[Account, Depends(authenticated_account)],
+        requested_range: Annotated[str | None, Header(alias="Range")] = None,
+    ) -> Response:
+        require_local_account()
+        await configured_recording_root()
+        try:
+            stream, size = await run_in_threadpool(open_playback_media, settings.data_dir, session_id,
+                                                   account.account_id)
+        except PlaybackUnavailable:
+            raise ApiError(404, "playback_not_found", "找不到可播放的调阅副本。") from None
+        except (OSError, RuntimeError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像调阅服务暂不可用。") from None
+        return playback_media_response(stream, size, requested_range)
 
     @app.get("/api/v1/recordings", operation_id="listRecordings", responses=AUTH_FAILURE_RESPONSES)
     async def read_recording_catalog(account: Annotated[Account, Depends(authenticated_account)]) -> RecordingCatalog:

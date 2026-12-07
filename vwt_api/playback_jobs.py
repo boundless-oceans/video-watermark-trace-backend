@@ -1,9 +1,12 @@
 """Private playback queue sharing the export queue's trace ID namespace."""
 
+import os
 import sqlite3
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -105,6 +108,38 @@ def claim_playback_job(data_dir: Path) -> ClaimedPlaybackJob | None:
 
 def playback_path(data_dir: Path, job_id: str) -> Path:
     return data_dir / "playback" / f"{job_id}.mp4"
+
+
+def open_playback_media(data_dir: Path, session_id: str, account_id: str) -> tuple[BinaryIO, int]:
+    """Open the verified copy under the requesting account's live session."""
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN")
+        require_playback_session(db, session_id, account_id)
+        row = db.execute(
+            """SELECT j.job_id FROM playback_jobs AS j
+               JOIN playback_records AS r ON r.job_id = j.job_id AND r.session_id = j.session_id
+               WHERE j.session_id = ? AND r.account_id = ? AND j.status = 'succeeded'""",
+            (session_id, account_id),
+        ).fetchone()
+        if row is None:
+            raise PlaybackUnavailable("Playback media unavailable.")
+        path = playback_path(data_dir, row["job_id"])
+        try:
+            if path.parent != data_dir / "playback" or path.resolve() != path:
+                raise PlaybackUnavailable("Playback media unavailable.")
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise PlaybackUnavailable("Playback media unavailable.")
+            stream = path.open("rb")
+        except FileNotFoundError:
+            raise PlaybackUnavailable("Playback media unavailable.") from None
+        try:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                raise PlaybackUnavailable("Playback media unavailable.")
+        except BaseException:
+            stream.close()
+            raise
+        return stream, info.st_size
 
 
 def finish_playback_job(data_dir: Path, job: ClaimedPlaybackJob, verified: Path) -> None:

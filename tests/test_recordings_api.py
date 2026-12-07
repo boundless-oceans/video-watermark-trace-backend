@@ -13,7 +13,7 @@ from vwt_api.app import create_app
 from vwt_api.exports import export_path
 from vwt_api.jobs import claim_job, finish_export
 from vwt_api.playback import set_playback_access
-from vwt_api.playback_jobs import claim_playback_job
+from vwt_api.playback_jobs import claim_playback_job, finish_playback_job, playback_path
 from vwt_api.storage import open_database
 
 
@@ -125,6 +125,52 @@ class RecordingsApiTests(unittest.TestCase):
         self.assertEqual(set(responses), {"200", "401", "403", "503"})
         self.assertEqual(responses["200"]["content"]["application/json"]["schema"],
                          {"$ref": "#/components/schemas/RecordingCatalog"})
+
+    def test_playback_media_requires_live_session_and_serves_byte_ranges(self):
+        set_playback_access(self.data, self.entry.recording_id, self.investigator, allowed=True, actor="test")
+        create = f"/api/v1/recordings/{self.entry.recording_id}/playback-sessions"
+        created = self.client.post(create, headers=self.investigator_headers)
+        session = created.json()["session_id"]
+        path = f"/api/v1/playback-sessions/{session}/media"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.investigator_headers).status_code, 404)
+        job = claim_playback_job(self.data)
+        working = self.data / "playback"
+        working.mkdir()
+        prepared = working / "verified.mp4"
+        media = b"0123456789"
+        prepared.write_bytes(media)
+        finish_playback_job(self.data, job, prepared)
+        reply = self.client.get(path, headers=self.investigator_headers)
+        self.assertEqual((reply.status_code, reply.content), (200, media))
+        self.assertEqual(reply.headers["cache-control"], "private, no-store")
+        self.assertEqual(reply.headers["content-type"], "video/mp4")
+        self.assertEqual(reply.headers["accept-ranges"], "bytes")
+        for requested, expected_range, expected in (
+            ("bytes=2-4", "bytes 2-4/10", b"234"),
+            ("bytes=8-", "bytes 8-9/10", b"89"),
+            ("bytes=-3", "bytes 7-9/10", b"789"),
+            ("bytes=8-99", "bytes 8-9/10", b"89"),
+        ):
+            reply = self.client.get(path, headers={**self.investigator_headers, "Range": requested})
+            self.assertEqual((reply.status_code, reply.content), (206, expected))
+            self.assertEqual(reply.headers["content-range"], expected_range)
+            self.assertEqual(reply.headers["content-length"], str(len(expected)))
+        for requested in ("bytes=10-", "bytes=-0", "bytes=7-3", "bytes=0-1,3-4", "invalid"):
+            reply = self.client.get(path, headers={**self.investigator_headers, "Range": requested})
+            self.assertEqual((reply.status_code, reply.headers["content-range"]), (416, "bytes */10"))
+        self.assertEqual(self.client.get(path, headers=self.owner_headers).status_code, 404)
+        output = playback_path(self.data, job.job_id)
+        output.rename(prepared)
+        self.assertEqual(self.client.get(path, headers=self.investigator_headers).status_code, 404)
+        prepared.rename(output)
+        set_playback_access(self.data, self.entry.recording_id, self.investigator, allowed=False, actor="test")
+        self.assertEqual(self.client.get(path, headers={**self.investigator_headers, "Range": "bytes=0-1"}).status_code,
+                         404)
+        with open_database(self.data) as db:
+            event = db.execute("""SELECT resource_id, account_id, status_code FROM audit_events
+                                  WHERE event_type = 'playback_media_requested' ORDER BY audit_id DESC""").fetchone()
+        self.assertEqual(tuple(event), (session, self.investigator, 404))
 
     def make_client(self, root, *, mode="local"):
         self.config.write_text(json.dumps({"auth_mode": mode, "recordings_root": root}), encoding="utf-8")

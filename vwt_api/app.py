@@ -31,7 +31,8 @@ from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_j
 from .playback import PlaybackUnavailable
 from .playback_jobs import PlaybackState, get_playback_state, start_playback
 from .recordings import (
-    Recording, RecordingUnavailable, initialize_recordings, list_recordings, validate_recordings_root,
+    Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
+    validate_recordings_root,
 )
 
 
@@ -251,6 +252,20 @@ def create_app() -> FastAPI:
         if "watermark:embed" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
         return await configured_recording_root()
+
+    @app.get("/api/v1/playback-recordings", operation_id="listPlaybackRecordings",
+             responses=AUTH_FAILURE_RESPONSES)
+    async def read_playback_catalog(
+        response: Response, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> RecordingCatalog:
+        require_local_account()
+        await configured_recording_root()
+        try:
+            rows = await run_in_threadpool(list_playback_recordings, settings.data_dir, account.account_id)
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像目录暂不可用。") from None
+        response.headers["Cache-Control"] = "no-store"
+        return RecordingCatalog(recordings=rows)
 
     @app.post("/api/v1/recordings/{recording_id}/playback-sessions", operation_id="startPlayback",
               status_code=202, responses=AUTH_FAILURE_RESPONSES)

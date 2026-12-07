@@ -209,6 +209,19 @@ def list_recordings(data_dir: Path, account_id: str) -> tuple[Recording, ...]:
             + " ORDER BY r.starts_at DESC, r.recording_id", (account_id,)))
 
 
+def list_playback_recordings(data_dir: Path, account_id: str) -> tuple[Recording, ...]:
+    with open_database(data_dir) as db:
+        return tuple(_entry(row) for row in db.execute(
+            """SELECT r.recording_id, r.camera_id, r.starts_at, r.ends_at
+               FROM playback_access AS p
+               JOIN recordings AS r ON r.recording_id = p.recording_id
+               JOIN local_accounts AS a ON a.account_id = p.account_id
+               WHERE p.account_id = ? AND a.enabled = 1
+               ORDER BY r.starts_at DESC, r.recording_id""",
+            (account_id,),
+        ))
+
+
 def can_access_recording(db: sqlite3.Connection, recording_id: str, account_id: str) -> bool:
     return db.execute("SELECT 1" + AUTHORIZED + " AND r.recording_id = ?",
                       (account_id, recording_id)).fetchone() is not None

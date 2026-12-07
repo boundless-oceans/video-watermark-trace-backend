@@ -254,6 +254,8 @@ python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个
 
 获准调阅的个人账号可以向 `POST /api/v1/recordings/{recording_id}/playback-sessions` 发送无正文请求，同步创建会话并将准备任务排队。每次申请创建新会话，客户端不应自动重试。用返回的 `session_id` 请求 `GET /api/v1/playback-sessions/{session_id}` 查看准备状态，查询时重新校验会话归属、授权和有效期。本阶段接口只返回状态，视频读取入口另行接入。
 
+用 `GET /api/v1/playback-recordings` 获取当前个人账号可调阅的录像。结果字段与导出目录一致，按起始时间倒序排列，同一时间按录像编号升序排列。没有调阅授权时返回空列表。申请会话时会重新检查所选录像的授权。
+
 ## 使用个人凭证访问 HTTP
 
 在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：

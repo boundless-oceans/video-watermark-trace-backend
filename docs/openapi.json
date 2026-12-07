@@ -748,6 +748,34 @@
           }
         }
       }
+    },
+    "/api/v1/playback-recordings": {
+      "get": {
+        "operationId": "listPlaybackRecordings",
+        "summary": "列出获准调阅的历史录像",
+        "description": "仅返回当前个人账号获准调阅的录像。按起始时间倒序，同一时间按录像编号升序。无授权返回空列表。",
+        "responses": {
+          "200": {
+            "description": "当前个人账号的调阅目录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingCatalog"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RecordingForbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {

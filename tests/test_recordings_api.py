@@ -89,6 +89,43 @@ class RecordingsApiTests(unittest.TestCase):
         with open_database(self.data) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM playback_sessions").fetchone()[0], 0)
 
+    def test_playback_catalog_only_lists_granted_recordings_in_order(self):
+        path = "/api/v1/playback-recordings"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.owner_headers).json(), {"recordings": []})
+        self.assertEqual(self.client.get(path, headers=self.investigator_headers).json(), {"recordings": []})
+        start = self.entry.starts_at
+        same_time = recordings.register_recording(self.data, self.root, "example.mp4", "CAM-02",
+                                                   start, start + timedelta(seconds=3))
+        later = recordings.register_recording(self.data, self.root, "example.mp4", "CAM-03",
+                                               start + timedelta(hours=1), start + timedelta(hours=2))
+        for entry in (self.entry, same_time, later):
+            set_playback_access(self.data, entry.recording_id, self.investigator, allowed=True, actor="test")
+        listed = self.client.get(path, headers=self.investigator_headers)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(listed.headers["cache-control"], "no-store")
+        rows = listed.json()["recordings"]
+        self.assertEqual([row["recording_id"] for row in rows],
+                         [later.recording_id, *sorted([self.entry.recording_id, same_time.recording_id])])
+        self.assertEqual(set(rows[0]), {"recording_id", "camera_id", "starts_at", "ends_at"})
+        self.assertEqual(self.client.get("/api/v1/recordings", headers=self.investigator_headers).status_code, 403)
+        set_playback_access(self.data, later.recording_id, self.investigator, allowed=False, actor="test")
+        remaining = self.client.get(path, headers=self.investigator_headers).json()["recordings"]
+        self.assertEqual(len(remaining), 2)
+        dev = self.make_client(str(self.root), mode="dev")
+        denied = dev.get(path, headers={"Authorization": "Bearer test-dev"})
+        self.assertEqual((denied.status_code, denied.json()["error"]["code"]), (403, "local_account_required"))
+        disabled = self.make_client(None)
+        self.assertEqual(disabled.get(path, headers=self.investigator_headers).status_code, 503)
+
+    def test_playback_catalog_static_contract(self):
+        contract = json.loads((Path(__file__).resolve().parents[1] / "docs" / "openapi.json").read_text("utf-8"))
+        operation = contract["paths"]["/api/v1/playback-recordings"]["get"]
+        responses = operation["responses"]
+        self.assertEqual(set(responses), {"200", "401", "403", "503"})
+        self.assertEqual(responses["200"]["content"]["application/json"]["schema"],
+                         {"$ref": "#/components/schemas/RecordingCatalog"})
+
     def make_client(self, root, *, mode="local"):
         self.config.write_text(json.dumps({"auth_mode": mode, "recordings_root": root}), encoding="utf-8")
         env = self.env if mode == "local" else {**self.env, "VWT_DEV_EXPORT_TOKEN": "test-dev"}

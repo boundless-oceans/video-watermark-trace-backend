@@ -41,11 +41,25 @@ def initialize_playback(db: sqlite3.Connection) -> None:
             expires_at TEXT NOT NULL
         )
     """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS playback_access_events (
+            event_id INTEGER PRIMARY KEY,
+            occurred_at TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            operation TEXT NOT NULL CHECK (operation IN ('grant', 'revoke')),
+            recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
+            account_id TEXT NOT NULL REFERENCES local_accounts(account_id)
+        )
+    """)
 
 
-def set_playback_access(data_dir: Path, recording_id: str, account_id: str, *, allowed: bool) -> None:
+def set_playback_access(
+    data_dir: Path, recording_id: str, account_id: str, *, allowed: bool, actor: str,
+) -> None:
     if type(allowed) is not bool:
         raise ValueError("Playback access must be boolean.")
+    if not actor.strip() or any(ord(char) < 32 or ord(char) == 127 for char in actor):
+        raise ValueError("Invalid playback operator.")
     with open_database(data_dir) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN IMMEDIATE")
@@ -54,14 +68,21 @@ def set_playback_access(data_dir: Path, recording_id: str, account_id: str, *, a
         if db.execute("SELECT 1 FROM local_accounts WHERE account_id = ?", (account_id,)).fetchone() is None:
             raise ValueError("Personal account not found.")
         if allowed:
-            db.execute(
+            changed = db.execute(
                 """INSERT INTO playback_access (recording_id, account_id, grant_id) VALUES (?, ?, ?)
                    ON CONFLICT (recording_id, account_id) DO NOTHING""",
                 (recording_id, account_id, uuid4().hex),
             )
         else:
-            db.execute("DELETE FROM playback_access WHERE recording_id = ? AND account_id = ?",
-                       (recording_id, account_id))
+            changed = db.execute("DELETE FROM playback_access WHERE recording_id = ? AND account_id = ?",
+                                 (recording_id, account_id))
+        if changed.rowcount:
+            db.execute(
+                """INSERT INTO playback_access_events (occurred_at, actor, operation, recording_id, account_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (datetime.now(timezone.utc).isoformat(), actor, "grant" if allowed else "revoke",
+                 recording_id, account_id),
+            )
 
 
 def _utc(now: datetime | None) -> datetime:

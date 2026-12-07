@@ -240,6 +240,17 @@ python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号
 
 获准的 `local` 个人导出账号可用 `GET /api/v1/recordings` 获取目录，然后向 `POST /api/v1/recordings/{recording_id}/assets` 发送无正文请求。拿到响应中的 `asset_id` 后，用既有任务接口生成带水印成品。暂存独立使用 150 秒客户端预算可覆盖默认探测和转封装预算并给文件复制留出时间。暂存超时可手动重试，已经成功返回素材编号时，重试任务提交应复用该素材编号和原幂等键。查档时仅对目录来源的成品返回 `recording_source`。
 
+### 管理历史录像调阅授权
+
+在后端主机上使用录像编号和个人账号编号管理调阅授权。调阅授权与导出授权分别设置。
+
+```powershell
+python -m vwt_api.recording_cli grant-playback $vwtRecording.recording_id '<个人账号编号>'
+python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个人账号编号>'
+```
+
+调阅会话要求账号已启用。撤权会使已有会话失效，重新授权后需创建新会话。调阅授权发生变更时，`data_dir/assets.sqlite3` 的 `playback_access_events` 表在同一事务内记录 UTC 时间、本机操作系统用户名、操作、录像编号和目标账号编号。重复授予或撤销同一授权只返回当前结果。当前命令用于管理授权，浏览器播放入口仍待接入。
+
 ## 使用个人凭证访问 HTTP
 
 在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：

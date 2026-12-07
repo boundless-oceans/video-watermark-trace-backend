@@ -1,12 +1,15 @@
+import getpass
 import json
 import os
 import subprocess
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from vwt_api import accounts, recordings
+from vwt_api import accounts, playback, recordings
+from vwt_api.storage import open_database
 
 
 class RecordingCliTests(unittest.TestCase):
@@ -59,7 +62,37 @@ class RecordingCliTests(unittest.TestCase):
         self.assertFalse(self.data.exists())
         self.configure(str(self.root))
         self.cli("grant", "0" * 32, "1" * 32, code=1)
+        self.cli("grant-playback", "0" * 32, "1" * 32, code=1)
         self.assertFalse(self.data.exists())
+
+    def test_playback_commands_are_independent_and_audit_changes(self):
+        self.configure(str(self.root))
+        recording_id = self.cli(*self.register)["recording_id"]
+        person = accounts.create_account(self.data, "查看员", ("exporter",), actor="test")
+        target = (recording_id, person.account_id)
+        self.cli("grant", *target)
+        # Simulate a catalog created before playback schema was introduced.
+        with open_database(self.data) as db, db:
+            db.execute("DROP TABLE playback_access_events")
+            db.execute("DROP TABLE playback_sessions")
+            db.execute("DROP TABLE playback_access")
+        self.assertEqual(self.cli("grant-playback", *target),
+                         {"recording_id": recording_id, "account_id": person.account_id, "allowed": True})
+        self.cli("grant-playback", *target)
+        session = playback.create_playback_session(self.data, *target, ttl=timedelta(minutes=5))
+        self.assertFalse(self.cli("revoke-playback", *target)["allowed"])
+        self.cli("revoke-playback", *target)
+        self.cli("grant-playback", recording_id, "missing", code=1)
+        with self.assertRaises(playback.PlaybackUnavailable):
+            playback.get_playback_session(self.data, session.session_id, person.account_id)
+        self.assertEqual(recordings.list_recordings(self.data, person.account_id)[0].recording_id, recording_id)
+        with open_database(self.data) as db:
+            events = db.execute(
+                "SELECT actor, operation, recording_id, account_id FROM playback_access_events ORDER BY event_id"
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in events], [
+            (getpass.getuser(), "grant", *target), (getpass.getuser(), "revoke", *target),
+        ])
 
     def test_invalid_times_and_paths_do_not_disclose_paths(self):
         self.configure(str(self.root))

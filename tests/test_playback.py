@@ -1,3 +1,4 @@
+import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ from vwt_api.playback import (
     PlaybackUnavailable, create_playback_session, get_playback_session, set_playback_access,
 )
 from vwt_api.recordings import initialize_recordings, register_recording, set_recording_access
+from vwt_api.storage import open_database
 
 
 class PlaybackTests(unittest.TestCase):
@@ -29,7 +31,7 @@ class PlaybackTests(unittest.TestCase):
         self.other = create_account(self.data, "other", ("investigator",), actor="test").account_id
 
     def grant(self, allowed=True):
-        set_playback_access(self.data, self.recording, self.owner, allowed=allowed)
+        set_playback_access(self.data, self.recording, self.owner, allowed=allowed, actor="test")
 
     def create(self):
         return create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl, now=self.now)
@@ -41,7 +43,7 @@ class PlaybackTests(unittest.TestCase):
 
     def test_session_checks_owner_and_expiration(self):
         self.grant()
-        set_playback_access(self.data, self.recording, self.other, allowed=True)
+        set_playback_access(self.data, self.recording, self.other, allowed=True, actor="test")
         session = self.create()
         self.assertEqual(session.recording_id, self.recording)
         self.assertEqual(session.account_id, self.owner)
@@ -79,9 +81,25 @@ class PlaybackTests(unittest.TestCase):
 
     def test_invalid_grant_inputs_and_lifetime_are_rejected(self):
         with self.assertRaises(ValueError):
-            set_playback_access(self.data, self.recording, "missing", allowed=True)
+            set_playback_access(self.data, self.recording, "missing", allowed=True, actor="test")
         with self.assertRaises(ValueError):
-            set_playback_access(self.data, "missing", self.owner, allowed=True)
+            set_playback_access(self.data, "missing", self.owner, allowed=True, actor="test")
         self.grant()
         with self.assertRaises(ValueError):
             create_playback_session(self.data, self.recording, self.owner, ttl=timedelta(0), now=self.now)
+
+    def test_audit_failure_rolls_back_grant_and_revocation(self):
+        self.grant()
+        session = self.create()
+        with open_database(self.data) as db, db:
+            db.execute("""
+                CREATE TRIGGER reject_playback_event BEFORE INSERT ON playback_access_events
+                BEGIN SELECT RAISE(ABORT, 'audit write failed'); END
+            """)
+        with self.assertRaises(sqlite3.Error):
+            self.grant(False)
+        self.assertEqual(get_playback_session(self.data, session.session_id, self.owner, now=self.now), session)
+        with self.assertRaises(sqlite3.Error):
+            set_playback_access(self.data, self.recording, self.other, allowed=True, actor="test")
+        with self.assertRaises(PlaybackUnavailable):
+            create_playback_session(self.data, self.recording, self.other, ttl=self.ttl, now=self.now)

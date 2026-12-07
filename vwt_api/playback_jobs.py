@@ -65,3 +65,48 @@ def claim_playback_job(data_dir: Path) -> ClaimedPlaybackJob | None:
                 continue
             db.execute("UPDATE playback_jobs SET status = 'running' WHERE job_id = ?", (row["job_id"],))
             return ClaimedPlaybackJob(**dict(row))
+
+
+def playback_path(data_dir: Path, job_id: str) -> Path:
+    return data_dir / "playback" / f"{job_id}.mp4"
+
+
+def finish_playback_job(data_dir: Path, job: ClaimedPlaybackJob, verified: Path) -> None:
+    """Publish a verified file and register its trace after a final authorization check."""
+    final = playback_path(data_dir, job.job_id)
+    placed = False
+    try:
+        with open_database(data_dir) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = datetime.now(timezone.utc)
+            session = require_playback_session(db, job.session_id, job.account_id, now=now)
+            recorded = db.execute(
+                """INSERT INTO playback_records (job_id, session_id, trace_id, account_id,
+                    recording_id, camera_id, starts_at, ends_at, issued_at, ready_at)
+                   SELECT j.job_id, j.session_id, t.trace_id, ?, r.recording_id, r.camera_id,
+                          r.starts_at, r.ends_at, t.reserved_at, ?
+                   FROM playback_jobs AS j JOIN trace_reservations AS t ON t.job_id = j.job_id
+                   JOIN recordings AS r ON r.recording_id = ?
+                   WHERE j.job_id = ? AND j.session_id = ? AND j.status = 'running' AND t.trace_id = ?""",
+                (job.account_id, now.isoformat(), session.recording_id, job.job_id, job.session_id, job.trace_id),
+            )
+            if recorded.rowcount != 1:
+                raise RuntimeError("Playback job or trace reservation unavailable.")
+            verified.replace(final)
+            placed = True
+            db.execute("UPDATE playback_jobs SET status = 'succeeded' WHERE job_id = ?", (job.job_id,))
+    except BaseException:
+        if placed:
+            final.unlink(missing_ok=True)
+        raise
+
+
+def fail_playback_job(data_dir: Path, job: ClaimedPlaybackJob, error_code: str) -> None:
+    with open_database(data_dir) as db, db:
+        updated = db.execute(
+            """UPDATE playback_jobs SET status = 'failed', error_code = ?
+               WHERE job_id = ? AND session_id = ? AND status = 'running'""",
+            (error_code, job.job_id, job.session_id),
+        )
+        if updated.rowcount != 1:
+            raise RuntimeError("Playback job is no longer running.")

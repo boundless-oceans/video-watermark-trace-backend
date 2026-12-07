@@ -61,6 +61,20 @@ def initialize_playback(db: sqlite3.Connection) -> None:
         )
     """)
     db.execute("CREATE INDEX IF NOT EXISTS playback_jobs_by_status ON playback_jobs(status, submitted_at, job_id)")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS playback_records (
+            job_id TEXT PRIMARY KEY NOT NULL REFERENCES playback_jobs(job_id),
+            session_id TEXT NOT NULL UNIQUE REFERENCES playback_sessions(session_id),
+            trace_id TEXT NOT NULL UNIQUE,
+            account_id TEXT NOT NULL,
+            recording_id TEXT NOT NULL,
+            camera_id TEXT NOT NULL,
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            issued_at TEXT NOT NULL,
+            ready_at TEXT NOT NULL
+        )
+    """)
 
 
 def set_playback_access(

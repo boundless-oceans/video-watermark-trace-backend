@@ -13,13 +13,16 @@ from vwt_api.jobs import initialize_jobs, reserve_trace_id
 from vwt_api.playback import (
     PlaybackUnavailable, create_playback_session, get_playback_session, set_playback_access,
 )
-from vwt_api.playback_jobs import claim_playback_job, enqueue_playback_job, requeue_playback_jobs
+from vwt_api.playback_jobs import (
+    claim_playback_job, enqueue_playback_job, finish_playback_job, requeue_playback_jobs,
+)
 from vwt_api.recordings import (
     RecordingUnavailable, initialize_recordings, list_recordings, open_playback_recording,
     register_recording, set_recording_access,
 )
 from vwt_api.storage import open_database
-from vwt_api.worker import prepare_playback_copy
+from vwt_api.worker import prepare_playback_copy, run_worker
+from vwt_watermark.profile import LEGACY_PROFILE
 
 
 class PlaybackTests(unittest.TestCase):
@@ -233,3 +236,70 @@ class PlaybackTests(unittest.TestCase):
             row = db.execute("SELECT status, error_code FROM playback_jobs WHERE job_id = ?",
                              (rejected.job_id,)).fetchone()
         self.assertEqual(tuple(row), ("failed", "playback_unavailable"))
+
+    def test_worker_registers_only_successfully_verified_playback(self):
+        initialize_jobs(self.data)
+        self.grant()
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                self.grant()
+                session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+                queued = enqueue_playback_job(self.data, session.session_id, self.owner)
+                extracted_id = None
+
+                def embed(source, output, payload, **kwargs):
+                    nonlocal extracted_id
+                    extracted_id = payload.hex()
+                    output.write_bytes(b"verified playback")
+
+                def extract(*args, **kwargs):
+                    if revoke:
+                        self.grant(False)
+                    return {"matches": [{"trace_id": extracted_id}]}
+
+                engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2, embedding_device="cpu",
+                                         profile_id=LEGACY_PROFILE.profile_id)
+                settings = Settings(data_dir=self.data, recordings_root=self.originals,
+                                    videoseal_model=self.data / "model.jit", export_sample_min_seconds=0)
+                with (
+                    patch("vwt_api.worker.shutil.which", return_value="media-tool"),
+                    patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
+                    patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+                ):
+                    run_worker(settings, once=True)
+                with open_database(self.data) as db:
+                    status = db.execute("SELECT status, error_code FROM playback_jobs WHERE job_id = ?",
+                                        (queued.job_id,)).fetchone()
+                    record = db.execute("SELECT * FROM playback_records WHERE job_id = ?",
+                                        (queued.job_id,)).fetchone()
+                    self.assertEqual(db.execute("SELECT count(*) FROM export_records").fetchone()[0], 0)
+                output = self.data / "playback" / f"{queued.job_id}.mp4"
+                if revoke:
+                    self.assertEqual(tuple(status), ("failed", "playback_unavailable"))
+                    self.assertIsNone(record)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(tuple(status), ("succeeded", None))
+                    self.assertEqual(record["trace_id"], extracted_id)
+                    self.assertEqual(record["session_id"], session.session_id)
+                    self.assertEqual(record["account_id"], self.owner)
+                    self.assertEqual(record["recording_id"], self.recording)
+                    self.assertEqual(record["camera_id"], "CAM-1")
+                    self.assertEqual(output.read_bytes(), b"verified playback")
+
+    def test_publish_rechecks_session_after_preparation(self):
+        initialize_jobs(self.data)
+        self.grant()
+        session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
+        enqueue_playback_job(self.data, session.session_id, self.owner)
+        job = claim_playback_job(self.data)
+        working = self.data / "playback"
+        working.mkdir()
+        verified = working / "prepared.mp4"
+        verified.write_bytes(b"verified playback")
+        self.grant(False)
+        with self.assertRaises(PlaybackUnavailable):
+            finish_playback_job(self.data, job, verified)
+        self.assertFalse((working / f"{job.job_id}.mp4").exists())
+        with open_database(self.data) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM playback_records").fetchone()[0], 0)

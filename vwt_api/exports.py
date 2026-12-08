@@ -1,4 +1,4 @@
-"""Persist verified exports and look up their downloads and trace records."""
+"""Persist verified exports and look up downloads and watermark trace records."""
 
 import json
 import sqlite3
@@ -34,6 +34,17 @@ class TraceRecord(BaseModel):
     artifact_ready_at: str
     requested_by: TraceRequester
     recording_source: Recording | None = None
+
+
+class PlaybackTraceRecord(BaseModel):
+    record_type: Literal["playback"] = "playback"
+    trace_id: str
+    session_id: str
+    account_id: str
+    session_created_at: datetime
+    issued_at: datetime
+    playback_ready_at: datetime
+    recording_source: Recording
 
 
 CREATE_EXPORTS = """
@@ -99,13 +110,17 @@ def get_artifact(data_dir: Path, owner: str, artifact_id: str) -> Path:
     raise ApiError(404, "artifact_not_found", "找不到可下载的成品。")
 
 
-def get_trace(data_dir: Path, trace_id: str) -> TraceRecord:
+def get_trace(data_dir: Path, trace_id: str) -> TraceRecord | PlaybackTraceRecord:
     with open_database(data_dir) as db:
         row = db.execute(
             """SELECT asset_id, account_id, permissions_json, issued_at, artifact_ready_at
                FROM export_records WHERE trace_id = ?""",
             (trace_id,),
         ).fetchone()
+        if row is None:
+            playback = _find_playback_trace(db, trace_id)
+            if playback is not None:
+                return playback
     if row is None:
         raise ApiError(404, "trace_not_found", "找不到对应的水印登记记录。")
     source = get_recording_source(data_dir, row["asset_id"])
@@ -114,4 +129,24 @@ def get_trace(data_dir: Path, trace_id: str) -> TraceRecord:
         artifact_ready_at=row["artifact_ready_at"], requested_by=TraceRequester(
             account_id=row["account_id"], permissions_at_request=json.loads(row["permissions_json"]),
         ), recording_source=source.recording if source is not None else None,
+    )
+
+
+def _find_playback_trace(db: sqlite3.Connection, trace_id: str) -> PlaybackTraceRecord | None:
+    # A store used only for exports might never have initialized playback tables.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'playback_records'").fetchone() is None:
+        return None
+    row = db.execute(
+        """SELECT p.*, s.created_at AS session_created_at FROM playback_records AS p
+           JOIN playback_sessions AS s ON s.session_id = p.session_id
+           WHERE p.trace_id = ?""",
+        (trace_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return PlaybackTraceRecord(
+        trace_id=trace_id, session_id=row["session_id"], account_id=row["account_id"],
+        session_created_at=row["session_created_at"], issued_at=row["issued_at"], playback_ready_at=row["ready_at"],
+        recording_source=Recording(row["recording_id"], row["camera_id"], datetime.fromisoformat(row["starts_at"]),
+                                   datetime.fromisoformat(row["ends_at"])),
     )

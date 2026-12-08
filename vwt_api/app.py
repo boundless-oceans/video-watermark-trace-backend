@@ -26,7 +26,7 @@ from .assets import Asset, invalid_request, parse_upload, register_asset, stage_
 from .audit import AccessEvent, initialize_audit, record_access
 from .config import load_settings
 from .errors import ApiError
-from .exports import Permission, TraceRecord, get_artifact, get_trace
+from .exports import Permission, PlaybackTraceRecord, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
 from .playback import PlaybackUnavailable
 from .playback_jobs import PlaybackState, get_playback_state, open_playback_media, start_playback
@@ -427,7 +427,7 @@ def create_app() -> FastAPI:
              response_model_exclude_none=True)
     async def read_trace_record(
         trace_id: str, account: Annotated[Account, Depends(authenticated_account)],
-    ) -> TraceRecord:
+    ) -> TraceRecord | PlaybackTraceRecord:
         if "trace:read" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
         return await run_in_threadpool(get_trace, settings.data_dir, trace_id)

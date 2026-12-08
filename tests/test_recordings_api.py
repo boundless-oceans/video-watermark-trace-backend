@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from vwt_api import accounts, recordings
 from vwt_api.app import create_app
+from vwt_api.cleanup import clean_expired_media
 from vwt_api.exports import export_path
 from vwt_api.jobs import claim_job, finish_export
 from vwt_api.playback import set_playback_access
@@ -172,6 +173,37 @@ class RecordingsApiTests(unittest.TestCase):
                                   WHERE event_type = 'playback_media_requested' ORDER BY audit_id DESC""").fetchone()
         self.assertEqual(tuple(event), (session, self.investigator, 404))
 
+    def test_playback_trace_survives_revocation_and_media_cleanup(self):
+        set_playback_access(self.data, self.entry.recording_id, self.owner, allowed=True, actor="test")
+        create = f"/api/v1/recordings/{self.entry.recording_id}/playback-sessions"
+        created = self.client.post(create, headers=self.owner_headers).json()
+        job = claim_playback_job(self.data)
+        path = f"/api/v1/traces/{job.trace_id}"
+        self.assertEqual(self.client.get(path, headers=self.investigator_headers).status_code, 404)
+        verified = self.data / "playback" / "verified.mp4"
+        verified.parent.mkdir()
+        verified.write_bytes(b"fixture")
+        finish_playback_job(self.data, job, verified)
+        self.assertEqual(self.client.get(path, headers=self.owner_headers).status_code, 403)
+        set_playback_access(self.data, self.entry.recording_id, self.owner, allowed=False, actor="test")
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE playback_sessions SET expires_at = ? WHERE session_id = ?",
+                       ("2000-01-01T00:00:00+00:00", job.session_id))
+        self.assertEqual(clean_expired_media(self.data, apply=True)["playback"], [f"{job.job_id}.mp4"])
+        response = self.client.get(path, headers=self.investigator_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        record = response.json()
+        self.assertEqual(set(record), {"record_type", "trace_id", "session_id", "account_id",
+                                       "session_created_at", "issued_at", "playback_ready_at", "recording_source"})
+        self.assertEqual(record["record_type"], "playback")
+        self.assertEqual((record["trace_id"], record["session_id"], record["account_id"]),
+                         (job.trace_id, created["session_id"], self.owner))
+        times = [datetime.fromisoformat(record[field].replace("Z", "+00:00"))
+                 for field in ("session_created_at", "issued_at", "playback_ready_at")]
+        self.assertTrue(times[0] <= times[1] <= times[2])
+        self.assertEqual(record["recording_source"]["recording_id"], self.entry.recording_id)
+        self.assertEqual(record["recording_source"]["camera_id"], self.entry.camera_id)
+
     def make_client(self, root, *, mode="local"):
         self.config.write_text(json.dumps({"auth_mode": mode, "recordings_root": root}), encoding="utf-8")
         env = self.env if mode == "local" else {**self.env, "VWT_DEV_EXPORT_TOKEN": "test-dev"}
@@ -217,6 +249,7 @@ class RecordingsApiTests(unittest.TestCase):
         finish_export(self.data, job, 24)
         trace = self.client.get(f"/api/v1/traces/{job.trace_id}", headers=self.investigator_headers)
         self.assertEqual(trace.status_code, 200)
+        self.assertNotIn("record_type", trace.json())
         source = trace.json()["recording_source"]
         self.assertEqual(set(source), {"recording_id", "camera_id", "starts_at", "ends_at"})
         self.assertEqual(source["recording_id"], self.entry.recording_id)
@@ -232,6 +265,10 @@ class RecordingsApiTests(unittest.TestCase):
         trace = contract["components"]["schemas"]["TraceRecord"]
         self.assertIn("recording_source", trace["properties"])
         self.assertNotIn("recording_source", trace["required"])
+        trace_response = contract["paths"]["/api/v1/traces/{trace_id}"]["get"]["responses"]["200"]
+        options = trace_response["content"]["application/json"]["schema"]["oneOf"]
+        self.assertEqual(options, [{"$ref": "#/components/schemas/TraceRecord"},
+                                   {"$ref": "#/components/schemas/PlaybackTraceRecord"}])
 
     def test_invalid_root_reports_catalog_unavailable_on_both_routes(self):
         invalid_root = self.data / "originals"

@@ -500,7 +500,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TraceRecord"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/TraceRecord"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlaybackTraceRecord"
+                    }
+                  ]
                 },
                 "examples": {
                   "registered": {
@@ -2052,6 +2059,48 @@
             ]
           }
         }
+      },
+      "PlaybackTraceRecord": {
+        "type": "object",
+        "required": [
+          "record_type",
+          "trace_id",
+          "session_id",
+          "account_id",
+          "session_created_at",
+          "issued_at",
+          "playback_ready_at",
+          "recording_source"
+        ],
+        "properties": {
+          "record_type": {
+            "type": "string",
+            "const": "playback"
+          },
+          "trace_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ResourceId"
+          },
+          "account_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "session_created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "issued_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "playback_ready_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "recording_source": {
+            "$ref": "#/components/schemas/Recording"
+          }
+        },
+        "description": "调阅副本的水印登记。账号和时间对应调阅请求与副本准备，可结合媒体访问审计复核。"
       }
     }
   }

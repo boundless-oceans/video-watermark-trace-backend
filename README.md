@@ -258,6 +258,8 @@ python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个
 
 状态变为 `succeeded` 后，带个人 Bearer 凭证请求 `GET /api/v1/playback-sessions/{session_id}/media`。每次读取复核调阅权限并记录 `playback_media_requested` 审计。普通请求返回 MP4，单段 `Range` 返回 `206`，范围无效返回 `416`。会话过期或撤权后的新请求会被拒绝。客户端已经收到的视频字节仍可在本机缓冲中保留。浏览器接入时通过请求头传凭证，URL 中只放会话编号。
 
+调查员用原有 `GET /api/v1/traces/{trace_id}` 查询导出或调阅水印。调阅登记带有 `record_type: playback`，含申请账号、会话编号、会话创建时间、水印签发时间、播放副本就绪时间和录像来源。撤权、会话到期或清理副本后仍可查档。要核对媒体请求时间，可按会话编号查 `playback_media_requested` 审计。
+
 ## 使用个人凭证访问 HTTP
 
 在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：

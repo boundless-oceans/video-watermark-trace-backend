@@ -5,7 +5,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -306,3 +306,22 @@ def open_package_for_view(
         video.seek(0)
         _require_viewable_package(data_dir, viewer, package_id, now)
         yield video, size
+
+
+@contextmanager
+def stream_package_for_view(
+    data_dir: Path, *, viewer: str, package_id: str, password: bytes, server_key: bytes,
+    now: datetime | None = None,
+) -> Iterator[tuple[Iterator[bytes], int]]:
+    """Provide bounded chunks and recheck the authenticated receiver before each delivery."""
+    data_dir = data_dir.resolve()
+
+    def authorized_chunks(video: BinaryIO) -> Iterator[bytes]:
+        for chunk in iter(lambda: video.read(64 * 1024), b""):
+            check_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
+            yield chunk
+
+    with open_package_for_view(data_dir, viewer=viewer, package_id=package_id, password=password,
+                               server_key=server_key, now=now) as (video, size):
+        with closing(authorized_chunks(video)) as chunks:
+            yield chunks, size

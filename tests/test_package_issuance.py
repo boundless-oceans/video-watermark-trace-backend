@@ -419,6 +419,45 @@ class PackageIssuanceTests(TestCase):
             derive.assert_called_once()
         self.assertEqual(len(list((self.data / "packages").iterdir())), 1)
 
+    def test_video_stream_stops_between_chunks_if_account_is_disabled_or_package_is_revoked(self):
+        content = b"a" * (128 * 1024) + b"last"
+        self.source.write_bytes(content)
+        options = self.prepare_viewable_package()
+        before = set(self.data.iterdir())
+
+        def disable_account():
+            accounts.set_account_enabled(self.data, options["viewer"], False, actor="test")
+
+        def revoke_package():
+            package_issuance.revoke_package(self.data, owner="owner", package_id=options["package_id"], now=self.now)
+
+        with package_issuance.stream_package_for_view(self.data, **options) as (chunks, size):
+            self.assertEqual(size, len(content))
+            self.assertEqual(b"".join(chunks), content)
+        for deny in (disable_account, revoke_package):
+            with self.subTest(deny=deny.__name__):
+                with self.assertRaises(ApiError) as denied:
+                    with package_issuance.stream_package_for_view(self.data, **options) as (chunks, _):
+                        self.assertEqual(next(chunks), content[:64 * 1024])
+                        deny()
+                        next(chunks)
+                self.assertEqual(denied.exception.code, "package_not_found")
+                self.assertEqual(set(self.data.iterdir()), before)
+            accounts.set_account_enabled(self.data, options["viewer"], True, actor="test")
+
+    def test_video_stream_stops_at_expiry_after_releasing_first_chunk(self):
+        self.source.write_bytes(b"a" * (128 * 1024))
+        options = self.prepare_viewable_package()
+        options.pop("now")
+        with patch.object(package_issuance, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now
+            with package_issuance.stream_package_for_view(self.data, **options) as (chunks, _):
+                self.assertEqual(len(next(chunks)), 64 * 1024)
+                clock.now.return_value = self.expiry
+                with self.assertRaises(ApiError) as denied:
+                    next(chunks)
+                self.assertEqual(denied.exception.code, "package_not_found")
+
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()
         ready = package_issuance.seal_package(self.data, owner="owner", package_id=issue.package_id,

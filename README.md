@@ -348,9 +348,10 @@ python -m vwt_api.export_package unpack sample.vwtpkg sample-restored.mp4
 ```powershell
 python -m vwt_api.package_cli register '<成品编号>' --recipient '接收单位' --purpose '事件核验' --expires-at '<截止时间>'
 python -m vwt_api.package_cli seal '<包编号>'
+python -m vwt_api.package_cli copy '<包编号>' './delivery.vwtpkg'
 ```
 
-两条命令都在终端隐藏输入个人凭证。封包命令另需输入并确认包密码。输出中的 `ready_at` 表示包已生成，文件保存在服务端数据目录。接收方的下载、查看授权和缓存清理属于后续流程。
+命令在终端隐藏输入个人凭证，封包时另需输入并确认包密码。输出中的 `ready_at` 表示包已生成。发放人可以用 `copy` 在登记到期前复制加密包，目标文件名必须尚未使用。复制过程中保留加密，命令不会将文件发送给接收单位。目前的包可用密码离线解开，已复制出去的包不受服务端截止时间控制。接收方的查看授权和缓存清理属于后续流程。
 
 ## 到期文件清理
 

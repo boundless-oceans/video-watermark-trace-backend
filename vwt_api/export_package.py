@@ -15,6 +15,8 @@ from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
+from .storage import publish_new_file
+
 MAGIC = b"VWTPKG\x01\x00"
 HEADER = Struct(">8s16s4sQ")  # Version, Argon2id salt, nonce prefix, plaintext length.
 CHUNK_BYTES = 1024 * 1024
@@ -30,14 +32,6 @@ def _cipher(password: bytes, salt: bytes) -> AESGCM:
         raise PackageError("A nonempty package password is required.")
     derive = Argon2id(salt=salt, length=32, iterations=3, lanes=4, memory_cost=64 * 1024)
     return AESGCM(derive.derive(password))
-
-
-def publish_new_file(staged: Path, output: Path) -> None:
-    # Publish complete bytes and reject a destination created by another writer.
-    if os.name == "nt":
-        staged.rename(output)
-    else:
-        os.link(staged, output)
 
 
 def _records(size: int, prefix: bytes) -> Iterator[tuple[int, bytes]]:

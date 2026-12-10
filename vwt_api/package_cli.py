@@ -1,19 +1,23 @@
-"""在后端主机登记外发及生成加密包。"""
+"""在后端主机登记外发、生成和取出加密包。"""
 
 import argparse
 import getpass
 import json
+import os
 import sqlite3
 import sys
 import warnings
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
 
 from .accounts import authenticate_token
 from .config import load_settings
 from .errors import ApiError
-from .package_issuance import initialize_package_issues, register_package_issue, seal_package
+from .package_issuance import initialize_package_issues, open_package, register_package_issue, seal_package
+from .storage import publish_new_file
 
 
 class _Parser(argparse.ArgumentParser):
@@ -31,6 +35,9 @@ def _parser() -> argparse.ArgumentParser:
     register.add_argument("--expires-at", required=True, help="带时区的 ISO 8601 截止时间")
     seal = commands.add_parser("seal", help="根据外发登记生成密码加密包")
     seal.add_argument("package_id")
+    copy = commands.add_parser("copy", help="将有效期内的加密包复制到新文件")
+    copy.add_argument("package_id")
+    copy.add_argument("output", type=Path)
     return parser
 
 
@@ -47,6 +54,22 @@ def _require_exporter(data_dir: Path, token: str) -> str:
     return account.account_id
 
 
+def copy_package(
+    data_dir: Path, owner: str, package_id: str, output: Path, *, now: datetime | None = None,
+) -> int:
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    stream, size = open_package(data_dir, owner=owner, package_id=package_id, now=now)
+    with stream, TemporaryDirectory(prefix=".vwt-package-", dir=output.parent) as directory:
+        staged = Path(directory) / "package"
+        with staged.open("wb") as target:
+            copyfileobj(stream, target, 1024 * 1024)
+            if target.tell() != size:
+                raise OSError("Package size changed during copying.")
+        publish_new_file(staged, output)
+    return size
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -57,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
         token = _prompt("个人凭证: ")
         owner = _require_exporter(data_dir, token)
         initialize_package_issues(data_dir)
+        if args.command == "copy":
+            size = copy_package(data_dir, owner, args.package_id, args.output)
+            print(json.dumps({"package_id": args.package_id, "size_bytes": size}))
+            return 0
         if args.command == "register":
             expires_at = datetime.fromisoformat(args.expires_at.replace("Z", "+00:00"))
             issue = register_package_issue(data_dir, owner=owner, artifact_id=args.artifact_id,

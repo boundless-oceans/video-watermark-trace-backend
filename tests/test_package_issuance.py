@@ -64,6 +64,35 @@ class PackageIssuanceTests(TestCase):
         self.assertNotIn(credential.token, stdout.getvalue() + stderr.getvalue())
         self.assertNotIn("filename", json.loads(stdout.getvalue()))
 
+        destination = self.data / "delivery.vwtpkg"
+        restored = self.data / "restored.mp4"
+        args = ["copy", pending["package_id"], str(destination)]
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stdout(stdout), redirect_stderr(stderr):
+            with patch.object(package_cli.getpass, "getpass", return_value=credential.token) as prompt:
+                self.assertEqual(package_cli.main(args), 0)
+            prompt.assert_called_once()
+            with patch.object(package_cli.getpass, "getpass", return_value=credential.token):
+                self.assertEqual(package_cli.main(args), 1)
+        export_package.unpack(destination, restored, password.encode("utf-8"))
+        self.assertEqual(restored.read_bytes(), self.source.read_bytes())
+
+    def test_interrupted_copy_never_publishes_a_partial_file(self):
+        pending = self.register()
+        package_issuance.seal_package(self.data, owner="owner", package_id=pending.package_id,
+                                      password=b"test password", now=self.now)
+        destination = self.data / "download.vwtpkg"
+        before = set(self.data.iterdir())
+
+        def interrupt(source, target, *args):
+            target.write(source.read(4))
+            raise OSError("simulated copy interruption")
+
+        with patch("vwt_api.package_cli.copyfileobj", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                package_cli.copy_package(self.data, "owner", pending.package_id, destination, now=self.now)
+        self.assertEqual(set(self.data.iterdir()), before)
+        self.assertFalse(destination.exists())
+
     def test_cli_rejects_investigator_before_asking_for_package_password(self):
         account = accounts.create_account(self.data, "调查员", ["investigator"], actor="test")
         credential = accounts.issue_token(self.data, account.account_id, ttl_hours=1, actor="test")

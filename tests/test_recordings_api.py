@@ -69,6 +69,17 @@ class RecordingsApiTests(unittest.TestCase):
         set_playback_access(self.data, self.entry.recording_id, self.investigator, allowed=True, actor="test")
         fresh = self.client.post(create, headers=self.investigator_headers).json()["session_id"]
         with open_database(self.data) as db, db:
+            audit = db.execute(
+                """SELECT account_id, resource_id, status_code, outcome
+                   FROM audit_events WHERE event_type = 'playback_requested' ORDER BY audit_id"""
+            ).fetchall()
+            self.assertEqual([tuple(row) for row in audit], [
+                (None, self.entry.recording_id, 401, "denied"),
+                (self.owner, self.entry.recording_id, 404, "not_found"),
+                ("dev-exporter", self.entry.recording_id, 403, "denied"),
+                (self.investigator, self.entry.recording_id, 202, "allowed"),
+                (self.investigator, self.entry.recording_id, 202, "allowed"),
+            ])
             db.execute("UPDATE playback_sessions SET expires_at = ? WHERE session_id = ?",
                        ("2000-01-01T00:00:00+00:00", fresh))
         expired = self.client.get("/api/v1/playback-sessions/" + fresh, headers=self.investigator_headers)
@@ -89,6 +100,13 @@ class RecordingsApiTests(unittest.TestCase):
         self.assertEqual(self.client.post(create, headers=self.owner_headers).status_code, 503)
         with open_database(self.data) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM playback_sessions").fetchone()[0], 0)
+            entry = db.execute(
+                """SELECT account_id, resource_id, status_code, outcome, error_code
+                   FROM audit_events WHERE event_type = 'playback_requested'"""
+            ).fetchone()
+            self.assertEqual(tuple(entry), (
+                self.owner, self.entry.recording_id, 503, "failed", "service_unavailable",
+            ))
 
     def test_playback_catalog_only_lists_granted_recordings_in_order(self):
         path = "/api/v1/playback-recordings"

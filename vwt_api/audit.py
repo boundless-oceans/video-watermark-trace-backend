@@ -14,7 +14,7 @@ from vwt_watermark.payload import TRACE_BYTES
 
 from .storage import open_database
 
-AccessEvent = Literal["artifact_download_requested", "trace_lookup", "playback_media_requested"]
+AccessEvent = Literal["artifact_download_requested", "trace_lookup", "playback_requested", "playback_media_requested"]
 
 
 def initialize_audit(data_dir: Path) -> None:
@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     from .config import load_settings
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--resource-id", help="trace, artifact, or playback session identifier")
+    parser.add_argument("--resource-id", help="recording, trace, artifact, or playback session identifier")
     parser.add_argument("--event-type", choices=get_args(AccessEvent))
     parser.add_argument("--limit", type=int, default=20, help="maximum number of results (1–200)")
     args = parser.parse_args(argv)

@@ -342,8 +342,11 @@ python -m vwt_api.cleanup --apply
 
 ```powershell
 python -m vwt_api.audit
+python -m vwt_api.audit --event-type playback_requested --resource-id '1234567890abcdef1234567890abcdef' --limit 10
 python -m vwt_api.audit --event-type playback_media_requested --resource-id '1234567890abcdef1234567890abcdef' --limit 10
 ```
+
+`playback_requested` 按录像编号记录调阅申请及其 HTTP 结果。`playback_media_requested` 按会话编号记录播放副本读取请求。申请返回 202 表示后端已受理，副本就绪由调阅任务状态确认。
 
 ## 后端回归测试
 

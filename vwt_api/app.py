@@ -81,10 +81,11 @@ request_logger.setLevel(logging.INFO)
 request_logger.propagate = False
 request_logger.addHandler(logging.StreamHandler())
 
-AUDITED_OPERATIONS: dict[str, tuple[AccessEvent, str]] = {
-    "downloadArtifact": ("artifact_download_requested", "artifact_id"),
-    "getTrace": ("trace_lookup", "trace_id"),
-    "getPlaybackMedia": ("playback_media_requested", "session_id"),
+AUDITED_OPERATIONS: dict[tuple[str, str], tuple[AccessEvent, str]] = {
+    ("GET", "downloadArtifact"): ("artifact_download_requested", "artifact_id"),
+    ("GET", "getTrace"): ("trace_lookup", "trace_id"),
+    ("POST", "startPlayback"): ("playback_requested", "recording_id"),
+    ("GET", "getPlaybackMedia"): ("playback_media_requested", "session_id"),
 }
 AUTH_FAILURE_RESPONSES = {
     503: {"model": ServiceUnavailableError, "description": "媒体探测或身份校验服务暂不可用"},
@@ -188,8 +189,8 @@ def create_app() -> FastAPI:
             route = request.scope.get("route")
             audit_failed = False
             error_code = getattr(request.state, "error_code", None)
-            audited = AUDITED_OPERATIONS.get(getattr(route, "operation_id", ""))
-            if audited is not None and request.method == "GET":
+            audited = AUDITED_OPERATIONS.get((request.method, getattr(route, "operation_id", "")))
+            if audited is not None:
                 event_type, parameter = audited
                 try:
                     await run_in_threadpool(

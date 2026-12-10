@@ -1,12 +1,14 @@
 """Associate an eligible watermarked export with one external distribution."""
 
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .errors import ApiError
-from .exports import require_available_export
+from .exports import export_path, require_available_export
 from .storage import open_database
 
 
@@ -20,10 +22,13 @@ class PackageIssue:
     purpose: str
     registered_at: str
     expires_at: str
+    ready_at: str | None = None
+    filename: str | None = None
 
 
 def initialize_package_issues(data_dir: Path) -> None:
     with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS package_issues (
                 package_id TEXT PRIMARY KEY NOT NULL,
@@ -33,9 +38,15 @@ def initialize_package_issues(data_dir: Path) -> None:
                 recipient TEXT NOT NULL,
                 purpose TEXT NOT NULL,
                 registered_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+                expires_at TEXT NOT NULL,
+                ready_at TEXT,
+                filename TEXT
             )
         """)
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(package_issues)")}
+        for name in ("ready_at", "filename"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE package_issues ADD COLUMN {name} TEXT")
 
 
 def register_package_issue(
@@ -79,3 +90,53 @@ def find_package_issue(data_dir: Path, trace_id: str) -> PackageIssue | None:
     with open_database(data_dir) as db:
         row = db.execute("SELECT * FROM package_issues WHERE trace_id = ?", (trace_id,)).fetchone()
     return PackageIssue(**dict(row)) if row is not None else None
+
+
+def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
+    row = db.execute("SELECT * FROM package_issues WHERE package_id = ? AND account_id = ?",
+                     (package_id, owner)).fetchone()
+    if row is None:
+        raise ApiError(404, "package_not_found", "找不到对应的外发登记。")
+    issue = PackageIssue(**dict(row))
+    if datetime.fromisoformat(issue.expires_at) <= now:
+        raise ApiError(409, "package_expired", "外发登记已到期。")
+    if issue.ready_at is not None:
+        raise ApiError(409, "package_already_ready", "外发包已就绪，不能重新封装。")
+    return issue
+
+
+def seal_package(
+    data_dir: Path, *, owner: str, package_id: str, password: bytes, now: datetime | None = None,
+) -> PackageIssue:
+    """Encrypt a registered export and publish it once. Owner comes from the authenticated caller."""
+    from .export_package import pack, publish_new_file
+
+    if now is not None and now.utcoffset() is None:
+        raise ValueError("Package times must include a time zone.")
+    data_dir = data_dir.resolve()
+    with open_database(data_dir) as db, db:
+        current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+        issue = _require_pending_issue(db, owner, package_id, current)
+        artifact = require_available_export(db, data_dir, owner, issue.artifact_id, now=current)
+    source = export_path(data_dir, artifact["job_id"])
+    if source.resolve(strict=True) != source:
+        raise ValueError("The export file must use a direct path.")
+    directory = data_dir / "packages"
+    directory.mkdir(exist_ok=True)
+    if directory.resolve(strict=True) != directory:
+        raise ValueError("The package directory must use a direct path.")
+
+    # Encrypt outside the database writer lock. Only the final publisher updates the record.
+    with TemporaryDirectory(prefix=".sealing-", dir=directory) as staging:
+        staged = Path(staging) / "sealed.vwtpkg"
+        pack(source, staged, password)
+        with open_database(data_dir) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+            issue = _require_pending_issue(db, owner, package_id, current)
+            filename = f"{uuid4().hex}.vwtpkg"
+            ready_at = current.isoformat()
+            db.execute("UPDATE package_issues SET ready_at = ?, filename = ? WHERE package_id = ?",
+                       (ready_at, filename, package_id))
+            publish_new_file(staged, directory / filename)
+        return replace(issue, ready_at=ready_at, filename=filename)

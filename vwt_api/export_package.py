@@ -32,7 +32,7 @@ def _cipher(password: bytes, salt: bytes) -> AESGCM:
     return AESGCM(derive.derive(password))
 
 
-def _publish(staged: Path, output: Path) -> None:
+def publish_new_file(staged: Path, output: Path) -> None:
     # Publish complete bytes and reject a destination created by another writer.
     if os.name == "nt":
         staged.rename(output)
@@ -69,7 +69,7 @@ def pack(source: Path, output: Path, password: bytes) -> None:
                     package.write(cipher.encrypt(nonce, plaintext, header))
                 if original.read(1):
                     raise PackageError("The input size changed during packaging.")
-            _publish(staged, output)
+            publish_new_file(staged, output)
 
 
 def _decrypt(source: Path, password: bytes, destination: BinaryIO | None) -> None:
@@ -111,7 +111,7 @@ def unpack(source: Path, output: Path, password: bytes) -> None:
         staged = Path(directory) / "video"
         with staged.open("wb") as destination:
             _decrypt(source, password, destination)
-        _publish(staged, output)
+        publish_new_file(staged, output)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -2,9 +2,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest import TestCase
+from unittest.mock import patch
 
-from vwt_api import exports, package_issuance
+from vwt_api import export_package, exports, package_issuance
 from vwt_api.errors import ApiError
 from vwt_api.storage import open_database
 
@@ -74,3 +76,79 @@ class PackageIssuanceTests(TestCase):
             self.register()
         self.assertEqual(raised.exception.status, 404)
         self.assertIsNone(package_issuance.find_package_issue(self.data, "12345678"))
+
+    def test_sealing_creates_a_verified_package_and_records_readiness(self):
+        registered = self.register()
+        ready = package_issuance.seal_package(self.data, owner="owner", package_id=registered.package_id,
+                                              password=b"example test password", now=self.now)
+        self.assertEqual(ready.ready_at, self.now.isoformat())
+        self.assertEqual(package_issuance.find_package_issue(self.data, ready.trace_id), ready)
+        package = self.data / "packages" / ready.filename
+        restored = self.data / "restored.mp4"
+        export_package.unpack(package, restored, b"example test password")
+        self.assertEqual(restored.read_bytes(), self.source.read_bytes())
+        with self.assertRaises(ApiError) as raised:
+            package_issuance.seal_package(self.data, owner="owner", package_id=registered.package_id,
+                                          password=b"different password", now=self.now)
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(list(package.parent.iterdir()), [package])
+
+    def test_failed_publication_rolls_back_and_can_retry(self):
+        registered = self.register()
+        options = {"owner": "owner", "package_id": registered.package_id,
+                   "password": b"example test password", "now": self.now}
+        original = export_package.publish_new_file
+
+        def fail_final(staged, destination):
+            if destination.parent.name == "packages":
+                raise OSError("simulated final publication failure")
+            return original(staged, destination)
+
+        with patch("vwt_api.export_package.publish_new_file", side_effect=fail_final):
+            with self.assertRaises(OSError):
+                package_issuance.seal_package(self.data, **options)
+        self.assertEqual(package_issuance.find_package_issue(self.data, registered.trace_id), registered)
+        self.assertEqual(list((self.data / "packages").iterdir()), [])
+        self.assertIsNotNone(package_issuance.seal_package(self.data, **options).ready_at)
+
+    def test_concurrent_packages_do_not_replace_winning_file(self):
+        issue = self.register()
+        barrier = Barrier(2, timeout=10)
+        pack = export_package.pack
+
+        def synchronized_pack(*args):
+            pack(*args)
+            barrier.wait()
+
+        def seal(password):
+            try:
+                ready = package_issuance.seal_package(self.data, owner="owner", package_id=issue.package_id,
+                                                      password=password, now=self.now)
+                return ready, password
+            except ApiError as error:
+                self.assertEqual(error.code, "package_already_ready")
+                return None
+
+        with patch("vwt_api.export_package.pack", side_effect=synchronized_pack), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(seal, (b"password one", b"password two")))
+        self.assertEqual(results.count(None), 1)
+        winner, password = next(result for result in results if result is not None)
+        package = self.data / "packages" / winner.filename
+        self.assertEqual(list(package.parent.iterdir()), [package])
+        export_package.verify(package, password)
+
+    def test_existing_registration_is_pending_after_schema_upgrade(self):
+        legacy = self.data / "legacy"
+        issue = self.register()
+        with open_database(legacy) as db, db:
+            db.execute("""CREATE TABLE package_issues (
+                package_id TEXT PRIMARY KEY, artifact_id TEXT NOT NULL UNIQUE, trace_id TEXT NOT NULL UNIQUE,
+                account_id TEXT NOT NULL, recipient TEXT NOT NULL, purpose TEXT NOT NULL,
+                registered_at TEXT NOT NULL, expires_at TEXT NOT NULL
+            )""")
+            db.execute("INSERT INTO package_issues VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (issue.package_id, issue.artifact_id, issue.trace_id, issue.account_id,
+                        issue.recipient, issue.purpose, issue.registered_at, issue.expires_at))
+        package_issuance.initialize_package_issues(legacy)
+        package_issuance.initialize_package_issues(legacy)
+        self.assertEqual(package_issuance.find_package_issue(legacy, issue.trace_id), issue)

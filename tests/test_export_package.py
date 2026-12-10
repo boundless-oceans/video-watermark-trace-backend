@@ -58,12 +58,12 @@ class ExportPackageTests(TestCase):
                 self.assertEqual(set(self.root.iterdir()), {self.source, self.package})
 
     def test_interrupted_publication_preserves_other_files_and_can_retry(self):
-        with patch.object(export_package, "_publish", side_effect=OSError("simulated failure")):
+        with patch.object(export_package, "publish_new_file", side_effect=OSError("simulated failure")):
             with self.assertRaises(OSError):
                 self.pack()
         self.assertEqual(set(self.root.iterdir()), {self.source})
         self.pack()
-        with patch.object(export_package, "_publish", side_effect=OSError("simulated failure")):
+        with patch.object(export_package, "publish_new_file", side_effect=OSError("simulated failure")):
             with self.assertRaises(OSError):
                 export_package.unpack(self.package, self.output, self.password)
         self.assertEqual(set(self.root.iterdir()), {self.source, self.package})

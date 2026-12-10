@@ -1,3 +1,4 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -10,10 +11,17 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from vwt_api import accounts, export_package, exports, package_cli, package_issuance
+from vwt_api import accounts, export_package, exports, package_cli, package_issuance, playback_media
 from vwt_api.cleanup import clean_expired_media
 from vwt_api.errors import ApiError
 from vwt_api.storage import open_database
+
+
+async def send_playback_response(response, send):
+    async def receive():
+        await asyncio.Event().wait()
+
+    await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
 
 class PackageIssuanceTests(TestCase):
@@ -457,6 +465,45 @@ class PackageIssuanceTests(TestCase):
                 with self.assertRaises(ApiError) as denied:
                     next(chunks)
                 self.assertEqual(denied.exception.code, "package_not_found")
+
+    def test_package_playback_response_serves_only_requested_range_and_releases_staging(self):
+        options = self.prepare_viewable_package()
+        before = set(self.data.iterdir())
+        response = playback_media.package_playback_response(self.data, "bytes=1-3", **options)
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.headers["content-range"], f"bytes 1-3/{self.source.stat().st_size}")
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        delivered = []
+
+        async def send(message):
+            delivered.append(message)
+
+        asyncio.run(send_playback_response(response, send))
+        self.assertEqual(b"".join(item.get("body", b"") for item in delivered), self.source.read_bytes()[1:4])
+        self.assertTrue(response.stream.closed)
+        self.assertEqual(set(self.data.iterdir()), before)
+        invalid = playback_media.package_playback_response(self.data, "bytes=100-", **options)
+        self.assertEqual(invalid.status_code, 416)
+        self.assertEqual(set(self.data.iterdir()), before)
+
+    def test_package_playback_response_aborts_transfer_after_revocation(self):
+        self.source.write_bytes(b"x" * (128 * 1024))
+        options = self.prepare_viewable_package()
+        before = set(self.data.iterdir())
+        response = playback_media.package_playback_response(self.data, None, **options)
+        delivered = []
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                delivered.append(message)
+                package_issuance.revoke_package(self.data, owner="owner", package_id=options["package_id"], now=self.now)
+
+        with self.assertRaises(ApiError) as denied:
+            asyncio.run(send_playback_response(response, send))
+        self.assertEqual(denied.exception.code, "package_not_found")
+        self.assertEqual([(len(item["body"]), item["more_body"]) for item in delivered], [(64 * 1024, True)])
+        self.assertTrue(response.stream.closed)
+        self.assertEqual(set(self.data.iterdir()), before)
 
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()

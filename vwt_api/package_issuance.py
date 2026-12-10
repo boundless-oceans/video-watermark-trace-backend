@@ -30,6 +30,7 @@ class PackageIssue:
     expires_at: str
     ready_at: str | None = None
     filename: str | None = None
+    revoked_at: str | None = None
 
 
 def initialize_package_issues(data_dir: Path) -> None:
@@ -46,11 +47,12 @@ def initialize_package_issues(data_dir: Path) -> None:
                 registered_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 ready_at TEXT,
-                filename TEXT
+                filename TEXT,
+                revoked_at TEXT
             )
         """)
         columns = {column["name"] for column in db.execute("PRAGMA table_info(package_issues)")}
-        for name in ("ready_at", "filename"):
+        for name in ("ready_at", "filename", "revoked_at"):
             if name not in columns:
                 db.execute(f"ALTER TABLE package_issues ADD COLUMN {name} TEXT")
 
@@ -98,12 +100,35 @@ def find_package_issue(data_dir: Path, trace_id: str) -> PackageIssue | None:
     return PackageIssue(**dict(row)) if row is not None else None
 
 
-def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
+def _require_owned_issue(db: sqlite3.Connection, owner: str, package_id: str) -> PackageIssue:
     row = db.execute("SELECT * FROM package_issues WHERE package_id = ? AND account_id = ?",
                      (package_id, owner)).fetchone()
     if row is None:
         raise ApiError(404, "package_not_found", "找不到对应的外发登记。")
-    issue = PackageIssue(**dict(row))
+    return PackageIssue(**dict(row))
+
+
+def revoke_package(
+    data_dir: Path, *, owner: str, package_id: str, now: datetime | None = None,
+) -> PackageIssue:
+    """Revoke further server-side operations while retaining the distribution record."""
+    if now is not None and now.utcoffset() is None:
+        raise ValueError("Package times must include a time zone.")
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        issue = _require_owned_issue(db, owner, package_id)
+        if issue.revoked_at is not None:
+            return issue
+        current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+        revoked_at = current.isoformat()
+        db.execute("UPDATE package_issues SET revoked_at = ? WHERE package_id = ?", (revoked_at, package_id))
+        return replace(issue, revoked_at=revoked_at)
+
+
+def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
+    issue = _require_owned_issue(db, owner, package_id)
+    if issue.revoked_at is not None:
+        raise ApiError(409, "package_revoked", "外发登记已撤销。")
     if datetime.fromisoformat(issue.expires_at) <= now:
         raise ApiError(409, "package_expired", "外发登记已到期。")
     if issue.ready_at is not None:
@@ -158,7 +183,7 @@ def open_package(
     with open_database(data_dir) as db:
         row = db.execute(
             """SELECT filename, expires_at FROM package_issues
-               WHERE package_id = ? AND account_id = ? AND ready_at IS NOT NULL""",
+               WHERE package_id = ? AND account_id = ? AND ready_at IS NOT NULL AND revoked_at IS NULL""",
             (package_id, owner),
         ).fetchone()
     current = datetime.now(timezone.utc) if now is None else now

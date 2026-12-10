@@ -349,9 +349,12 @@ python -m vwt_api.export_package unpack sample.vwtpkg sample-restored.mp4
 python -m vwt_api.package_cli register '<成品编号>' --recipient '接收单位' --purpose '事件核验' --expires-at '<截止时间>'
 python -m vwt_api.package_cli seal '<包编号>'
 python -m vwt_api.package_cli copy '<包编号>' './delivery.vwtpkg'
+python -m vwt_api.package_cli revoke '<包编号>'
 ```
 
 命令在终端隐藏输入个人凭证，封包时另需输入并确认包密码。输出中的 `ready_at` 表示包已生成。发放人可以用 `copy` 在登记到期前复制加密包，目标文件名必须尚未使用。复制过程中保留加密，命令不会将文件发送给接收单位。目前的包可用密码离线解开，已复制出去的包不受服务端截止时间控制。接收方的查看授权和缓存清理属于后续流程。
+
+`revoke` 停止新取包，也会阻止尚未发布的封包。重复撤销返回首次记录的 `revoked_at`。撤销保留发放记录和服务器加密文件，文件仍按登记的截止时间清理。此前已经开始的取包可以完成，已复制出去的包仍可用原密码打开。
 
 ## 到期文件清理
 

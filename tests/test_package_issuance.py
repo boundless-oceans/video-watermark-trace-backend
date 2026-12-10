@@ -75,6 +75,15 @@ class PackageIssuanceTests(TestCase):
                 self.assertEqual(package_cli.main(args), 1)
         export_package.unpack(destination, restored, password.encode("utf-8"))
         self.assertEqual(restored.read_bytes(), self.source.read_bytes())
+        after_revoke = StringIO()
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stdout(after_revoke), \
+                redirect_stderr(stderr), patch.object(package_cli.getpass, "getpass", return_value=credential.token):
+            self.assertEqual(package_cli.main(["revoke", pending["package_id"]]), 0)
+            self.assertIsNotNone(json.loads(after_revoke.getvalue())["revoked_at"])
+            late = self.data / "after-revocation.vwtpkg"
+            self.assertEqual(package_cli.main(["copy", pending["package_id"], str(late)]), 1)
+            self.assertFalse(late.exists())
+        self.assertTrue(destination.exists())
 
     def test_interrupted_copy_never_publishes_a_partial_file(self):
         pending = self.register()
@@ -241,6 +250,28 @@ class PackageIssuanceTests(TestCase):
         package_issuance.initialize_package_issues(legacy)
         package_issuance.initialize_package_issues(legacy)
         self.assertEqual(package_issuance.find_package_issue(legacy, issue.trace_id), issue)
+
+    def test_revoke_during_encryption_prevents_publication_and_retains_record(self):
+        pending = self.register()
+        with self.assertRaises(ApiError) as denied:
+            package_issuance.revoke_package(self.data, owner="another", package_id=pending.package_id, now=self.now)
+        self.assertEqual(denied.exception.status, 404)
+        original_pack = export_package.pack
+
+        def pack_then_revoke(*args):
+            original_pack(*args)
+            package_issuance.revoke_package(self.data, owner="owner", package_id=pending.package_id, now=self.now)
+
+        with patch.object(export_package, "pack", side_effect=pack_then_revoke), self.assertRaises(ApiError) as revoked:
+            package_issuance.seal_package(self.data, owner="owner", package_id=pending.package_id,
+                                          password=b"test password", now=self.now)
+        self.assertEqual(revoked.exception.code, "package_revoked")
+        self.assertEqual(list((self.data / "packages").iterdir()), [])
+        later = package_issuance.revoke_package(self.data, owner="owner", package_id=pending.package_id,
+                                                  now=self.now + timedelta(minutes=1))
+        self.assertIsNone(later.ready_at)
+        self.assertEqual(later.revoked_at, self.now.isoformat())
+        self.assertEqual(package_issuance.find_package_issue(self.data, pending.trace_id), later)
 
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()

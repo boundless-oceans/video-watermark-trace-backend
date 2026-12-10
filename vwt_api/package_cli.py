@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from .accounts import authenticate_token
 from .config import load_settings
 from .errors import ApiError
-from .package_issuance import initialize_package_issues, open_package, register_package_issue, seal_package
+from .package_issuance import initialize_package_issues, open_package, register_package_issue, revoke_package, seal_package
 from .storage import publish_new_file
 
 
@@ -38,6 +38,8 @@ def _parser() -> argparse.ArgumentParser:
     copy = commands.add_parser("copy", help="将有效期内的加密包复制到新文件")
     copy.add_argument("package_id")
     copy.add_argument("output", type=Path)
+    revoke = commands.add_parser("revoke", help="撤销外发登记，停止封包和取包")
+    revoke.add_argument("package_id")
     return parser
 
 
@@ -88,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             expires_at = datetime.fromisoformat(args.expires_at.replace("Z", "+00:00"))
             issue = register_package_issue(data_dir, owner=owner, artifact_id=args.artifact_id,
                                            recipient=args.recipient, purpose=args.purpose, expires_at=expires_at)
+        elif args.command == "revoke":
+            issue = revoke_package(data_dir, owner=owner, package_id=args.package_id)
         else:
             password = _prompt("封包密码: ")
             if password != _prompt("确认封包密码: "):

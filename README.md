@@ -330,6 +330,58 @@ Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda
 - `GET /api/v1/artifacts/{artifact_id}` 下载当前账号仍可用的成品，响应为 `video/mp4`。成品文件保存在 `data_dir/artifacts/`。
 - `GET /api/v1/traces/{trace_id}` 由具备 `trace:read` 权限的账号查询已登记记录。记录时间分别对应水印编号预留和成品就绪，实际写入外接设备或网络外发需要终端侧事件核对。
 
+## 受控外发包本机原型
+
+使用经过水印回读校验的测试成品，在后端仓库运行以下命令。命令在终端隐藏口令输入，封装时需确认两遍。
+
+```powershell
+python -m pip install "cryptography>=44"
+python -m vwt_api.export_package pack sample-marked.mp4 sample.vwtpkg
+python -m vwt_api.export_package verify sample.vwtpkg
+python -m vwt_api.export_package unpack sample.vwtpkg sample-restored.mp4
+```
+
+`pack` 分块加密 MP4 字节并写入包。它由操作者提供已核验的成品，可用独立水印工具复核水印。 `verify` 检查整个包和口令，通过时退出 0，不写视频文件。 `unpack` 只在全部分块通过验证后发布完整 MP4，目标须使用新文件名。解包期间会在目标目录为明文使用临时文件，正常失败会清理。异常断电或强制结束后，可检查目标目录下是否残留 `.vwt-package-*` 临时目录。
+
+本机原型用于非敏感测试素材。使用 `local` 个人账号模式时，发放人也可以用自己的有效凭证在后端主机登记和封包。先用已完成回读校验的导出成品编号登记，再用输出的 `package_id` 封包。截止时间填写带时区的未来时间。
+
+```powershell
+python -m vwt_api.package_cli register '<成品编号>' --recipient '接收单位' --purpose '事件核验' --expires-at '<截止时间>'
+python -m vwt_api.package_cli seal '<包编号>'
+python -m vwt_api.package_cli copy '<包编号>' './delivery.vwtpkg'
+python -m vwt_api.package_cli revoke '<包编号>'
+```
+
+命令在终端隐藏输入个人凭证，封包时另需输入并确认包密码。输出中的 `ready_at` 表示包已生成。发放人可以用 `copy` 在登记到期前复制加密包，目标文件名必须尚未使用。复制过程中保留加密，命令不会将文件发送给接收单位。目前的包可用密码离线解开，已复制出去的包不受服务端截止时间控制。接收方的查看授权和缓存清理属于后续流程。
+
+`revoke` 停止新取包，也会阻止尚未发布的封包。重复撤销返回首次记录的 `revoked_at`。撤销保留发放记录和服务器加密文件，文件仍按登记的截止时间清理。此前已经开始的取包可以完成，已复制出去的包仍可用原密码打开。
+
+在接收方使用个人账号的原型中，发放人可用 `bind-viewer` 为外发包绑定一个已启用的账号。接收方用自己的个人凭证运行 `check-view`。后端要求账号已绑定且仍启用，包已经就绪、尚未到期且未撤销。命令只返回资格和截止时间。
+
+```powershell
+python -m vwt_api.package_cli bind-viewer '<包编号>' '<接收账号编号>'
+python -m vwt_api.package_cli check-view '<包编号>'
+```
+
+如需准备依赖服务端授权的包，先绑定接收账号，再在后端主机配置环境变量 `VWT_PACKAGE_SERVER_KEY`，值为安全生成的 32 字节随机密钥，以 64 位十六进制字符表示。运行 `python -m vwt_api.package_cli seal-online '<包编号>'` 生成 `server-v2` 格式。该格式用封包密码和服务端密钥共同派生加密密钥。服务端密钥须独立保存，丢失后既有在线包无法解密。原 `seal` 命令仍生成 `password-v1`，已有包按原方式使用。 [Argon2id 的密钥派生参数](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#argon2id)
+
+在线包的服务端内部入口 `open_package_for_view` 使用已认证的接收账号 ID。账号不匹配、已停用，或包尚未就绪、到期、撤销时，入口在解密前拒绝请求。通过检查后，入口将完整校验的视频暂存于服务端数据目录，并在交付读流前再次检查资格。临时文件在退出读取上下文时关闭并清理。
+
+`stream_package_for_view` 在交付每个至多 64 KiB 的视频块前复查接收资格。浏览器播放接口同样在每块交付前复查，支持整段读取和单段 HTTP Range。若在响应开始后发现到期、撤销或接收账号停用，服务端中断传输。已缓冲的内容仍可能被播放。
+
+#### 在线外发包浏览器播放联调
+
+接收方使用现有个人凭证登录，输入 32 位小写十六进制包编号和封包密码。历史录像调阅继续使用现有接口。完整契约见 `docs/openapi.json`。
+
+| 接口 | 请求与响应 |
+| --- | --- |
+| `GET /api/v1/export-packages/{package_id}/view-status` | 携带接收方 Bearer 凭证。当前具备在线播放资格时返回 `200` 和 `{"expires_at":"<带时区的 ISO 时间>"}`。播放期间可轮询该接口，无需重发包密码。 |
+| `POST /api/v1/export-packages/{package_id}/media` | 携带接收方 Bearer 凭证及 JSON 请求体 `{"password":"<封包密码>"}`。成功返回 `200 video/mp4`。如提供单段 `Range`，返回 `206` 或 `416`。 |
+
+两个接口都返回 `Cache-Control: private, no-store`。无效个人凭证返回 `401`，包括认证时发现账号已停用。有效的 dev 联调凭证返回 `403 local_account_required`。认证通过后，账号不匹配、包撤销、到期或包格式为离线版统一返回 `404 package_not_found`。密码错误或包完整性校验失败统一返回 `422 package_decryption_failed`。通过资格检查后，若后端缺少有效的 `VWT_PACKAGE_SERVER_KEY`，视频接口返回 `503 package_server_key_unavailable`。正文中的包密码只用于本次解密。
+
+首版可复用历史录像的 `fetch`、Blob 和对象 URL 播放方式。建议播放期间每 5 秒查询资格，在到期或收到 `401`、`404` 时暂停并释放对象 URL，用户离开页面时也清理。整段 Blob 会等视频下载完成后再播放，联调建议使用 50 MiB 以内的 MP4，服务端目前没有为此设置固定大小上限。长视频的渐进播放与短期播放会话可另行对齐。
+
 ## 到期文件清理
 
 在后端仓库使用同一套运行配置。默认命令预览待清理文件，`--apply` 在没有进行中的下载时运行。
@@ -339,7 +391,7 @@ python -m vwt_api.cleanup
 python -m vwt_api.cleanup --apply
 ```
 
-清理范围包括 `data_dir` 下已登记且过期的素材和导出成品，以及会话到期的播放副本。排队中或正在处理的导出、提取任务引用的素材会保留。命令输出文件名单，`playback` 列出按调阅任务编号匹配的到期 MP4，`failed` 列出无法处理的文件，可在占用解除后重试。任务、查档和审计记录继续保存在 SQLite 中。
+清理范围包括 `data_dir` 下已登记且过期的素材、导出成品、播放副本和就绪外发包。排队中或正在处理的导出、提取任务引用的素材会保留。命令输出文件名单，其中 `playback` 列出到期播放副本，`packages` 列出已登记的到期加密包，`failed` 列出无法处理的文件，可在占用解除后重试。任务、查档、发放和审计记录继续保存在 SQLite 中。外发包清理只作用于服务端文件，接收方的副本和缓存由后续查看器流程处理。
 
 ## 日志和审计设计
 

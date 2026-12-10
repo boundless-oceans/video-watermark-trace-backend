@@ -756,6 +756,52 @@
         }
       }
     },
+    "/api/v1/export-packages/{package_id}/view-status": {
+      "get": {
+        "operationId": "getPackageViewStatus",
+        "summary": "查询在线外发包播放资格",
+        "description": "仅限绑定的个人账号和有效在线包。播放期间建议每 5 秒查询一次，并按 expires_at 在本地停止播放。响应使用 Cache-Control: private, no-store。",
+        "security": [{"LocalBearer": []}],
+        "parameters": [{"name": "package_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}],
+        "responses": {
+          "200": {
+            "description": "可播放及截止时间",
+            "content": {"application/json": {"schema": {"type": "object", "required": ["expires_at"], "properties": {"expires_at": {"type": "string", "format": "date-time"}}}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"description": "local_account_required。有效 dev 凭证无法使用个人账号入口。"},
+          "404": {"description": "package_not_found。外发包不可查看。"},
+          "422": {"description": "invalid_request。包编号格式无效。"},
+          "503": {"description": "service_unavailable。身份校验或查看资格查询暂不可用。"}
+        }
+      }
+    },
+    "/api/v1/export-packages/{package_id}/media": {
+      "post": {
+        "operationId": "readPackageMedia",
+        "summary": "读取在线外发包视频",
+        "description": "仅限绑定的个人账号和有效在线包。MP4 全包校验后才交付视频。支持单段 Range，响应使用 Cache-Control: private, no-store。首版整段 Blob 演示建议用 50 MiB 以内的 MP4，这是演示建议。",
+        "security": [{"LocalBearer": []}],
+        "parameters": [
+          {"name": "package_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"}},
+          {"name": "Range", "in": "header", "required": false, "schema": {"type": "string"}, "example": "bytes=0-65535"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "required": ["password"], "properties": {"password": {"type": "string", "format": "password", "writeOnly": true, "minLength": 1}}}}}
+        },
+        "responses": {
+          "200": {"description": "完整 MP4", "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+          "206": {"description": "指定字节范围", "headers": {"Content-Range": {"schema": {"type": "string"}}}, "content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"description": "local_account_required。有效 dev 凭证无法使用个人账号入口。"},
+          "404": {"description": "package_not_found。外发包不可查看。"},
+          "416": {"description": "请求范围无效或不可满足，响应无正文。", "headers": {"Content-Range": {"schema": {"type": "string"}}}},
+          "422": {"description": "invalid_request 表示编号或请求体无效。package_decryption_failed 表示包密码错误或完整性校验失败。"},
+          "503": {"description": "package_server_key_unavailable 表示服务端密钥未配置或无效。service_unavailable 表示身份校验、存储或解密服务暂不可用。"}
+        }
+      }
+    },
     "/api/v1/playback-recordings": {
       "get": {
         "operationId": "listPlaybackRecordings",

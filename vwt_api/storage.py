@@ -1,9 +1,18 @@
 """SQLite connection and shared asset schema."""
 
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+
+
+def publish_new_file(staged: Path, output: Path) -> None:
+    """Publish a complete staged file without overwriting another destination."""
+    if os.name == "nt":
+        staged.rename(output)
+    else:
+        os.link(staged, output)
 
 
 @contextmanager

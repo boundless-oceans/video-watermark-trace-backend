@@ -1,6 +1,7 @@
 """Load backend runtime settings once, at application startup."""
 
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -8,6 +9,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
+
+from .errors import ApiError
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
 
@@ -76,3 +79,11 @@ def load_settings() -> Settings:
         return Settings.model_validate(values)
     except ValidationError as error:
         raise ValueError(f"Invalid configuration {path}: {error}") from error
+
+
+def require_package_server_key() -> bytes:
+    """Read the online package secret only when an operation requires it."""
+    configured = os.environ.get("VWT_PACKAGE_SERVER_KEY", "")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", configured) is None:
+        raise ApiError(503, "package_server_key_unavailable", "请配置 32 字节十六进制服务端密钥。")
+    return bytes.fromhex(configured)

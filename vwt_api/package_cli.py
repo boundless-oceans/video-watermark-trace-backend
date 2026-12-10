@@ -1,0 +1,87 @@
+"""在后端主机登记外发及生成加密包。"""
+
+import argparse
+import getpass
+import json
+import sqlite3
+import sys
+import warnings
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+from .accounts import authenticate_token
+from .config import load_settings
+from .errors import ApiError
+from .package_issuance import initialize_package_issues, register_package_issue, seal_package
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("参数无效，请使用 --help 查看用法。")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    register = commands.add_parser("register", help="为已核验的导出成品登记接收单位")
+    register.add_argument("artifact_id")
+    register.add_argument("--recipient", required=True)
+    register.add_argument("--purpose", required=True)
+    register.add_argument("--expires-at", required=True, help="带时区的 ISO 8601 截止时间")
+    seal = commands.add_parser("seal", help="根据外发登记生成密码加密包")
+    seal.add_argument("package_id")
+    return parser
+
+
+def _prompt(label: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(label)
+
+
+def _require_exporter(data_dir: Path, token: str) -> str:
+    account = authenticate_token(data_dir, token)
+    if account is None or "watermark:embed" not in account.permissions:
+        raise ApiError(403, "package_forbidden", "个人凭证无效或账号没有导出权限。")
+    return account.account_id
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        settings = load_settings()
+        data_dir = settings.data_dir
+        if settings.auth_mode != "local" or not (data_dir / "assets.sqlite3").is_file():
+            raise ApiError(403, "local_account_required", "请使用已初始化个人账号的 local 配置。")
+        token = _prompt("个人凭证: ")
+        owner = _require_exporter(data_dir, token)
+        initialize_package_issues(data_dir)
+        if args.command == "register":
+            expires_at = datetime.fromisoformat(args.expires_at.replace("Z", "+00:00"))
+            issue = register_package_issue(data_dir, owner=owner, artifact_id=args.artifact_id,
+                                           recipient=args.recipient, purpose=args.purpose, expires_at=expires_at)
+        else:
+            password = _prompt("封包密码: ")
+            if password != _prompt("确认封包密码: "):
+                raise ApiError(422, "password_mismatch", "两次输入的封包密码不一致。")
+            owner = _require_exporter(data_dir, token)
+            issue = seal_package(data_dir, owner=owner, package_id=args.package_id,
+                                 password=password.encode("utf-8"))
+    except ApiError as error:
+        print(f"vwt-package: {error}", file=sys.stderr)
+        return 1
+    except ImportError:
+        print("vwt-package: 缺少封包依赖，请安装 cryptography>=44。", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, sqlite3.Error, EOFError, getpass.GetPassWarning):
+        print("vwt-package: 无法完成操作，请检查输入、配置、数据库和文件权限。", file=sys.stderr)
+        return 1
+    result = asdict(issue)
+    del result["filename"]
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

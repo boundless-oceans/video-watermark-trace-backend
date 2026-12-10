@@ -1,12 +1,16 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from vwt_api import export_package, exports, package_issuance
+from vwt_api import accounts, export_package, exports, package_cli, package_issuance
 from vwt_api.cleanup import clean_expired_media
 from vwt_api.errors import ApiError
 from vwt_api.storage import open_database
@@ -32,6 +36,60 @@ class PackageIssuanceTests(TestCase):
                 (self.now.isoformat(), self.now.isoformat(), (self.now + timedelta(hours=2)).isoformat()),
             )
         package_issuance.initialize_package_issues(self.data)
+        accounts.initialize_accounts(self.data)
+
+    def test_cli_registers_and_seals_with_a_real_personal_credential(self):
+        now = datetime.now(timezone.utc)
+        expires = (now + timedelta(hours=1)).isoformat()
+        account = accounts.create_account(self.data, "发行人", ["exporter"], actor="test")
+        credential = accounts.issue_token(self.data, account.account_id, ttl_hours=1, actor="test")
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET account_id = ?, artifact_expires_at = ?",
+                       (account.account_id, expires))
+        stdout, stderr = StringIO(), StringIO()
+        settings = SimpleNamespace(data_dir=self.data, auth_mode="local")
+        password = "temporary test password"
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stdout(stdout), redirect_stderr(stderr):
+            with patch.object(package_cli.getpass, "getpass", return_value=credential.token):
+                self.assertEqual(package_cli.main(["register", "artifact", "--recipient", "外单位甲",
+                                                   "--purpose", "核验", "--expires-at", expires]), 0)
+            pending = json.loads(stdout.getvalue())
+            self.assertIsNone(pending["ready_at"])
+            stdout.seek(0)
+            stdout.truncate()
+            with patch.object(package_cli.getpass, "getpass", side_effect=[credential.token, password, password]):
+                self.assertEqual(package_cli.main(["seal", pending["package_id"]]), 0)
+        self.assertIsNotNone(json.loads(stdout.getvalue())["ready_at"])
+        self.assertNotIn(password, stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn(credential.token, stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn("filename", json.loads(stdout.getvalue()))
+
+    def test_cli_rejects_investigator_before_asking_for_package_password(self):
+        account = accounts.create_account(self.data, "调查员", ["investigator"], actor="test")
+        credential = accounts.issue_token(self.data, account.account_id, ttl_hours=1, actor="test")
+        settings = SimpleNamespace(data_dir=self.data, auth_mode="local")
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stderr(StringIO()), \
+                patch.object(package_cli.getpass, "getpass", return_value=credential.token) as prompt:
+            self.assertEqual(package_cli.main(["seal", "not-owned"]), 1)
+        prompt.assert_called_once()
+
+    def test_cli_rechecks_access_after_password_prompt(self):
+        account = accounts.create_account(self.data, "发行人", ["exporter"], actor="test")
+        credential = accounts.issue_token(self.data, account.account_id, ttl_hours=1, actor="test")
+        settings = SimpleNamespace(data_dir=self.data, auth_mode="local")
+
+        def prompt(label):
+            if label == "个人凭证: ":
+                return credential.token
+            if label == "确认封包密码: ":
+                accounts.set_account_enabled(self.data, account.account_id, False, actor="test")
+            return "temporary test password"
+
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stderr(StringIO()), \
+                patch.object(package_cli.getpass, "getpass", side_effect=prompt), \
+                patch.object(package_cli, "seal_package") as seal:
+            self.assertEqual(package_cli.main(["seal", "package-id"]), 1)
+        seal.assert_not_called()
 
     def register(self, **changes):
         args = {"owner": "owner", "artifact_id": "artifact", "recipient": "外单位甲", "purpose": "事件核验",

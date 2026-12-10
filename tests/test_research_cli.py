@@ -10,7 +10,7 @@ from vwt_watermark import cli
 
 
 def fixture():
-    return dict(schema_version=1,research_only=True,recovery_method='research-method',
+    return dict(schema_version=1,research_only=True,recovery_method='research-method',recovery_agreement_percent=80,
         original_result={'decode_status':'inconclusive','matches':[]},
         recovered_matches=[{'trace_id':v,'window_index':i,'flipped_positions':[i],
                             'recovery_method':'research-method'} for i,v in enumerate(('01020304','05060708'))],
@@ -68,3 +68,14 @@ class ResearchCliTests(unittest.TestCase):
         code,out,err=self.call(['--experimental-soft-recovery','--json'],engine)
         self.assertEqual((code,out),(1,''))
         self.assertIn('failed research',err)
+
+    def test_experimental_agreement_option_requires_soft_recovery_and_passes_75(self):
+        engine = SimpleNamespace(extract_research=Mock(return_value=fixture()))
+        option = ['--experimental-recovery-agreement', '75']
+        code, _, _ = self.call(['--experimental-soft-recovery', *option, '--json'], engine)
+        self.assertEqual(code, 0)
+        self.assertEqual(engine.extract_research.call_args.kwargs['recovery_agreement_percent'], 75)
+        for args in (option, ['--experimental-soft-recovery', '--experimental-recovery-agreement', '74']):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.call(args, engine)
+            self.assertEqual(error.exception.code, 2)

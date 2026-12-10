@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .result import ExtractResult, ResearchExtractResult
 from .media import VideoInfo, validate_thread_limit
+from .recovery import DEFAULT_RECOVERY_AGREEMENT_PERCENT
 from .profile import (LEGACY_PROFILE, EXPERIMENTAL64_PROFILE,
                       EXPERIMENTAL_CPU_CACHE_PROFILE, EXPERIMENTAL64_CPU_CACHE_PROFILE)
 
@@ -124,6 +125,7 @@ class VideoSealEngine:
     def extract_research(
         self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,
         video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
+        recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
     ) -> ResearchExtractResult:
         if self._experimental_payload64:
             raise ValueError('Experimental recovery supports only the legacy 32-bit identifier format.')
@@ -131,7 +133,8 @@ class VideoSealEngine:
         return extract_video_research_with_model(
             source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
             probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span,
-            ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads)
+            ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
+            recovery_agreement_percent=recovery_agreement_percent)
 
 
 def load_videoseal_engine(

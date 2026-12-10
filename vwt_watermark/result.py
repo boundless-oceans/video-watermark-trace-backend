@@ -40,6 +40,7 @@ class ResearchExtractResult(TypedDict):
     schema_version: Literal[1]
     research_only: Literal[True]
     recovery_method: str
+    recovery_agreement_percent: int
     original_result: ExtractResult
     recovered_matches: list[RecoveredMatch]
     windows: list[ResearchWindow]

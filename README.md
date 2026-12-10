@@ -413,7 +413,7 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 若分数来自离线双精度重算，必须保留此数值来源及原读取器决定，不将研究结果冒充生产解码结果。超出三位或不在所选弱位范围的错误不承诺恢复。合成边界、候选保留及调用次数测试见 `tests/test_soft_recovery.py`。
 
-共享引擎另提供显式研究方法 `VideoSealEngine.extract_research(...)`，只支持旧 32 位编号。它与默认 `extract(...)` 共用一次媒体检测流程，返回 `ResearchExtractResult`，保留 `original_result`，并单列 `recovered_matches`、各窗口来源及搜索次数；独立命令可显式启用，不用于 HTTP。只有原始无候选且需要复核的窗口参与搜索，明确未检出窗口标为 `not_eligible`，原始命中窗口标为 `not_needed`。
+共享引擎另提供显式研究方法 `VideoSealEngine.extract_research(...)`，只支持旧 32 位编号。它与默认 `extract(...)` 共用一次媒体检测流程，返回 `ResearchExtractResult`，保留 `original_result`，并单列 `recovered_matches`、各窗口来源及搜索次数；独立命令可显式启用，不用于 HTTP。没有原始候选且达到本次研究门槛的窗口参与搜索。低于门槛的窗口标为 `not_eligible`，原始命中窗口标为 `not_needed`。
 
 每文件最多搜索前 32 个符合条件的窗口，恢复函数内校验合计不超过 22,304 次；其余符合条件窗口标为 `budget_skipped`，原解码继续。`budget_exhausted` 表示 32 次窗口调用额度已用完，不保证一定存在被跳过窗口。次数不包含原始解码已有的校验，预算不限制原有整片读取时间。候选保留窗口索引、翻位位置和恢复方法；多项结果不自动合并为唯一责任人。原始结果没有被研究候选改写，默认路径也不保存这些额外窗口记录。研究执行失败时抛出错误，不返回不完整成功结果。
 
@@ -422,6 +422,8 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 ```powershell
 vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-soft-recovery --json --ffmpeg-threads 4 --ffmpeg-filter-threads 1
 ```
+
+研究提取默认要求重复码一致性至少达到 80%。人工复核时可显式追加 `--experimental-recovery-agreement 75`，让一致性在 75% 至 80% 之间的窗口也参与实验搜索。该参数仅能与 `--experimental-soft-recovery` 一起使用，可选值为 75 或 80。研究输出中的 `recovery_agreement_percent` 记录实际门槛，`original_result` 仍按常规提取规则计算。原有校验与搜索预算继续适用。
 
 该选项默认关闭，且不能与 `--experimental-payload64` 组合，加水印命令也不接受它。实验提示只写 stderr；`--json` 的 stdout 为单个完整研究结果。文本模式明确区分 `original:` 与 `recovered:`，保留所有恢复候选和窗口/翻位信息，并显示预算状态。默认不加开关时输出原有 `decode_status/matches`，不会增加研究字段。JSON 中 `original_result` 可以仍为不确定，同时 `recovered_matches` 非空，这表示仅研究恢复产生候选。
 

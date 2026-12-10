@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .engine import load_videoseal_engine
+from .recovery import DEFAULT_RECOVERY_AGREEMENT_PERCENT, RECOVERY_AGREEMENT_CHOICES
 
 
 def thread_limit(value: str) -> int:
@@ -98,7 +99,11 @@ def extract_main() -> int:
     parser = command_parser("vwt-extract", "Extract candidate trace identifiers from a video.")
     parser.add_argument('--experimental-soft-recovery', action='store_true',
                         help='legacy-only research recovery; keep original and recovered evidence separate')
+    parser.add_argument('--experimental-recovery-agreement', type=int, choices=RECOVERY_AGREEMENT_CHOICES,
+                        help='agreement percent for experimental soft recovery (default: 80)')
     args = parse_args(parser)
+    if args.experimental_recovery_agreement is not None and not args.experimental_soft_recovery:
+        parser.error('--experimental-recovery-agreement requires --experimental-soft-recovery')
     if args.experimental_soft_recovery and args.experimental_payload64:
         parser.error('--experimental-soft-recovery cannot be combined with --experimental-payload64')
     if args.experimental_soft_recovery:
@@ -108,7 +113,10 @@ def extract_main() -> int:
 
         engine = command_engine(args)
         if args.experimental_soft_recovery:
-            result = engine.extract_research(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
+            result = engine.extract_research(
+                args.input, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                recovery_agreement_percent=args.experimental_recovery_agreement or DEFAULT_RECOVERY_AGREEMENT_PERCENT,
+            )
         else:
             result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -118,6 +126,7 @@ def extract_main() -> int:
         print(json.dumps(result))
     elif args.experimental_soft_recovery:
         print(f"research_only=True method={result['recovery_method']}")
+        print(f"recovery_agreement_percent={result['recovery_agreement_percent']}")
         print(f"original_result: {result['original_result']['decode_status']}")
         for match in result['original_result']['matches']:
             print(f"original: {match['trace_id']}")

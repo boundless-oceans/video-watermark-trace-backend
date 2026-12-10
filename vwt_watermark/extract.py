@@ -10,12 +10,14 @@ from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
 from .payload64 import decode_payload_candidates
 from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceMatch
-from .recovery import RECOVERY_METHOD, recover_legacy_scores
+from .recovery import (
+    DEFAULT_RECOVERY_AGREEMENT_PERCENT, RECOVERY_AGREEMENT_CHOICES, RECOVERY_METHOD, recover_legacy_scores,
+)
 from .videoseal import frame_batches, load_model
 
 SAMPLE_FPS = 8
 WINDOW_SECONDS = 2
-REPEAT_AGREEMENT_FOR_REVIEW = 0.8
+REPEAT_AGREEMENT_FOR_REVIEW = DEFAULT_RECOVERY_AGREEMENT_PERCENT / 100
 
 
 def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iterator[torch.Tensor]:
@@ -34,6 +36,10 @@ def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iter
         yield buffer
 
 
+def repeat_agreement(copies: torch.Tensor, bits: torch.Tensor) -> float:
+    return ((copies > 0) == bits).float().mean().item()
+
+
 def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
     copies = scores.mean(dim=0).reshape(COPIES, WORD_BITS)
     bits = copies.mean(dim=0) > 0
@@ -44,8 +50,7 @@ def read_window(scores: torch.Tensor) -> tuple[str | None, bool]:
         return identifier.hex(), False
 
     # This heuristic only marks a window for review. It never validates a candidate.
-    agreement = ((copies > 0) == bits).float().mean().item()
-    return None, agreement >= REPEAT_AGREEMENT_FOR_REVIEW
+    return None, repeat_agreement(copies, bits) >= REPEAT_AGREEMENT_FOR_REVIEW
 
 
 def extract_video(source: Path, checkpoint: Path, *, ffmpeg: str, ffprobe: str) -> ExtractResult:
@@ -69,11 +74,15 @@ def extract_video_research_with_model(
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None,
     time_span: tuple[float, float] | None = None,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
+    recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
 ) -> ResearchExtractResult:
+    if type(recovery_agreement_percent) is not int or recovery_agreement_percent not in RECOVERY_AGREEMENT_CHOICES:
+        raise ValueError("Experimental recovery agreement must be 75 or 80 percent.")
     return cast(ResearchExtractResult, _extract_video_core(
         source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
         video=video, time_span=time_span, ffmpeg_threads=ffmpeg_threads,
-        ffmpeg_filter_threads=ffmpeg_filter_threads, research=True))
+        ffmpeg_filter_threads=ffmpeg_filter_threads, research=True,
+        recovery_agreement_percent=recovery_agreement_percent))
 
 
 def _extract_video_core(
@@ -81,6 +90,7 @@ def _extract_video_core(
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None,
     time_span: tuple[float, float] | None = None, experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0, research: bool = False,
+    recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
 ) -> ExtractResult | ResearchExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
@@ -104,6 +114,7 @@ def _extract_video_core(
     observation: ResearchExtractResult | None = None
     if research:
         observation = dict(schema_version=1, research_only=True, recovery_method=RECOVERY_METHOD,
+            recovery_agreement_percent=recovery_agreement_percent,
             original_result={'decode_status': 'not_detected', 'matches': []},
             recovered_matches=[], windows=[], total_windows=0, searched_windows=0,
             recovery_attempts=0, max_search_windows=32, max_attempts_per_window=697, budget_exhausted=False)
@@ -129,12 +140,18 @@ def _extract_video_core(
                 entry: ResearchWindow = dict(window_index=index, sampled_frames=len(window), original_trace_id=trace_id,
                              original_review=review_window, recovery_status='not_needed', attempts=0, candidates=[])
                 if trace_id is None:
-                    if not review_window:
+                    copies = window.mean(dim=0).reshape(COPIES, WORD_BITS)
+                    votes = copies.mean(dim=0)
+                    eligible = review_window or (
+                        recovery_agreement_percent < DEFAULT_RECOVERY_AGREEMENT_PERCENT
+                        and repeat_agreement(copies, votes > 0) >= recovery_agreement_percent / 100
+                    )
+                    if not eligible:
                         entry['recovery_status'] = 'not_eligible'
                     elif observation['searched_windows'] >= 32:
                         entry['recovery_status'] = 'budget_skipped'
                     else:
-                        reading = recover_legacy_scores(window.mean(dim=0).reshape(COPIES, WORD_BITS).mean(dim=0).tolist())
+                        reading = recover_legacy_scores(votes.tolist())
                         entry.update(recovery_status='searched', attempts=reading['attempts'], candidates=reading['candidates'])
                         observation['searched_windows'] += 1
                         observation['recovery_attempts'] += reading['attempts']

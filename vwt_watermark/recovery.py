@@ -6,6 +6,8 @@ from numbers import Real
 from .payload import decode_checked_word
 
 RECOVERY_METHOD = 'legacy-word-soft16-flip3-research-v1'
+DEFAULT_RECOVERY_AGREEMENT_PERCENT = 80
+RECOVERY_AGREEMENT_CHOICES = (75, DEFAULT_RECOVERY_AGREEMENT_PERCENT)
 
 
 def recover_legacy_scores(scores):

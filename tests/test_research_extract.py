@@ -21,7 +21,7 @@ class ResearchExtractTests(unittest.TestCase):
             for i in range(4):values[i*64+58]*=-.01
         return torch.tensor([values]*2)
 
-    def execute(self, windows, research=True, fail=False):
+    def execute(self, windows, research=True, fail=False, **options):
         from vwt_watermark import extract
         from vwt_watermark.media import VideoInfo
         from fractions import Fraction
@@ -45,7 +45,7 @@ class ResearchExtractTests(unittest.TestCase):
                 fn=extract.extract_video_research_with_model if research else extract.extract_video_with_model
                 try:
                     result=fn(source,SimpleNamespace(chunk_size=4,detect=detect),ffmpeg='ffmpeg',ffprobe='ffprobe',
-                              video=VideoInfo('h264',2,2,Fraction(25),Fraction(1),(),2.))
+                              video=VideoInfo('h264',2,2,Fraction(25),Fraction(1),(),2.), **options)
                 finally:
                     self.assertEqual(source.read_bytes(),b'original')
                     self.assertTrue(state['closed'])
@@ -84,6 +84,19 @@ class ResearchExtractTests(unittest.TestCase):
         self.assertTrue(result['budget_exhausted'])
         self.assertEqual(result['windows'][-1]['recovery_status'],'budget_skipped')
         self.assertEqual(result['original_result'],{'decode_status':'inconclusive','matches':[]})
+
+    def test_relaxed_gate_recovers_at_75_without_changing_original_result(self):
+        window = self.window(error=True)
+        window[:, :32] *= -0.01
+        window[:, 64:96] *= -0.01
+        default = self.execute([window])
+        relaxed = self.execute([window], recovery_agreement_percent=75)
+        self.assertEqual(default['windows'][0]['recovery_status'], 'not_eligible')
+        self.assertEqual(relaxed['original_result'], default['original_result'])
+        self.assertFalse(relaxed['windows'][0]['original_review'])
+        self.assertEqual(relaxed['recovery_agreement_percent'], 75)
+        self.assertEqual(relaxed['recovery_attempts'], 697)
+        self.assertEqual(relaxed['recovered_matches'][0]['trace_id'], b'abcd'.hex())
 
     def test_recovery_failure_closes_decoder_and_empty_input_is_error(self):
         with self.assertRaisesRegex(RuntimeError,'recovery failed'):self.execute([self.window(error=True)],fail=True)

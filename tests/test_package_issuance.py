@@ -152,3 +152,39 @@ class PackageIssuanceTests(TestCase):
         package_issuance.initialize_package_issues(legacy)
         package_issuance.initialize_package_issues(legacy)
         self.assertEqual(package_issuance.find_package_issue(legacy, issue.trace_id), issue)
+
+    def test_open_requires_owner_ready_file_and_valid_deadline(self):
+        issue = self.register()
+
+        def read(owner="owner", now=self.now):
+            stream, size = package_issuance.open_package(self.data, owner=owner, package_id=issue.package_id, now=now)
+            with stream:
+                contents = stream.read()
+            self.assertEqual(len(contents), size)
+            return contents
+
+        with self.assertRaisesRegex(ApiError, "找不到") as pending:
+            read()
+        self.assertEqual(pending.exception.status, 404)
+        ready = package_issuance.seal_package(self.data, owner="owner", package_id=issue.package_id,
+                                              password=b"example test password", now=self.now)
+        package = self.data / "packages" / ready.filename
+        self.source.unlink()
+        self.assertEqual(read(), package.read_bytes())
+        for options in ({"owner": "other"}, {"now": self.expiry}):
+            with self.subTest(options=options), self.assertRaises(ApiError) as unavailable:
+                read(**options)
+            self.assertEqual(unavailable.exception.code, "package_not_found")
+        package.unlink()
+        with self.assertRaises(ApiError) as missing:
+            read()
+        self.assertEqual(missing.exception.code, "package_not_found")
+
+        invalid_name = "../restored.vwtpkg"
+        (self.data / "restored.vwtpkg").write_bytes(b"outside package directory")
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE package_issues SET filename = ? WHERE package_id = ?",
+                       (invalid_name, issue.package_id))
+        with self.assertRaises(ApiError) as invalid:
+            read()
+        self.assertEqual(invalid.exception.code, "package_not_found")

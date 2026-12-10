@@ -1,10 +1,14 @@
 """Associate an eligible watermarked export with one external distribution."""
 
+import os
+import re
 import sqlite3
+import stat
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import BinaryIO
 from uuid import uuid4
 
 from .errors import ApiError
@@ -140,3 +144,43 @@ def seal_package(
                        (ready_at, filename, package_id))
             publish_new_file(staged, directory / filename)
         return replace(issue, ready_at=ready_at, filename=filename)
+
+
+def open_package(
+    data_dir: Path, *, owner: str, package_id: str, now: datetime | None = None,
+) -> tuple[BinaryIO, int]:
+    """Open the encrypted package for its authenticated issuing account. Caller closes the stream."""
+    if now is not None and now.utcoffset() is None:
+        raise ValueError("Package times must include a time zone.")
+    data_dir = data_dir.resolve()
+    with open_database(data_dir) as db:
+        row = db.execute(
+            """SELECT filename, expires_at FROM package_issues
+               WHERE package_id = ? AND account_id = ? AND ready_at IS NOT NULL""",
+            (package_id, owner),
+        ).fetchone()
+    current = datetime.now(timezone.utc) if now is None else now
+    unavailable = ApiError(404, "package_not_found", "找不到可读取的外发包。")
+    if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
+        raise unavailable
+    filename = row["filename"]
+    if not filename or not re.fullmatch(r"[0-9a-f]{32}.vwtpkg", filename):
+        raise unavailable
+    path = data_dir / "packages" / filename
+    try:
+        if path.resolve(strict=True) != path:
+            raise unavailable
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise unavailable
+        stream = path.open("rb")
+    except (FileNotFoundError, NotADirectoryError):
+        raise unavailable from None
+    try:
+        info = os.fstat(stream.fileno())
+        if not os.path.samestat(before, info) or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise unavailable
+    except BaseException:
+        stream.close()
+        raise
+    return stream, info.st_size

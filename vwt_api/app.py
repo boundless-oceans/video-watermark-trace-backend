@@ -197,6 +197,7 @@ def create_app() -> FastAPI:
                         record_access, settings.data_dir, event_type=event_type, request_id=request_id,
                         account_id=getattr(request.state, "account_id", None),
                         resource_id=request.path_params[parameter], status_code=status_code, error_code=error_code,
+                        playback_session_id=getattr(request.state, "playback_session_id", None),
                     )
                 except (OSError, sqlite3.Error):
                     audit_failed = True
@@ -273,14 +274,16 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/recordings/{recording_id}/playback-sessions", operation_id="startPlayback",
               status_code=202, responses=AUTH_FAILURE_RESPONSES)
     async def create_playback(
-        recording_id: str, response: Response, account: Annotated[Account, Depends(authenticated_account)],
+        recording_id: str, request: Request, response: Response, account: Annotated[Account, Depends(authenticated_account)],
     ) -> PlaybackState:
         require_local_account()
         await configured_recording_root()
         response.headers["Cache-Control"] = "no-store"
         try:
-            return await run_in_threadpool(start_playback, settings.data_dir, recording_id, account.account_id,
-                                           ttl=timedelta(minutes=settings.playback_session_ttl_minutes))
+            playback = await run_in_threadpool(start_playback, settings.data_dir, recording_id, account.account_id,
+                                               ttl=timedelta(minutes=settings.playback_session_ttl_minutes))
+            request.state.playback_session_id = playback.session_id
+            return playback
         except PlaybackUnavailable:
             raise ApiError(404, "recording_not_found", "找不到可调阅的录像。") from None
         except (OSError, sqlite3.Error, RuntimeError):

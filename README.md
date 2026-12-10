@@ -348,6 +348,12 @@ python -m vwt_api.audit --event-type playback_media_requested --resource-id '123
 
 `playback_requested` 按录像编号记录调阅申请及其 HTTP 结果。`playback_media_requested` 按会话编号记录播放副本读取请求。申请返回 202 表示后端已受理，副本就绪由调阅任务状态确认。
 
+从调阅水印查到会话编号后，可用下列命令一起查看对应的申请和媒体读取请求。会话关联从本次升级后的新受理申请开始记录，旧申请仍可按录像编号查。
+
+```powershell
+python -m vwt_api.audit --playback-session-id '1234567890abcdef1234567890abcdef'
+```
+
 ## 后端回归测试
 
 在后端仓库用 Python 3.10 运行以下命令。测试使用临时 SQLite 和模拟文件，覆盖权限、访问审计、任务重试、旧表迁移、到期清理和水印编号载荷校验。

@@ -70,15 +70,15 @@ class RecordingsApiTests(unittest.TestCase):
         fresh = self.client.post(create, headers=self.investigator_headers).json()["session_id"]
         with open_database(self.data) as db, db:
             audit = db.execute(
-                """SELECT account_id, resource_id, status_code, outcome
+                """SELECT account_id, resource_id, status_code, outcome, playback_session_id
                    FROM audit_events WHERE event_type = 'playback_requested' ORDER BY audit_id"""
             ).fetchall()
             self.assertEqual([tuple(row) for row in audit], [
-                (None, self.entry.recording_id, 401, "denied"),
-                (self.owner, self.entry.recording_id, 404, "not_found"),
-                ("dev-exporter", self.entry.recording_id, 403, "denied"),
-                (self.investigator, self.entry.recording_id, 202, "allowed"),
-                (self.investigator, self.entry.recording_id, 202, "allowed"),
+                (None, self.entry.recording_id, 401, "denied", None),
+                (self.owner, self.entry.recording_id, 404, "not_found", None),
+                ("dev-exporter", self.entry.recording_id, 403, "denied", None),
+                (self.investigator, self.entry.recording_id, 202, "allowed", payload["session_id"]),
+                (self.investigator, self.entry.recording_id, 202, "allowed", fresh),
             ])
             db.execute("UPDATE playback_sessions SET expires_at = ? WHERE session_id = ?",
                        ("2000-01-01T00:00:00+00:00", fresh))

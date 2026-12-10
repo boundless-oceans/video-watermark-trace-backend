@@ -96,18 +96,26 @@ def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int) -
     return result
 
 
-def get_artifact(data_dir: Path, owner: str, artifact_id: str) -> Path:
-    with open_database(data_dir) as db:
-        row = db.execute(
-            "SELECT job_id, artifact_expires_at FROM export_records WHERE artifact_id = ? AND account_id = ?",
-            (artifact_id, owner),
-        ).fetchone()
+def require_available_export(
+    db: sqlite3.Connection, data_dir: Path, owner: str, artifact_id: str, *, now: datetime,
+) -> sqlite3.Row:
+    row = db.execute(
+        """SELECT job_id, trace_id, artifact_expires_at FROM export_records
+           WHERE artifact_id = ? AND account_id = ?""",
+        (artifact_id, owner),
+    ).fetchone()
     if row is not None:
         expires = datetime.fromisoformat(row["artifact_expires_at"].replace("Z", "+00:00"))
         path = export_path(data_dir, row["job_id"])
-        if expires > datetime.now(timezone.utc) and path.is_file():
-            return path
+        if expires > now and path.is_file():
+            return row
     raise ApiError(404, "artifact_not_found", "找不到可下载的成品。")
+
+
+def get_artifact(data_dir: Path, owner: str, artifact_id: str) -> Path:
+    with open_database(data_dir) as db:
+        row = require_available_export(db, data_dir, owner, artifact_id, now=datetime.now(timezone.utc))
+    return export_path(data_dir, row["job_id"])
 
 
 def get_trace(data_dir: Path, trace_id: str) -> TraceRecord | PlaybackTraceRecord:

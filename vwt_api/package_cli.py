@@ -14,7 +14,7 @@ from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 
 from .accounts import authenticate_token
-from .config import load_settings
+from .config import load_settings, require_package_server_key
 from .errors import ApiError
 from .package_issuance import (
     bind_package_viewer, check_package_view, initialize_package_issues, open_package,
@@ -113,17 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "bind-viewer":
             issue = bind_package_viewer(data_dir, owner=owner, package_id=args.package_id, viewer=args.account_id)
         else:
-            server_key = None
-            if args.command == "seal-online":
-                configured = os.environ.get("VWT_PACKAGE_SERVER_KEY", "")
-                if len(configured) != 64:
-                    raise ApiError(503, "package_server_key_unavailable", "请配置 32 字节十六进制服务端密钥。")
-                try:
-                    server_key = bytes.fromhex(configured)
-                    if len(server_key) != 32:
-                        raise ValueError
-                except ValueError:
-                    raise ApiError(503, "package_server_key_unavailable", "服务端密钥格式无效。") from None
+            server_key = require_package_server_key() if args.command == "seal-online" else None
             password = _prompt("封包密码: ")
             if password != _prompt("确认封包密码: "):
                 raise ApiError(422, "password_mismatch", "两次输入的封包密码不一致。")

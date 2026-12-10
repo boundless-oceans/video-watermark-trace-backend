@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -487,6 +488,27 @@ class PackageIssuanceTests(TestCase):
                 with self.assertRaises(ApiError) as denied:
                     next(chunks)
                 self.assertEqual(denied.exception.code, "package_not_found")
+
+    def test_package_playback_uses_configured_key_and_rejects_unavailable_configuration(self):
+        options = self.prepare_viewable_package()
+        key = options.pop("server_key")
+        for invalid in ("", "z" * 64, "a" * 62 + "  "):
+            with self.subTest(invalid=invalid), patch.dict(os.environ, {"VWT_PACKAGE_SERVER_KEY": invalid}):
+                with self.assertRaises(ApiError) as failure:
+                    playback_media.package_playback_response(self.data, None, **options)
+                self.assertEqual((failure.exception.status, failure.exception.code),
+                                 (503, "package_server_key_unavailable"))
+                if invalid:
+                    self.assertNotIn(invalid, str(failure.exception))
+        with patch.dict(os.environ, {"VWT_PACKAGE_SERVER_KEY": key.hex().upper()}):
+            response = playback_media.package_playback_response(self.data, "bytes=1-3", **options)
+        delivered = []
+
+        async def send(message):
+            delivered.append(message)
+
+        asyncio.run(send_playback_response(response, send))
+        self.assertEqual(b"".join(item.get("body", b"") for item in delivered), self.source.read_bytes()[1:4])
 
     def test_package_playback_response_serves_only_requested_range_and_releases_staging(self):
         options = self.prepare_viewable_package()

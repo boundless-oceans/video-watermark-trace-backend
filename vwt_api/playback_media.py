@@ -10,6 +10,7 @@ from typing import BinaryIO
 from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from .config import require_package_server_key
 from .package_issuance import check_online_package_view, open_package_for_view
 
 
@@ -78,13 +79,17 @@ def playback_media_response(
 
 def package_playback_response(
     data_dir: Path, requested_range: str | None, *, viewer: str, package_id: str, password: bytes,
-    server_key: bytes, now: datetime | None = None,
+    server_key: bytes | None = None, now: datetime | None = None,
 ) -> Response:
     """Build a media response for an authenticated receiver and own its staging lifetime."""
     data_dir = data_dir.resolve()
 
     def check_access() -> None:
         check_online_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
+
+    if server_key is None:
+        check_access()
+        server_key = require_package_server_key()
 
     with ExitStack() as staging:
         stream, size = staging.enter_context(open_package_for_view(

@@ -15,6 +15,8 @@ from .errors import ApiError
 from .exports import export_path, require_available_export
 from .storage import open_database
 
+PACKAGE_FILENAME = re.compile(r"[0-9a-f]{32}.vwtpkg")
+
 
 @dataclass(frozen=True)
 class PackageIssue:
@@ -164,7 +166,7 @@ def open_package(
     if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
         raise unavailable
     filename = row["filename"]
-    if not filename or not re.fullmatch(r"[0-9a-f]{32}.vwtpkg", filename):
+    if not filename or not PACKAGE_FILENAME.fullmatch(filename):
         raise unavailable
     path = data_dir / "packages" / filename
     try:

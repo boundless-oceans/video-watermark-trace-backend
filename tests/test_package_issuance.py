@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from vwt_api import export_package, exports, package_issuance
+from vwt_api.cleanup import clean_expired_media
 from vwt_api.errors import ApiError
 from vwt_api.storage import open_database
 
@@ -149,9 +150,43 @@ class PackageIssuanceTests(TestCase):
             db.execute("INSERT INTO package_issues VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (issue.package_id, issue.artifact_id, issue.trace_id, issue.account_id,
                         issue.recipient, issue.purpose, issue.registered_at, issue.expires_at))
+        self.assertEqual(clean_expired_media(legacy, apply=True)["packages"], [])
         package_issuance.initialize_package_issues(legacy)
         package_issuance.initialize_package_issues(legacy)
         self.assertEqual(package_issuance.find_package_issue(legacy, issue.trace_id), issue)
+
+    def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
+        issue = self.register()
+        ready = package_issuance.seal_package(self.data, owner="owner", package_id=issue.package_id,
+                                              password=b"example test password", now=self.now)
+        directory = self.data / "packages"
+        package = directory / ready.filename
+        unrelated = directory / ("a" * 32 + ".vwtpkg")
+        unrelated.write_bytes(b"unregistered")
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE package_issues SET expires_at = ?", (
+                (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            ))
+        self.assertEqual(clean_expired_media(self.data, apply=True)["packages"], [])
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE package_issues SET expires_at = ?", (self.now.replace(year=2000).isoformat(),))
+        self.assertEqual(clean_expired_media(self.data, apply=False)["packages"], [package.name])
+        self.assertTrue(package.exists())
+        self.assertEqual(clean_expired_media(self.data, apply=True)["packages"], [package.name])
+        self.assertEqual(clean_expired_media(self.data, apply=True)["packages"], [])
+        self.assertFalse(package.exists())
+        self.assertTrue(unrelated.exists())
+        retained = package_issuance.find_package_issue(self.data, issue.trace_id)
+        self.assertEqual(retained.package_id, issue.package_id)
+        self.assertEqual(retained.ready_at, ready.ready_at)
+
+        unrelated_mp4 = directory / "unrelated.mp4"
+        unrelated_mp4.write_bytes(b"not a package")
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE package_issues SET filename = ?", (unrelated_mp4.name,))
+        result = clean_expired_media(self.data, apply=True)
+        self.assertEqual(result["failed"], ["packages/<invalid path>"])
+        self.assertTrue(unrelated_mp4.exists())
 
     def test_open_requires_owner_ready_file_and_valid_deadline(self):
         issue = self.register()

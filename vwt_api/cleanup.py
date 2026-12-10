@@ -12,8 +12,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from .config import load_settings
+from .package_issuance import PACKAGE_FILENAME
 
-MediaKind = Literal["assets", "artifacts", "playback"]
+MediaKind = Literal["assets", "artifacts", "playback", "packages"]
 
 
 def expired_files(db: sqlite3.Connection, now: datetime) -> Iterator[tuple[MediaKind, str]]:
@@ -41,11 +42,21 @@ def expired_files(db: sqlite3.Connection, now: datetime) -> Iterator[tuple[Media
             if datetime.fromisoformat(expires_at) <= now:
                 yield "playback", f"{job_id}.mp4"
 
+    if "package_issues" in tables:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(package_issues)")}
+        if {"ready_at", "filename"} <= columns:
+            for filename, expires_at in db.execute(
+                """SELECT filename, expires_at FROM package_issues
+                   WHERE ready_at IS NOT NULL AND filename IS NOT NULL ORDER BY filename"""
+            ):
+                if datetime.fromisoformat(expires_at) <= now:
+                    yield "packages", filename
+
 
 def clean_expired_media(data_dir: Path, *, apply: bool) -> dict[str, str | list[str]]:
     data_dir = data_dir.resolve()
     database = data_dir / "assets.sqlite3"
-    files: dict[MediaKind, list[str]] = {"assets": [], "artifacts": [], "playback": []}
+    files: dict[MediaKind, list[str]] = {"assets": [], "artifacts": [], "playback": [], "packages": []}
     failed: list[str] = []
     if database.is_file():
         # Open the existing database without creating or migrating it during maintenance.
@@ -59,9 +70,19 @@ def clean_expired_media(data_dir: Path, *, apply: bool) -> dict[str, str | list[
                 if PureWindowsPath(filename).name != filename or filename in {"", ".", ".."} or ":" in filename:
                     failed.append(f"{kind}/<invalid path>")
                     continue
+                if kind == "packages" and not PACKAGE_FILENAME.fullmatch(filename):
+                    failed.append("packages/<invalid path>")
+                    continue
                 path = directory / filename
                 try:
-                    if directory.resolve() != directory or not stat.S_ISREG(path.lstat().st_mode):
+                    if directory.resolve() != directory:
+                        failed.append(f"{kind}/{filename}")
+                        continue
+                    info = path.lstat()
+                    is_package_reparse_point = kind == "packages" and (
+                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    )
+                    if not stat.S_ISREG(info.st_mode) or is_package_reparse_point:
                         failed.append(f"{kind}/{filename}")
                         continue
                     if apply:

@@ -5,6 +5,7 @@ import json
 import subprocess
 from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +33,16 @@ class Asset(BaseModel):
     asset_id: str
     purpose: Purpose
     expires_at: str
+
+
+@dataclass(frozen=True)
+class PreparedMedia:
+    path: Path
+    container: str
+    codec: str
+    size: int
+    recording: Recording | None
+    source_sha256: str | None
 
 
 class UploadParser(MultiPartParser):
@@ -153,6 +164,37 @@ def stage_recording(root: Path, recording_id: str, owner: str, settings: Setting
     return _register_source(source, "source", owner, settings)
 
 
+def prepare_media(
+    source: AbstractContextManager[tuple[Recording | None, BinaryIO]],
+    staging: Path, settings: Settings,
+) -> PreparedMedia:
+    staged = staging / "upload.bin"
+    size = 0
+    with source as (recording, stream), staged.open("wb") as output:
+        digest = hashlib.sha256() if recording is not None else None
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_FILE_BYTES:
+                raise file_too_large()
+            output.write(chunk)
+            if digest is not None:
+                digest.update(chunk)
+    if size == 0:
+        raise invalid_request()
+
+    container, codec = probe_video(staged, settings.ffprobe, settings.probe_timeout_seconds)
+    if container == "mpeg":
+        normalized = staging / "normalized.mp4"
+        remux_mpeg_ps(staged, normalized, settings)
+        container, codec = probe_video(normalized, settings.ffprobe, settings.probe_timeout_seconds)
+        if (container, codec) != ("mp4", "h264"):
+            raise ApiError(422, "media_probe_failed", "转封装结果不是可用的 H.264 MP4。")
+        staged = normalized
+        size = staged.stat().st_size
+    return PreparedMedia(staged, container, codec, size, recording,
+                         digest.hexdigest() if digest is not None else None)
+
+
 def _register_source(
     source: AbstractContextManager[tuple[Recording | None, BinaryIO]],
     purpose: Purpose, owner: str, settings: Settings,
@@ -162,30 +204,9 @@ def _register_source(
     media_dir = data_dir / "assets"
     media_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=media_dir) as staging:
-        staged = Path(staging) / "upload.bin"
-        size = 0
-        with source as (recording, stream), staged.open("wb") as output:
-            digest = hashlib.sha256() if recording is not None else None
-            while chunk := stream.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_FILE_BYTES:
-                    raise file_too_large()
-                output.write(chunk)
-                if digest is not None:
-                    digest.update(chunk)
-        if size == 0:
-            raise invalid_request()
-
-        container, codec = probe_video(staged, settings.ffprobe, settings.probe_timeout_seconds)
-        if container == "mpeg":
-            normalized = Path(staging) / "normalized.mp4"
-            remux_mpeg_ps(staged, normalized, settings)
-            container, codec = probe_video(normalized, settings.ffprobe, settings.probe_timeout_seconds)
-            if (container, codec) != ("mp4", "h264"):
-                raise ApiError(422, "media_probe_failed", "转封装结果不是可用的 H.264 MP4。")
-            staged = normalized
-            size = staged.stat().st_size
-        filename = f"{asset_id}.{container}"
+        media = prepare_media(source, Path(staging), settings)
+        recording = media.recording
+        filename = f"{asset_id}.{media.container}"
         final = media_dir / filename
         expiry = datetime.now(timezone.utc) + timedelta(hours=settings.asset_retention_hours)
         expires_at = expiry.isoformat().replace("+00:00", "Z")
@@ -198,19 +219,19 @@ def _register_source(
                         db.execute("BEGIN IMMEDIATE")
                         if not can_access_recording(db, recording.recording_id, owner):
                             raise RecordingUnavailable("Recording unavailable.")
-                    staged.replace(final)
+                    media.path.replace(final)
                     placed = True
                     db.execute(
                         "INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (asset_id, purpose, owner, filename, size, codec, expires_at),
+                        (asset_id, purpose, owner, filename, media.size, media.codec, expires_at),
                     )
-                    if recording is not None and digest is not None:
+                    if recording is not None and media.source_sha256 is not None:
                         db.execute(
                             """INSERT INTO recording_sources
                                (asset_id, recording_id, camera_id, starts_at, ends_at, source_sha256)
                                VALUES (?, ?, ?, ?, ?, ?)""",
                             (asset_id, recording.recording_id, recording.camera_id,
-                             recording.starts_at.isoformat(), recording.ends_at.isoformat(), digest.hexdigest()),
+                             recording.starts_at.isoformat(), recording.ends_at.isoformat(), media.source_sha256),
                         )
         except BaseException:
             if placed:

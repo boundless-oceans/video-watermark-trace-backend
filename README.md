@@ -61,6 +61,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | --- | --- | --- |
 | `data_dir` | `data` | 视频和 SQLite 存储目录。相对路径以服务启动目录为基准。 |
 | `recordings_root` | `null` | 本机录像登记命令的原片根目录。建议使用与 `data_dir` 独立的绝对路径。 |
+| `playback_session_ttl_minutes` | `30` | 调阅会话自申请起的有效分钟数，取值 1 至 1440。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
 | `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
@@ -240,6 +241,25 @@ python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号
 
 获准的 `local` 个人导出账号可用 `GET /api/v1/recordings` 获取目录，然后向 `POST /api/v1/recordings/{recording_id}/assets` 发送无正文请求。拿到响应中的 `asset_id` 后，用既有任务接口生成带水印成品。暂存独立使用 150 秒客户端预算可覆盖默认探测和转封装预算并给文件复制留出时间。暂存超时可手动重试，已经成功返回素材编号时，重试任务提交应复用该素材编号和原幂等键。查档时仅对目录来源的成品返回 `recording_source`。
 
+### 管理历史录像调阅授权
+
+在后端主机上使用录像编号和个人账号编号管理调阅授权。调阅授权与导出授权分别设置。
+
+```powershell
+python -m vwt_api.recording_cli grant-playback $vwtRecording.recording_id '<个人账号编号>'
+python -m vwt_api.recording_cli revoke-playback $vwtRecording.recording_id '<个人账号编号>'
+```
+
+调阅会话要求账号已启用。撤权会使已有会话失效，重新授权后需创建新会话。调阅授权发生变更时，`data_dir/assets.sqlite3` 的 `playback_access_events` 表在同一事务内记录 UTC 时间、本机操作系统用户名、操作、录像编号和目标账号编号。重复授予或撤销同一授权只返回当前结果。当前命令用于管理授权，浏览器播放入口仍待接入。
+
+获准调阅的个人账号可以向 `POST /api/v1/recordings/{recording_id}/playback-sessions` 发送无正文请求，同步创建会话并将准备任务排队。每次申请创建新会话，客户端不应自动重试。用返回的 `session_id` 请求 `GET /api/v1/playback-sessions/{session_id}` 查看准备状态，查询时重新校验会话归属、授权和有效期。
+
+用 `GET /api/v1/playback-recordings` 获取当前个人账号可调阅的录像。结果字段与导出目录一致，按起始时间倒序排列，同一时间按录像编号升序排列。没有调阅授权时返回空列表。申请会话时会重新检查所选录像的授权。
+
+状态变为 `succeeded` 后，带个人 Bearer 凭证请求 `GET /api/v1/playback-sessions/{session_id}/media`。每次读取复核调阅权限并记录 `playback_media_requested` 审计。普通请求返回 MP4，单段 `Range` 返回 `206`，范围无效返回 `416`。会话过期或撤权后的新请求会被拒绝。客户端已经收到的视频字节仍可在本机缓冲中保留。浏览器接入时通过请求头传凭证，URL 中只放会话编号。
+
+调查员用原有 `GET /api/v1/traces/{trace_id}` 查询导出或调阅水印。调阅登记带有 `record_type: playback`，含申请账号、会话编号、会话创建时间、水印签发时间、播放副本就绪时间和录像来源。撤权、会话到期或清理副本后仍可查档。要核对媒体请求时间，可按会话编号查 `playback_media_requested` 审计。
+
 ## 使用个人凭证访问 HTTP
 
 在与 API 相同的数据目录创建账号并签发凭证，然后修改实际使用的 `config.yml`：
@@ -311,7 +331,7 @@ python -m vwt_api.cleanup
 python -m vwt_api.cleanup --apply
 ```
 
-清理范围是 `data_dir` 下已登记且过期的素材和成品。排队中或正在处理的任务引用的素材会保留。命令输出文件名单，`failed` 列出无法处理的文件，可在占用解除后重试。任务、查档和审计记录继续保存在 SQLite 中。
+清理范围包括 `data_dir` 下已登记且过期的素材和导出成品，以及会话到期的播放副本。排队中或正在处理的导出、提取任务引用的素材会保留。命令输出文件名单，`playback` 列出按调阅任务编号匹配的到期 MP4，`failed` 列出无法处理的文件，可在占用解除后重试。任务、查档和审计记录继续保存在 SQLite 中。
 
 ## 日志和审计设计
 

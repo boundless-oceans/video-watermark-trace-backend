@@ -13,7 +13,7 @@ from typing import Literal
 
 from .config import load_settings
 
-MediaKind = Literal["assets", "artifacts"]
+MediaKind = Literal["assets", "artifacts", "playback"]
 
 
 def expired_files(db: sqlite3.Connection, now: datetime) -> Iterator[tuple[MediaKind, str]]:
@@ -31,11 +31,21 @@ def expired_files(db: sqlite3.Connection, now: datetime) -> Iterator[tuple[Media
             if datetime.fromisoformat(expires_at.replace("Z", "+00:00")) <= now:
                 yield "artifacts", f"{job_id}.mp4"
 
+    if {"playback_jobs", "playback_sessions"} <= tables:
+        # Include files renamed by an interrupted worker before its registration committed.
+        for job_id, expires_at in db.execute(
+            """SELECT j.job_id, s.expires_at FROM playback_jobs AS j
+               JOIN playback_sessions AS s ON s.session_id = j.session_id
+               ORDER BY j.job_id"""
+        ):
+            if datetime.fromisoformat(expires_at) <= now:
+                yield "playback", f"{job_id}.mp4"
+
 
 def clean_expired_media(data_dir: Path, *, apply: bool) -> dict[str, str | list[str]]:
     data_dir = data_dir.resolve()
     database = data_dir / "assets.sqlite3"
-    files: dict[MediaKind, list[str]] = {"assets": [], "artifacts": []}
+    files: dict[MediaKind, list[str]] = {"assets": [], "artifacts": [], "playback": []}
     failed: list[str] = []
     if database.is_file():
         # Open the existing database without creating or migrating it during maintenance.

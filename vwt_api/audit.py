@@ -9,7 +9,7 @@ from vwt_watermark.payload import TRACE_BYTES
 
 from .storage import open_database
 
-AccessEvent = Literal["artifact_download_requested", "trace_lookup"]
+AccessEvent = Literal["artifact_download_requested", "trace_lookup", "playback_media_requested"]
 
 
 def initialize_audit(data_dir: Path) -> None:
@@ -46,7 +46,7 @@ def record_access(
         outcome = "failed"
 
     # Keep generated identifiers for correlation. Ignore arbitrary strings from the request path.
-    length = 32 if event_type == "artifact_download_requested" else 2 * TRACE_BYTES
+    length = 2 * TRACE_BYTES if event_type == "trace_lookup" else 32
     safe_id = resource_id if re.fullmatch(rf"[0-9a-f]{{{length}}}", resource_id) else None
 
     with open_database(data_dir) as db, db:

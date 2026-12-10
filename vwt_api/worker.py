@@ -11,13 +11,17 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
 
 from vwt_watermark.result import ExtractResult
 from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
+from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
+from .assets import prepare_media
 from .config import Settings, load_settings
+from .errors import ApiError
 from .exports import export_path
 from .jobs import (
     ClaimedJob,
@@ -28,6 +32,12 @@ from .jobs import (
     initialize_jobs,
     requeue_interrupted_jobs,
 )
+from .playback import PlaybackUnavailable, get_playback_session
+from .playback_jobs import (
+    ClaimedPlaybackJob, claim_playback_job, fail_playback_job, finish_playback_job, playback_path,
+    requeue_playback_jobs,
+)
+from .recordings import RecordingUnavailable, initialize_recordings, open_playback_recording
 
 
 @contextmanager
@@ -94,6 +104,37 @@ def prepare_export(
             output.unlink(missing_ok=True)
 
 
+@contextmanager
+def prepare_playback_copy(
+    session_id: str, account_id: str, trace_id: str, settings: Settings, engine: WatermarkEngine,
+    *, ffmpeg: str, ffprobe: str,
+) -> Iterator[Path]:
+    """Yield a verified private MP4 for use within a playback worker step."""
+    payload = bytes.fromhex(trace_id)
+    if len(payload) != TRACE_BYTES or payload.hex() != trace_id:
+        raise ValueError("Invalid playback trace ID.")
+    root = settings.recordings_root
+    if root is None:
+        raise PlaybackUnavailable("Recording directory unavailable.")
+    working = settings.data_dir / "playback"
+    working.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=working) as directory:
+        staging = Path(directory)
+        source = open_playback_recording(settings.data_dir, root, session_id, account_id)
+        media = prepare_media(source, staging, settings)
+        output = staging / "marked.mp4"
+        engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                     visible_text=f"{settings.visible_watermark_text} | {trace_id}",
+                     probe_timeout_seconds=settings.probe_timeout_seconds)
+        verified, method = verify_export_watermark(output, engine, trace_id, settings, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        log_event("playback_watermark_readback", session_id=session_id, method=method,
+                  outcome="verified" if verified else "rejected")
+        if not verified:
+            raise RuntimeError("Playback watermark verification failed.")
+        get_playback_session(settings.data_dir, session_id, account_id)
+        yield output
+
+
 def verify_export_watermark(
     output: Path, engine: WatermarkEngine, trace_id: str, settings: Settings,
     *, ffmpeg: str, ffprobe: str,
@@ -124,6 +165,41 @@ def verify_export_watermark(
     return any(match["trace_id"] == trace_id for match in full["matches"]), method
 
 
+def process_playback_job(
+    job: ClaimedPlaybackJob, settings: Settings, engine: WatermarkEngine, *, ffmpeg: str, ffprobe: str,
+) -> None:
+    data_dir = settings.data_dir
+    start = perf_counter()
+    error_code = None
+    published = False
+    try:
+        playback_path(data_dir, job.job_id).unlink(missing_ok=True)
+        for attempt in range(2):
+            try:
+                with prepare_playback_copy(job.session_id, job.account_id, job.trace_id, settings, engine,
+                                           ffmpeg=ffmpeg, ffprobe=ffprobe) as verified:
+                    finish_playback_job(data_dir, job, verified)
+                    published = True
+                break
+            except CpuRetryRequired as error:
+                if attempt:
+                    raise
+                log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
+                          error_type=type(error.__cause__ or error).__name__)
+    except (PlaybackUnavailable, RecordingUnavailable):
+        error_code = "playback_unavailable"
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, ApiError):
+        if published:
+            log_event("playback_cleanup_failed", level="WARNING", job_id=job.job_id)
+        else:
+            error_code = "processing_failed"
+    if error_code is not None:
+        fail_playback_job(data_dir, job, error_code)
+    log_event("job_finished", level="ERROR" if error_code else "INFO", job_id=job.job_id,
+              type="playback", status="failed" if error_code else "succeeded", error_code=error_code,
+              watermark_profile=engine.profile_id, duration_ms=round((perf_counter() - start) * 1000))
+
+
 def run_worker(settings: Settings, *, once: bool) -> None:
     if settings.videoseal_model is None:
         raise ValueError("Set videoseal_model in config.yml or set VWT_VIDEOSEAL_MODEL.")
@@ -137,22 +213,36 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                                               ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         engines: dict[str, WatermarkEngine] = {default_engine.profile_id: default_engine}
         initialize_jobs(settings.data_dir)
+        initialize_recordings(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
+        recovered_playback = requeue_playback_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
+                  recovered_playback_jobs=recovered_playback,
                   configured_embed_profile=settings.embed_watermark_profile,
                   embedding_device=default_engine.embedding_device,
                   supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
                                                         EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id)),
                   ffmpeg_threads=settings.ffmpeg_threads,
                   ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
+        prefer_playback = False
         while True:
-            job = claim_job(settings.data_dir)
+            playback = claim_playback_job(settings.data_dir) if prefer_playback else None
+            job = claim_job(settings.data_dir) if playback is None else None
+            if job is None and playback is None and not prefer_playback:
+                playback = claim_playback_job(settings.data_dir)
+            if playback is not None:
+                process_playback_job(playback, settings, default_engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                if once:
+                    return
+                prefer_playback = False
+                continue
             if job is None:
                 if once:
                     return
                 sleep(0.5)
                 continue
 
+            prefer_playback = True
             start = perf_counter()
             log_event("job_started", job_id=job.job_id, type=job.type, status="running",
                       watermark_profile=job.watermark_profile)

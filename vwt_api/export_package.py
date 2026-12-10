@@ -74,31 +74,38 @@ def _decrypt(source: Path, password: bytes, destination: BinaryIO | None, server
     if not source.is_file():
         raise PackageError("The package must be a local file.")
     with source.open("rb") as package:
-        header = package.read(HEADER.size)
-        if len(header) != HEADER.size:
-            raise PackageError("Incomplete package header.")
-        magic, salt, prefix, size = HEADER.unpack(header)
-        expected_magic = MAGIC if server_key is None else SERVER_MAGIC
-        if magic == SERVER_MAGIC and server_key is None:
-            raise PackageError("This package requires server-managed access.")
-        if magic != expected_magic or not size:
-            raise PackageError("Unrecognized package header or version.")
-        records = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
-        if os.fstat(package.fileno()).st_size != HEADER.size + size + records * TAG_BYTES:
-            raise PackageError("Package length does not match its header.")
-        cipher = _cipher(password, salt, server_key)
-        for length, nonce in _records(size, prefix):
-            encrypted = package.read(length + TAG_BYTES)
-            if len(encrypted) != length + TAG_BYTES:
-                raise PackageError("Incomplete package data.")
-            try:
-                plaintext = cipher.decrypt(nonce, encrypted, header)
-            except InvalidTag:
-                raise PackageError("Incorrect password or modified package.") from None
-            if destination is not None:
-                destination.write(plaintext)
-        if package.read(1):
-            raise PackageError("Unexpected trailing package data.")
+        decrypt_package_stream(package, password, destination, server_key=server_key)
+
+
+def decrypt_package_stream(
+    package: BinaryIO, password: bytes, destination: BinaryIO | None, *, server_key: bytes | None = None,
+) -> None:
+    """Decrypt an open package file into private staging. Publish only after this returns."""
+    header = package.read(HEADER.size)
+    if len(header) != HEADER.size:
+        raise PackageError("Incomplete package header.")
+    magic, salt, prefix, size = HEADER.unpack(header)
+    expected_magic = MAGIC if server_key is None else SERVER_MAGIC
+    if magic == SERVER_MAGIC and server_key is None:
+        raise PackageError("This package requires server-managed access.")
+    if magic != expected_magic or not size:
+        raise PackageError("Unrecognized package header or version.")
+    records = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+    if os.fstat(package.fileno()).st_size != HEADER.size + size + records * TAG_BYTES:
+        raise PackageError("Package length does not match its header.")
+    cipher = _cipher(password, salt, server_key)
+    for length, nonce in _records(size, prefix):
+        encrypted = package.read(length + TAG_BYTES)
+        if len(encrypted) != length + TAG_BYTES:
+            raise PackageError("Incomplete package data.")
+        try:
+            plaintext = cipher.decrypt(nonce, encrypted, header)
+        except InvalidTag:
+            raise PackageError("Incorrect password or modified package.") from None
+        if destination is not None:
+            destination.write(plaintext)
+    if package.read(1):
+        raise PackageError("Unexpected trailing package data.")
 
 
 def verify(source: Path, password: bytes, *, server_key: bytes | None = None) -> None:

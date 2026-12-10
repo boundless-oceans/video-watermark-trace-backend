@@ -334,6 +334,91 @@ class PackageIssuanceTests(TestCase):
             export_package.verify(path, options["password"])
         export_package.verify(path, options["password"], server_key=options["server_key"])
 
+    def prepare_viewable_package(self, *, online=True):
+        pending = self.register()
+        receiver = accounts.create_account(self.data, "接收人", ["investigator"], actor="test")
+        options = {"package_id": pending.package_id, "now": self.now}
+        package_issuance.bind_package_viewer(self.data, owner="owner", viewer=receiver.account_id, **options)
+        password, key = b"package password", b"k" * 32
+        package_issuance.seal_package(self.data, owner="owner", password=password,
+                                      server_key=key if online else None, **options)
+        return dict(options, viewer=receiver.account_id, password=password, server_key=key)
+
+    def test_online_view_returns_verified_video_and_closes_temporary_stream(self):
+        options = self.prepare_viewable_package()
+        with package_issuance.open_package_for_view(self.data, **options) as (video, size):
+            self.assertEqual(size, self.source.stat().st_size)
+            self.assertEqual(video.read(), self.source.read_bytes())
+        self.assertTrue(video.closed)
+        self.assertEqual(len(list((self.data / "packages").iterdir())), 1)
+        for overrides in ({"password": b"wrong"}, {"server_key": b"x" * 32}, {"server_key": None}):
+            with self.subTest(overrides=overrides), self.assertRaises(export_package.PackageError):
+                with package_issuance.open_package_for_view(self.data, **(options | overrides)):
+                    self.fail("Invalid credentials must not release any plaintext")
+
+    def test_online_view_with_damaged_final_block_releases_no_plaintext(self):
+        self.source.write_bytes(b"a" * (export_package.CHUNK_BYTES + 1))
+        options = self.prepare_viewable_package()
+        (package,) = (self.data / "packages").iterdir()
+        with package.open("r+b") as encrypted:
+            encrypted.seek(-1, 2)
+            last = encrypted.read(1)[0]
+            encrypted.seek(-1, 2)
+            encrypted.write(bytes([last ^ 1]))
+        before = set(self.data.iterdir())
+        with self.assertRaises(export_package.PackageError):
+            with package_issuance.open_package_for_view(self.data, **options):
+                self.fail("An intact first block must not be released from a damaged package")
+        self.assertEqual(set(self.data.iterdir()), before)
+
+    def test_online_view_rejects_ineligible_requests_before_decryption(self):
+        options = self.prepare_viewable_package()
+        other = accounts.create_account(self.data, "其他账号", ["investigator"], actor="test")
+
+        def assert_denied(**overrides):
+            with self.assertRaises(ApiError) as error:
+                with package_issuance.open_package_for_view(self.data, **(options | overrides)):
+                    self.fail("An ineligible request must not receive a stream")
+            self.assertEqual((error.exception.status, error.exception.code), (404, "package_not_found"))
+
+        with patch.object(export_package, "_cipher") as cipher:
+            assert_denied(viewer=other.account_id)
+            assert_denied(now=self.expiry)
+            accounts.set_account_enabled(self.data, options["viewer"], False, actor="test")
+            assert_denied()
+            accounts.set_account_enabled(self.data, options["viewer"], True, actor="test")
+            package_issuance.revoke_package(self.data, owner="owner", package_id=options["package_id"], now=self.now)
+            assert_denied()
+            cipher.assert_not_called()
+
+    def test_online_view_does_not_use_the_offline_package_format(self):
+        options = self.prepare_viewable_package(online=False)
+        with patch.object(export_package, "_cipher") as cipher, self.assertRaises(ApiError):
+            with package_issuance.open_package_for_view(self.data, **options):
+                self.fail("An offline package must not enter the online decryption path")
+        cipher.assert_not_called()
+
+    def test_online_view_rechecks_eligibility_before_releasing_plaintext(self):
+        options = self.prepare_viewable_package()
+        options.pop("now")
+        with patch.object(package_issuance, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [self.now, self.expiry]
+            with self.assertRaises(ApiError):
+                with package_issuance.open_package_for_view(self.data, **options):
+                    self.fail("A package that expires during decryption must not release plaintext")
+        cipher = export_package._cipher
+
+        def revoke_during_decryption(*args):
+            package_issuance.revoke_package(self.data, owner="owner", package_id=options["package_id"], now=self.now)
+            return cipher(*args)
+
+        with patch.object(export_package, "_cipher", side_effect=revoke_during_decryption) as derive:
+            with self.assertRaises(ApiError):
+                with package_issuance.open_package_for_view(self.data, **dict(options, now=self.now)):
+                    self.fail("A package revoked during decryption must not release plaintext")
+            derive.assert_called_once()
+        self.assertEqual(len(list((self.data / "packages").iterdir())), 1)
+
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()
         ready = package_issuance.seal_package(self.data, owner="owner", package_id=issue.package_id,

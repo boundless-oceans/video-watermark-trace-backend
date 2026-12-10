@@ -4,10 +4,12 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -168,11 +170,15 @@ def check_package_view(
     data_dir: Path, *, viewer: str, package_id: str, now: datetime | None = None,
 ) -> str:
     """Return the package deadline for its eligible viewer. Authentication is a caller responsibility."""
+    return _require_viewable_package(data_dir, viewer, package_id, now)["expires_at"]
+
+
+def _require_viewable_package(data_dir: Path, viewer: str, package_id: str, now: datetime | None) -> sqlite3.Row:
     if now is not None and now.utcoffset() is None:
         raise ValueError("Package times must include a time zone.")
     with open_database(data_dir) as db:
         row = db.execute(
-            """SELECT p.expires_at FROM package_issues AS p
+            """SELECT p.filename, p.expires_at, p.package_format FROM package_issues AS p
                JOIN local_accounts AS a ON a.account_id = p.viewer_account_id AND a.enabled = 1
                WHERE p.package_id = ? AND a.account_id = ? AND p.ready_at IS NOT NULL
                  AND p.revoked_at IS NULL""",
@@ -181,7 +187,7 @@ def check_package_view(
     current = datetime.now(timezone.utc) if now is None else now
     if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
         raise ApiError(404, "package_not_found", "找不到可查看的外发包。")
-    return row["expires_at"]
+    return row
 
 
 def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
@@ -249,7 +255,10 @@ def open_package(
     unavailable = ApiError(404, "package_not_found", "找不到可读取的外发包。")
     if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
         raise unavailable
-    filename = row["filename"]
+    return _open_package_file(data_dir, row["filename"], unavailable)
+
+
+def _open_package_file(data_dir: Path, filename: str | None, unavailable: ApiError) -> tuple[BinaryIO, int]:
     if not filename or not PACKAGE_FILENAME.fullmatch(filename):
         raise unavailable
     path = data_dir / "packages" / filename
@@ -270,3 +279,30 @@ def open_package(
         stream.close()
         raise
     return stream, info.st_size
+
+
+@contextmanager
+def open_package_for_view(
+    data_dir: Path, *, viewer: str, package_id: str, password: bytes, server_key: bytes,
+    now: datetime | None = None,
+) -> Iterator[tuple[BinaryIO, int]]:
+    """Yield the verified video and its length for an authenticated receiver until context exit."""
+    data_dir = data_dir.resolve()
+    row = _require_viewable_package(data_dir, viewer, package_id, now)
+    unavailable = ApiError(404, "package_not_found", "找不到可查看的外发包。")
+    if row["package_format"] != "server-v2":
+        raise unavailable
+
+    from .export_package import PackageError, decrypt_package_stream
+
+    if server_key is None:
+        raise PackageError("The server key is required for online viewing.")
+
+    with TemporaryFile(dir=data_dir) as video:
+        package, _ = _open_package_file(data_dir, row["filename"], unavailable)
+        with package:
+            decrypt_package_stream(package, password, video, server_key=server_key)
+        size = video.tell()
+        video.seek(0)
+        _require_viewable_package(data_dir, viewer, package_id, now)
+        yield video, size

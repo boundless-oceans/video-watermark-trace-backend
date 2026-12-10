@@ -267,8 +267,16 @@ class PlaybackTests(unittest.TestCase):
                     patch("vwt_api.worker.shutil.which", return_value="media-tool"),
                     patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
                     patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+                    patch("vwt_api.worker.log_event") as log,
                 ):
                     run_worker(settings, once=True)
+                lifecycle = [call for call in log.call_args_list if call.args[0] in ("job_started", "job_finished")]
+                self.assertEqual([call.args[0] for call in lifecycle], ["job_started", "job_finished"])
+                for call in lifecycle:
+                    self.assertEqual(call.kwargs["job_id"], queued.job_id)
+                    self.assertEqual(call.kwargs["session_id"], session.session_id)
+                self.assertEqual(lifecycle[0].kwargs["status"], "running")
+                self.assertEqual(lifecycle[1].kwargs["status"], "failed" if revoke else "succeeded")
                 with open_database(self.data) as db:
                     status = db.execute("SELECT status, error_code FROM playback_jobs WHERE job_id = ?",
                                         (queued.job_id,)).fetchone()

@@ -170,6 +170,8 @@ def process_playback_job(
 ) -> None:
     data_dir = settings.data_dir
     start = perf_counter()
+    log_event("job_started", job_id=job.job_id, session_id=job.session_id, type="playback",
+              status="running", watermark_profile=engine.profile_id)
     error_code = None
     published = False
     try:
@@ -184,19 +186,21 @@ def process_playback_job(
             except CpuRetryRequired as error:
                 if attempt:
                     raise
-                log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
+                log_event("cuda_fallback", level="WARNING", job_id=job.job_id, session_id=job.session_id,
+                          reason="embedding_failed",
                           error_type=type(error.__cause__ or error).__name__)
     except (PlaybackUnavailable, RecordingUnavailable):
         error_code = "playback_unavailable"
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, ApiError):
         if published:
-            log_event("playback_cleanup_failed", level="WARNING", job_id=job.job_id)
+            log_event("playback_cleanup_failed", level="WARNING", job_id=job.job_id, session_id=job.session_id)
         else:
             error_code = "processing_failed"
     if error_code is not None:
         fail_playback_job(data_dir, job, error_code)
     log_event("job_finished", level="ERROR" if error_code else "INFO", job_id=job.job_id,
-              type="playback", status="failed" if error_code else "succeeded", error_code=error_code,
+              session_id=job.session_id, type="playback", status="failed" if error_code else "succeeded",
+              error_code=error_code,
               watermark_profile=engine.profile_id, duration_ms=round((perf_counter() - start) * 1000))
 
 

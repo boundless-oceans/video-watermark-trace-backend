@@ -16,7 +16,10 @@ from tempfile import TemporaryDirectory
 from .accounts import authenticate_token
 from .config import load_settings
 from .errors import ApiError
-from .package_issuance import initialize_package_issues, open_package, register_package_issue, revoke_package, seal_package
+from .package_issuance import (
+    bind_package_viewer, check_package_view, initialize_package_issues, open_package,
+    register_package_issue, revoke_package, seal_package,
+)
 from .storage import publish_new_file
 
 
@@ -40,6 +43,11 @@ def _parser() -> argparse.ArgumentParser:
     copy.add_argument("output", type=Path)
     revoke = commands.add_parser("revoke", help="撤销外发登记，停止封包和取包")
     revoke.add_argument("package_id")
+    bind = commands.add_parser("bind-viewer", help="绑定有权查看外发包的个人账号")
+    bind.add_argument("package_id")
+    bind.add_argument("account_id")
+    check = commands.add_parser("check-view", help="核对当前个人账号的查看资格")
+    check.add_argument("package_id")
     return parser
 
 
@@ -80,6 +88,14 @@ def main(argv: list[str] | None = None) -> int:
         if settings.auth_mode != "local" or not (data_dir / "assets.sqlite3").is_file():
             raise ApiError(403, "local_account_required", "请使用已初始化个人账号的 local 配置。")
         token = _prompt("个人凭证: ")
+        if args.command == "check-view":
+            account = authenticate_token(data_dir, token)
+            if account is None:
+                raise ApiError(403, "package_forbidden", "个人凭证无效。")
+            initialize_package_issues(data_dir)
+            expires_at = check_package_view(data_dir, viewer=account.account_id, package_id=args.package_id)
+            print(json.dumps({"package_id": args.package_id, "eligible": True, "expires_at": expires_at}))
+            return 0
         owner = _require_exporter(data_dir, token)
         initialize_package_issues(data_dir)
         if args.command == "copy":
@@ -92,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
                                            recipient=args.recipient, purpose=args.purpose, expires_at=expires_at)
         elif args.command == "revoke":
             issue = revoke_package(data_dir, owner=owner, package_id=args.package_id)
+        elif args.command == "bind-viewer":
+            issue = bind_package_viewer(data_dir, owner=owner, package_id=args.package_id, viewer=args.account_id)
         else:
             password = _prompt("封包密码: ")
             if password != _prompt("确认封包密码: "):

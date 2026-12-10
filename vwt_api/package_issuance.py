@@ -15,7 +15,7 @@ from .errors import ApiError
 from .exports import export_path, require_available_export
 from .storage import open_database
 
-PACKAGE_FILENAME = re.compile(r"[0-9a-f]{32}.vwtpkg")
+PACKAGE_FILENAME = re.compile(r"[0-9a-f]{32}[.]vwtpkg")
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,7 @@ class PackageIssue:
     ready_at: str | None = None
     filename: str | None = None
     revoked_at: str | None = None
+    viewer_account_id: str | None = None
 
 
 def initialize_package_issues(data_dir: Path) -> None:
@@ -48,13 +49,16 @@ def initialize_package_issues(data_dir: Path) -> None:
                 expires_at TEXT NOT NULL,
                 ready_at TEXT,
                 filename TEXT,
-                revoked_at TEXT
+                revoked_at TEXT,
+                viewer_account_id TEXT REFERENCES local_accounts(account_id)
             )
         """)
         columns = {column["name"] for column in db.execute("PRAGMA table_info(package_issues)")}
         for name in ("ready_at", "filename", "revoked_at"):
             if name not in columns:
                 db.execute(f"ALTER TABLE package_issues ADD COLUMN {name} TEXT")
+        if "viewer_account_id" not in columns:
+            db.execute("ALTER TABLE package_issues ADD COLUMN viewer_account_id TEXT REFERENCES local_accounts(account_id)")
 
 
 def register_package_issue(
@@ -125,12 +129,58 @@ def revoke_package(
         return replace(issue, revoked_at=revoked_at)
 
 
-def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
+def _require_live_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
     issue = _require_owned_issue(db, owner, package_id)
     if issue.revoked_at is not None:
         raise ApiError(409, "package_revoked", "外发登记已撤销。")
     if datetime.fromisoformat(issue.expires_at) <= now:
         raise ApiError(409, "package_expired", "外发登记已到期。")
+    return issue
+
+
+def bind_package_viewer(
+    data_dir: Path, *, owner: str, package_id: str, viewer: str, now: datetime | None = None,
+) -> PackageIssue:
+    """Assign one enabled personal account to the distribution."""
+    if now is not None and now.utcoffset() is None:
+        raise ValueError("Package times must include a time zone.")
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        current = datetime.now(timezone.utc) if now is None else now
+        issue = _require_live_issue(db, owner, package_id, current)
+        account = db.execute("SELECT 1 FROM local_accounts WHERE account_id = ? AND enabled = 1", (viewer,)).fetchone()
+        if account is None:
+            raise ApiError(404, "viewer_not_found", "找不到可绑定的个人账号。")
+        if issue.viewer_account_id == viewer:
+            return issue
+        if issue.viewer_account_id is not None:
+            raise ApiError(409, "viewer_already_bound", "外发包已绑定接收账号。")
+        db.execute("UPDATE package_issues SET viewer_account_id = ? WHERE package_id = ?", (viewer, package_id))
+        return replace(issue, viewer_account_id=viewer)
+
+
+def check_package_view(
+    data_dir: Path, *, viewer: str, package_id: str, now: datetime | None = None,
+) -> str:
+    """Return the package deadline for its eligible viewer. Authentication is a caller responsibility."""
+    if now is not None and now.utcoffset() is None:
+        raise ValueError("Package times must include a time zone.")
+    with open_database(data_dir) as db:
+        row = db.execute(
+            """SELECT p.expires_at FROM package_issues AS p
+               JOIN local_accounts AS a ON a.account_id = p.viewer_account_id AND a.enabled = 1
+               WHERE p.package_id = ? AND a.account_id = ? AND p.ready_at IS NOT NULL
+                 AND p.revoked_at IS NULL""",
+            (package_id, viewer),
+        ).fetchone()
+    current = datetime.now(timezone.utc) if now is None else now
+    if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
+        raise ApiError(404, "package_not_found", "找不到可查看的外发包。")
+    return row["expires_at"]
+
+
+def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, now: datetime) -> PackageIssue:
+    issue = _require_live_issue(db, owner, package_id, now)
     if issue.ready_at is not None:
         raise ApiError(409, "package_already_ready", "外发包已就绪，不能重新封装。")
     return issue

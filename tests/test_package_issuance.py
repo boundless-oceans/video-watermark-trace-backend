@@ -64,6 +64,17 @@ class PackageIssuanceTests(TestCase):
         self.assertNotIn(credential.token, stdout.getvalue() + stderr.getvalue())
         self.assertNotIn("filename", json.loads(stdout.getvalue()))
 
+        receiver = accounts.create_account(self.data, "Recipient", ["investigator"], actor="test")
+        viewer_token = accounts.issue_token(self.data, receiver.account_id, ttl_hours=1, actor="test").token
+        viewing = StringIO()
+        with patch.object(package_cli, "load_settings", return_value=settings), redirect_stdout(viewing), redirect_stderr(stderr):
+            with patch.object(package_cli.getpass, "getpass", return_value=credential.token):
+                self.assertEqual(package_cli.main(["bind-viewer", pending["package_id"], receiver.account_id]), 0)
+                self.assertEqual(package_cli.main(["check-view", pending["package_id"]]), 1)
+            with patch.object(package_cli.getpass, "getpass", return_value=viewer_token):
+                self.assertEqual(package_cli.main(["check-view", pending["package_id"]]), 0)
+        self.assertTrue(json.loads(viewing.getvalue().splitlines()[-1])["eligible"])
+
         destination = self.data / "delivery.vwtpkg"
         restored = self.data / "restored.mp4"
         args = ["copy", pending["package_id"], str(destination)]
@@ -272,6 +283,37 @@ class PackageIssuanceTests(TestCase):
         self.assertIsNone(later.ready_at)
         self.assertEqual(later.revoked_at, self.now.isoformat())
         self.assertEqual(package_issuance.find_package_issue(self.data, pending.trace_id), later)
+
+    def test_viewing_requires_the_bound_enabled_account_and_a_live_ready_package(self):
+        pending = self.register()
+        receiver = accounts.create_account(self.data, "接收人", ["investigator"], actor="test")
+        other = accounts.create_account(self.data, "其他账号", ["investigator"], actor="test")
+        options = {"package_id": pending.package_id, "now": self.now}
+        with self.assertRaises(ApiError):
+            package_issuance.bind_package_viewer(self.data, owner="another", viewer=receiver.account_id, **options)
+        bound = package_issuance.bind_package_viewer(self.data, owner="owner", viewer=receiver.account_id, **options)
+        self.assertEqual(bound.viewer_account_id, receiver.account_id)
+        self.assertEqual(package_issuance.bind_package_viewer(self.data, owner="owner",
+                                                             viewer=receiver.account_id, **options), bound)
+        with self.assertRaises(ApiError):
+            package_issuance.bind_package_viewer(self.data, owner="owner", viewer=other.account_id, **options)
+        with self.assertRaises(ApiError):
+            package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options)
+        package_issuance.seal_package(self.data, owner="owner", password=b"test password", **options)
+        self.assertEqual(package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options),
+                         pending.expires_at)
+        with self.assertRaises(ApiError):
+            package_issuance.check_package_view(self.data, viewer=other.account_id, **options)
+        with self.assertRaises(ApiError):
+            package_issuance.check_package_view(self.data, viewer=receiver.account_id,
+                                                **(options | {"now": self.expiry}))
+        accounts.set_account_enabled(self.data, receiver.account_id, False, actor="test")
+        with self.assertRaises(ApiError):
+            package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options)
+        accounts.set_account_enabled(self.data, receiver.account_id, True, actor="test")
+        package_issuance.revoke_package(self.data, owner="owner", **options)
+        with self.assertRaises(ApiError):
+            package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options)
 
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()

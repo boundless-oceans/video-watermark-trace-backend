@@ -224,8 +224,8 @@ class PackageIssuanceTests(TestCase):
         barrier = Barrier(2, timeout=10)
         pack = export_package.pack
 
-        def synchronized_pack(*args):
-            pack(*args)
+        def synchronized_pack(*args, **kwargs):
+            pack(*args, **kwargs)
             barrier.wait()
 
         def seal(password):
@@ -269,8 +269,8 @@ class PackageIssuanceTests(TestCase):
         self.assertEqual(denied.exception.status, 404)
         original_pack = export_package.pack
 
-        def pack_then_revoke(*args):
-            original_pack(*args)
+        def pack_then_revoke(*args, **kwargs):
+            original_pack(*args, **kwargs)
             package_issuance.revoke_package(self.data, owner="owner", package_id=pending.package_id, now=self.now)
 
         with patch.object(export_package, "pack", side_effect=pack_then_revoke), self.assertRaises(ApiError) as revoked:
@@ -299,6 +299,7 @@ class PackageIssuanceTests(TestCase):
             package_issuance.bind_package_viewer(self.data, owner="owner", viewer=other.account_id, **options)
         with self.assertRaises(ApiError):
             package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options)
+
         package_issuance.seal_package(self.data, owner="owner", password=b"test password", **options)
         self.assertEqual(package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options),
                          pending.expires_at)
@@ -314,6 +315,24 @@ class PackageIssuanceTests(TestCase):
         package_issuance.revoke_package(self.data, owner="owner", **options)
         with self.assertRaises(ApiError):
             package_issuance.check_package_view(self.data, viewer=receiver.account_id, **options)
+
+    def test_server_managed_seal_requires_a_bound_viewer_and_records_format(self):
+        pending = self.register()
+        options = {"owner": "owner", "package_id": pending.package_id, "password": b"package password",
+                   "server_key": b"k" * 32, "now": self.now}
+        with self.assertRaises(ApiError) as unbound:
+            package_issuance.seal_package(self.data, **options)
+        self.assertEqual(unbound.exception.code, "package_viewer_required")
+        receiver = accounts.create_account(self.data, "接收人", ["investigator"], actor="test")
+        package_issuance.bind_package_viewer(self.data, owner="owner", package_id=pending.package_id,
+                                             viewer=receiver.account_id, now=self.now)
+        ready = package_issuance.seal_package(self.data, **options)
+        self.assertEqual(ready.package_format, "server-v2")
+        self.assertEqual(package_issuance.find_package_issue(self.data, pending.trace_id), ready)
+        path = self.data / "packages" / ready.filename
+        with self.assertRaises(export_package.PackageError):
+            export_package.verify(path, options["password"])
+        export_package.verify(path, options["password"], server_key=options["server_key"])
 
     def test_cleanup_removes_only_expired_registered_package_and_retains_trace(self):
         issue = self.register()

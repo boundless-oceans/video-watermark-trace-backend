@@ -21,6 +21,21 @@ class ExportPackageTests(TestCase):
     def pack(self):
         export_package.pack(self.source, self.package, self.password)
 
+    def test_server_managed_package_requires_password_and_server_secret(self):
+        key = b"k" * 32
+        export_package.pack(self.source, self.package, self.password, server_key=key)
+        for password, options in (
+            (self.password, {}),
+            (self.password, {"server_key": b"x" * 32}),
+            (b"wrong password", {"server_key": key}),
+        ):
+            with self.subTest(options=bool(options)), self.assertRaises(export_package.PackageError):
+                export_package.unpack(self.package, self.output, password, **options)
+            self.assertFalse(self.output.exists())
+        export_package.verify(self.package, self.password, server_key=key)
+        export_package.unpack(self.package, self.output, self.password, server_key=key)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
     def test_round_trip_preserves_bytes_and_randomizes_package(self):
         self.pack()
         other = self.root / "second.vwtpkg"

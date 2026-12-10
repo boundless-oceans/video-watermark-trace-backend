@@ -38,6 +38,8 @@ def _parser() -> argparse.ArgumentParser:
     register.add_argument("--expires-at", required=True, help="带时区的 ISO 8601 截止时间")
     seal = commands.add_parser("seal", help="根据外发登记生成密码加密包")
     seal.add_argument("package_id")
+    online = commands.add_parser("seal-online", help="用封包密码和服务端密钥生成外发包")
+    online.add_argument("package_id")
     copy = commands.add_parser("copy", help="将有效期内的加密包复制到新文件")
     copy.add_argument("package_id")
     copy.add_argument("output", type=Path)
@@ -111,12 +113,23 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "bind-viewer":
             issue = bind_package_viewer(data_dir, owner=owner, package_id=args.package_id, viewer=args.account_id)
         else:
+            server_key = None
+            if args.command == "seal-online":
+                configured = os.environ.get("VWT_PACKAGE_SERVER_KEY", "")
+                if len(configured) != 64:
+                    raise ApiError(503, "package_server_key_unavailable", "请配置 32 字节十六进制服务端密钥。")
+                try:
+                    server_key = bytes.fromhex(configured)
+                    if len(server_key) != 32:
+                        raise ValueError
+                except ValueError:
+                    raise ApiError(503, "package_server_key_unavailable", "服务端密钥格式无效。") from None
             password = _prompt("封包密码: ")
             if password != _prompt("确认封包密码: "):
                 raise ApiError(422, "password_mismatch", "两次输入的封包密码不一致。")
             owner = _require_exporter(data_dir, token)
             issue = seal_package(data_dir, owner=owner, package_id=args.package_id,
-                                 password=password.encode("utf-8"))
+                                 password=password.encode("utf-8"), server_key=server_key)
     except ApiError as error:
         print(f"vwt-package: {error}", file=sys.stderr)
         return 1

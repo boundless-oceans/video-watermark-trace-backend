@@ -32,6 +32,7 @@ class PackageIssue:
     filename: str | None = None
     revoked_at: str | None = None
     viewer_account_id: str | None = None
+    package_format: str | None = None
 
 
 def initialize_package_issues(data_dir: Path) -> None:
@@ -50,7 +51,8 @@ def initialize_package_issues(data_dir: Path) -> None:
                 ready_at TEXT,
                 filename TEXT,
                 revoked_at TEXT,
-                viewer_account_id TEXT REFERENCES local_accounts(account_id)
+                viewer_account_id TEXT REFERENCES local_accounts(account_id),
+                package_format TEXT
             )
         """)
         columns = {column["name"] for column in db.execute("PRAGMA table_info(package_issues)")}
@@ -59,6 +61,9 @@ def initialize_package_issues(data_dir: Path) -> None:
                 db.execute(f"ALTER TABLE package_issues ADD COLUMN {name} TEXT")
         if "viewer_account_id" not in columns:
             db.execute("ALTER TABLE package_issues ADD COLUMN viewer_account_id TEXT REFERENCES local_accounts(account_id)")
+        if "package_format" not in columns:
+            db.execute("ALTER TABLE package_issues ADD COLUMN package_format TEXT")
+            db.execute("UPDATE package_issues SET package_format = 'password-v1' WHERE ready_at IS NOT NULL")
 
 
 def register_package_issue(
@@ -188,6 +193,7 @@ def _require_pending_issue(db: sqlite3.Connection, owner: str, package_id: str, 
 
 def seal_package(
     data_dir: Path, *, owner: str, package_id: str, password: bytes, now: datetime | None = None,
+    server_key: bytes | None = None,
 ) -> PackageIssue:
     """Encrypt a registered export and publish it once. Owner comes from the authenticated caller."""
     from .export_package import pack, publish_new_file
@@ -198,6 +204,8 @@ def seal_package(
     with open_database(data_dir) as db, db:
         current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
         issue = _require_pending_issue(db, owner, package_id, current)
+        if server_key is not None and issue.viewer_account_id is None:
+            raise ApiError(409, "package_viewer_required", "请先绑定接收账号。")
         artifact = require_available_export(db, data_dir, owner, issue.artifact_id, now=current)
     source = export_path(data_dir, artifact["job_id"])
     if source.resolve(strict=True) != source:
@@ -210,17 +218,18 @@ def seal_package(
     # Encrypt outside the database writer lock. Only the final publisher updates the record.
     with TemporaryDirectory(prefix=".sealing-", dir=directory) as staging:
         staged = Path(staging) / "sealed.vwtpkg"
-        pack(source, staged, password)
+        pack(source, staged, password, server_key=server_key)
         with open_database(data_dir) as db, db:
             db.execute("BEGIN IMMEDIATE")
             current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
             issue = _require_pending_issue(db, owner, package_id, current)
             filename = f"{uuid4().hex}.vwtpkg"
             ready_at = current.isoformat()
-            db.execute("UPDATE package_issues SET ready_at = ?, filename = ? WHERE package_id = ?",
-                       (ready_at, filename, package_id))
+            package_format = "password-v1" if server_key is None else "server-v2"
+            db.execute("UPDATE package_issues SET ready_at = ?, filename = ?, package_format = ? WHERE package_id = ?",
+                       (ready_at, filename, package_format, package_id))
             publish_new_file(staged, directory / filename)
-        return replace(issue, ready_at=ready_at, filename=filename)
+        return replace(issue, ready_at=ready_at, filename=filename, package_format=package_format)
 
 
 def open_package(

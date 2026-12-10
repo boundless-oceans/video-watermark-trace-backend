@@ -363,7 +363,9 @@ python -m vwt_api.package_cli bind-viewer '<包编号>' '<接收账号编号>'
 python -m vwt_api.package_cli check-view '<包编号>'
 ```
 
-这是本机的查看资格检查。实际播放、在线授予密钥以及到期停止播放仍由后续查看器流程实现。
+如需准备依赖服务端授权的包，先绑定接收账号，再在后端主机配置环境变量 `VWT_PACKAGE_SERVER_KEY`，值为安全生成的 32 字节随机密钥，以 64 位十六进制字符表示。运行 `python -m vwt_api.package_cli seal-online '<包编号>'` 生成 `server-v2` 格式。该格式用封包密码和服务端密钥共同派生加密密钥。服务端密钥须独立保存，丢失后既有在线包无法解密。原 `seal` 命令仍生成 `password-v1`，已有包按原方式使用。 [Argon2id 的密钥派生参数](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#argon2id)
+
+本机资格检查只提供授权判断。在线包的服务端解密入口、实际播放和到期停止播放仍待接入。
 
 ## 到期文件清理
 

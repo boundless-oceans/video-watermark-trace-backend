@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from .storage import publish_new_file
 
 MAGIC = b"VWTPKG\x01\x00"
+SERVER_MAGIC = b"VWTPKG\x02\x00"
 HEADER = Struct(">8s16s4sQ")  # Version, Argon2id salt, nonce prefix, plaintext length.
 CHUNK_BYTES = 1024 * 1024
 TAG_BYTES = 16
@@ -27,10 +28,12 @@ class PackageError(ValueError):
     """The source or package cannot be processed."""
 
 
-def _cipher(password: bytes, salt: bytes) -> AESGCM:
+def _cipher(password: bytes, salt: bytes, server_key: bytes | None) -> AESGCM:
     if not password:
         raise PackageError("A nonempty package password is required.")
-    derive = Argon2id(salt=salt, length=32, iterations=3, lanes=4, memory_cost=64 * 1024)
+    if server_key is not None and len(server_key) != 32:
+        raise PackageError("The server key must be 32 bytes.")
+    derive = Argon2id(salt=salt, length=32, iterations=3, lanes=4, memory_cost=64 * 1024, secret=server_key)
     return AESGCM(derive.derive(password))
 
 
@@ -40,7 +43,7 @@ def _records(size: int, prefix: bytes) -> Iterator[tuple[int, bytes]]:
         yield min(CHUNK_BYTES, size - offset), nonce
 
 
-def pack(source: Path, output: Path, password: bytes) -> None:
+def pack(source: Path, output: Path, password: bytes, *, server_key: bytes | None = None) -> None:
     if not source.is_file() or source.suffix.lower() != ".mp4":
         raise PackageError("The input must be a local MP4 file.")
     if os.path.lexists(output):
@@ -50,8 +53,9 @@ def pack(source: Path, output: Path, password: bytes) -> None:
         if not 0 < size < 2**64:
             raise PackageError("The input must contain a nonempty MP4.")
         salt, prefix = os.urandom(16), os.urandom(4)
-        header = HEADER.pack(MAGIC, salt, prefix, size)
-        cipher = _cipher(password, salt)
+        magic = MAGIC if server_key is None else SERVER_MAGIC
+        header = HEADER.pack(magic, salt, prefix, size)
+        cipher = _cipher(password, salt, server_key)
         with TemporaryDirectory(prefix=".vwt-package-", dir=output.parent) as directory:
             staged = Path(directory) / "package"
             with staged.open("wb") as package:
@@ -66,7 +70,7 @@ def pack(source: Path, output: Path, password: bytes) -> None:
             publish_new_file(staged, output)
 
 
-def _decrypt(source: Path, password: bytes, destination: BinaryIO | None) -> None:
+def _decrypt(source: Path, password: bytes, destination: BinaryIO | None, server_key: bytes | None) -> None:
     if not source.is_file():
         raise PackageError("The package must be a local file.")
     with source.open("rb") as package:
@@ -74,12 +78,15 @@ def _decrypt(source: Path, password: bytes, destination: BinaryIO | None) -> Non
         if len(header) != HEADER.size:
             raise PackageError("Incomplete package header.")
         magic, salt, prefix, size = HEADER.unpack(header)
-        if magic != MAGIC or not size:
+        expected_magic = MAGIC if server_key is None else SERVER_MAGIC
+        if magic == SERVER_MAGIC and server_key is None:
+            raise PackageError("This package requires server-managed access.")
+        if magic != expected_magic or not size:
             raise PackageError("Unrecognized package header or version.")
         records = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
         if os.fstat(package.fileno()).st_size != HEADER.size + size + records * TAG_BYTES:
             raise PackageError("Package length does not match its header.")
-        cipher = _cipher(password, salt)
+        cipher = _cipher(password, salt, server_key)
         for length, nonce in _records(size, prefix):
             encrypted = package.read(length + TAG_BYTES)
             if len(encrypted) != length + TAG_BYTES:
@@ -94,17 +101,17 @@ def _decrypt(source: Path, password: bytes, destination: BinaryIO | None) -> Non
             raise PackageError("Unexpected trailing package data.")
 
 
-def verify(source: Path, password: bytes) -> None:
-    _decrypt(source, password, None)
+def verify(source: Path, password: bytes, *, server_key: bytes | None = None) -> None:
+    _decrypt(source, password, None, server_key)
 
 
-def unpack(source: Path, output: Path, password: bytes) -> None:
+def unpack(source: Path, output: Path, password: bytes, *, server_key: bytes | None = None) -> None:
     if os.path.lexists(output):
         raise FileExistsError(output)
     with TemporaryDirectory(prefix=".vwt-package-", dir=output.parent) as directory:
         staged = Path(directory) / "video"
         with staged.open("wb") as destination:
-            _decrypt(source, password, destination)
+            _decrypt(source, password, destination, server_key)
         publish_new_file(staged, output)
 
 

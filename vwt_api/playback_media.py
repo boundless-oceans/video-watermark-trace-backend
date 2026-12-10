@@ -10,7 +10,7 @@ from typing import BinaryIO
 from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from .package_issuance import check_package_view, open_package_for_view
+from .package_issuance import check_online_package_view, open_package_for_view
 
 
 class _MediaStream(StreamingResponse):
@@ -84,7 +84,7 @@ def package_playback_response(
     data_dir = data_dir.resolve()
 
     def check_access() -> None:
-        check_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
+        check_online_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
 
     with ExitStack() as staging:
         stream, size = staging.enter_context(open_package_for_view(

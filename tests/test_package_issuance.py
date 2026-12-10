@@ -399,8 +399,30 @@ class PackageIssuanceTests(TestCase):
             assert_denied()
             cipher.assert_not_called()
 
+    def test_online_playback_status_checks_current_eligibility(self):
+        options = self.prepare_viewable_package()
+        query = {key: options[key] for key in ("package_id", "viewer", "now")}
+        status = package_issuance.check_online_package_view
+        self.assertEqual(status(self.data, **query), self.expiry.isoformat())
+        for changes in ({"viewer": "owner"}, {"now": self.expiry}):
+            with self.assertRaises(ApiError) as denied:
+                status(self.data, **(query | changes))
+            self.assertEqual(denied.exception.code, "package_not_found")
+        accounts.set_account_enabled(self.data, query["viewer"], False, actor="test")
+        with self.assertRaises(ApiError):
+            status(self.data, **query)
+        accounts.set_account_enabled(self.data, query["viewer"], True, actor="test")
+        package_issuance.revoke_package(self.data, owner="owner", package_id=query["package_id"], now=self.now)
+        with self.assertRaises(ApiError):
+            status(self.data, **query)
+
     def test_online_view_does_not_use_the_offline_package_format(self):
         options = self.prepare_viewable_package(online=False)
+        query = {key: options[key] for key in ("package_id", "viewer", "now")}
+        self.assertEqual(package_issuance.check_package_view(self.data, **query), self.expiry.isoformat())
+        with self.assertRaises(ApiError) as denied:
+            package_issuance.check_online_package_view(self.data, **query)
+        self.assertEqual(denied.exception.code, "package_not_found")
         with patch.object(export_package, "_cipher") as cipher, self.assertRaises(ApiError):
             with package_issuance.open_package_for_view(self.data, **options):
                 self.fail("An offline package must not enter the online decryption path")

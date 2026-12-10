@@ -173,7 +173,16 @@ def check_package_view(
     return _require_viewable_package(data_dir, viewer, package_id, now)["expires_at"]
 
 
-def _require_viewable_package(data_dir: Path, viewer: str, package_id: str, now: datetime | None) -> sqlite3.Row:
+def check_online_package_view(
+    data_dir: Path, *, viewer: str, package_id: str, now: datetime | None = None,
+) -> str:
+    """Return the deadline if the authenticated receiver can still access this online package."""
+    return _require_viewable_package(data_dir, viewer, package_id, now, online_only=True)["expires_at"]
+
+
+def _require_viewable_package(
+    data_dir: Path, viewer: str, package_id: str, now: datetime | None, *, online_only: bool = False,
+) -> sqlite3.Row:
     if now is not None and now.utcoffset() is None:
         raise ValueError("Package times must include a time zone.")
     with open_database(data_dir) as db:
@@ -185,7 +194,8 @@ def _require_viewable_package(data_dir: Path, viewer: str, package_id: str, now:
             (package_id, viewer),
         ).fetchone()
     current = datetime.now(timezone.utc) if now is None else now
-    if row is None or datetime.fromisoformat(row["expires_at"]) <= current:
+    if (row is None or datetime.fromisoformat(row["expires_at"]) <= current
+            or (online_only and row["package_format"] != "server-v2")):
         raise ApiError(404, "package_not_found", "找不到可查看的外发包。")
     return row
 
@@ -288,10 +298,8 @@ def open_package_for_view(
 ) -> Iterator[tuple[BinaryIO, int]]:
     """Yield the verified video and its length for an authenticated receiver until context exit."""
     data_dir = data_dir.resolve()
-    row = _require_viewable_package(data_dir, viewer, package_id, now)
+    row = _require_viewable_package(data_dir, viewer, package_id, now, online_only=True)
     unavailable = ApiError(404, "package_not_found", "找不到可查看的外发包。")
-    if row["package_format"] != "server-v2":
-        raise unavailable
 
     from .export_package import PackageError, decrypt_package_stream
 
@@ -304,7 +312,7 @@ def open_package_for_view(
             decrypt_package_stream(package, password, video, server_key=server_key)
         size = video.tell()
         video.seek(0)
-        _require_viewable_package(data_dir, viewer, package_id, now)
+        check_online_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
         yield video, size
 
 
@@ -318,7 +326,7 @@ def stream_package_for_view(
 
     def authorized_chunks(video: BinaryIO) -> Iterator[bytes]:
         for chunk in iter(lambda: video.read(64 * 1024), b""):
-            check_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
+            check_online_package_view(data_dir, viewer=viewer, package_id=package_id, now=now)
             yield chunk
 
     with open_package_for_view(data_dir, viewer=viewer, package_id=package_id, password=password,

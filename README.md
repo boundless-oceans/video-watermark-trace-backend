@@ -330,6 +330,21 @@ Conda 配置安装 FFmpeg 及 `ffprobe`。已有 `vwt` 环境时可运行 `conda
 - `GET /api/v1/artifacts/{artifact_id}` 下载当前账号仍可用的成品，响应为 `video/mp4`。成品文件保存在 `data_dir/artifacts/`。
 - `GET /api/v1/traces/{trace_id}` 由具备 `trace:read` 权限的账号查询已登记记录。记录时间分别对应水印编号预留和成品就绪，实际写入外接设备或网络外发需要终端侧事件核对。
 
+## 受控外发包本机原型
+
+使用经过水印回读校验的测试成品，在后端仓库运行以下命令。命令在终端隐藏口令输入，封装时需确认两遍。
+
+```powershell
+python -m pip install "cryptography>=44"
+python -m vwt_api.export_package pack sample-marked.mp4 sample.vwtpkg
+python -m vwt_api.export_package verify sample.vwtpkg
+python -m vwt_api.export_package unpack sample.vwtpkg sample-restored.mp4
+```
+
+`pack` 分块加密 MP4 字节并写入包。它由操作者提供已核验的成品，可用独立水印工具复核水印。 `verify` 检查整个包和口令，通过时退出 0，不写视频文件。 `unpack` 只在全部分块通过验证后发布完整 MP4，目标须使用新文件名。解包期间会在目标目录为明文使用临时文件，正常失败会清理。异常断电或强制结束后，可检查目标目录下是否残留 `.vwt-package-*` 临时目录。
+
+本机原型用于非敏感测试素材。它验证密码、数据完整性和文件发布。发放登记、查看授权、到期和缓存清理属于后续的服务端与查看器流程。
+
 ## 到期文件清理
 
 在后端仓库使用同一套运行配置。默认命令预览待清理文件，`--apply` 在没有进行中的下载时运行。

@@ -173,6 +173,14 @@ python -m vwt_api.worker
 
 也可以在 `config.yml` 的 `videoseal_model` 指定已下载的模型。执行器在启动时加载模型，按排队顺序处理 `embed` 和 `extract`。`python -m vwt_api.worker --once` 处理至多一条待办任务后退出，适合本机检查。每个数据目录运行一个执行器，重启后会重新领取中断的任务。处理状态与耗时以 JSON 日志输出到标准错误。
 
+排查任务长期等待时，在后端主机上用服务的同一份配置运行：
+
+```powershell
+python -m vwt_api.queue_status --limit 10
+```
+
+命令只读输出导出、提取和调阅的待处理状态。JSON 中 `counts` 按类型统计全部排队和运行中的任务，`jobs` 列出最早提交的任务及编号，调阅任务同时提供会话编号。可据任务编号核对 Worker 日志。运行中表示数据库已有任务被领取；判断 Worker 是否还在处理，需要结合进程和日志。
+
 执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
 
 任务与成品在数据库中记录 `watermark_profile`，新任务默认仍为 `videoseal-repeat32-v1`，对应算法、载荷版本、模型摘要及嵌入强度的固定定义。API 或 Worker 初始化时自动为旧表增加该列，将既有记录归为旧格式；重复初始化保留已有版本。任务受理后重试、重启和成品登记均沿用记录的版本，Worker 不支持该版本时返回任务错误 `watermark_profile_unavailable`。调查任务记录的是本次使用的解码配置，不代表已识别待查视频的原始格式。该字段目前仅内部使用，尚未提供多算法选择，也未改变视频中的载荷。

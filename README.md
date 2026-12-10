@@ -367,20 +367,20 @@ python -m vwt_api.package_cli check-view '<包编号>'
 
 在线包的服务端内部入口 `open_package_for_view` 使用已认证的接收账号 ID。账号不匹配、已停用，或包尚未就绪、到期、撤销时，入口在解密前拒绝请求。通过检查后，入口将完整校验的视频暂存于服务端数据目录，并在交付读流前再次检查资格。临时文件在退出读取上下文时关闭并清理。
 
-`stream_package_for_view` 在交付每个至多 64 KiB 的视频块前复查接收资格。浏览器播放的内部响应工厂 `package_playback_response` 支持整段读取和单段 HTTP Range，同样在每块交付前复查。若在响应开始后发现到期、撤销或接收账号停用，服务端中断传输。已缓冲的内容仍可能被播放。对外路由与 OpenAPI 契约待前后端联调时接入。
+`stream_package_for_view` 在交付每个至多 64 KiB 的视频块前复查接收资格。浏览器播放接口同样在每块交付前复查，支持整段读取和单段 HTTP Range。若在响应开始后发现到期、撤销或接收账号停用，服务端中断传输。已缓冲的内容仍可能被播放。
 
-#### 在线外发包浏览器播放联调草案
+#### 在线外发包浏览器播放联调
 
-以下是给前端确认的首版接口建议。接收方使用现有个人凭证登录，输入包编号和封包密码。历史录像调阅继续使用现有接口。
+接收方使用现有个人凭证登录，输入 32 位小写十六进制包编号和封包密码。历史录像调阅继续使用现有接口。完整契约见 `docs/openapi.json`。
 
-| 建议接口 | 请求与响应 |
+| 接口 | 请求与响应 |
 | --- | --- |
 | `GET /api/v1/export-packages/{package_id}/view-status` | 携带接收方 Bearer 凭证。当前具备在线播放资格时返回 `200` 和 `{"expires_at":"<带时区的 ISO 时间>"}`。播放期间可轮询该接口，无需重发包密码。 |
 | `POST /api/v1/export-packages/{package_id}/media` | 携带接收方 Bearer 凭证及 JSON 请求体 `{"password":"<封包密码>"}`。成功返回 `200 video/mp4`。如提供单段 `Range`，返回 `206` 或 `416`。 |
 
-两个接口建议都返回 `Cache-Control: private, no-store`。无效个人凭证返回 `401`，包括认证时发现账号已停用。认证通过后，账号不匹配、包撤销、到期或包格式为离线版统一返回 `404 package_not_found`。密码错误或包完整性校验失败建议统一返回 `422 package_decryption_failed`。通过资格检查后，若后端缺少有效的 `VWT_PACKAGE_SERVER_KEY`，视频接口返回 `503 package_server_key_unavailable`。正文中的包密码只用于本次解密。
+两个接口都返回 `Cache-Control: private, no-store`。无效个人凭证返回 `401`，包括认证时发现账号已停用。有效的 dev 联调凭证返回 `403 local_account_required`。认证通过后，账号不匹配、包撤销、到期或包格式为离线版统一返回 `404 package_not_found`。密码错误或包完整性校验失败统一返回 `422 package_decryption_failed`。通过资格检查后，若后端缺少有效的 `VWT_PACKAGE_SERVER_KEY`，视频接口返回 `503 package_server_key_unavailable`。正文中的包密码只用于本次解密。
 
-首版可复用历史录像的 `fetch`、Blob 和对象 URL 播放方式。播放器在到期或轮询失去资格时暂停并释放对象 URL，用户离开页面时也清理。整段 Blob 会等视频下载完成后再播放，长视频的渐进播放与短期播放会话可另行对齐。
+首版可复用历史录像的 `fetch`、Blob 和对象 URL 播放方式。建议播放期间每 5 秒查询资格，在到期或收到 `401`、`404` 时暂停并释放对象 URL，用户离开页面时也清理。整段 Blob 会等视频下载完成后再播放，联调建议使用 50 MiB 以内的 MP4，服务端目前没有为此设置固定大小上限。长视频的渐进播放与短期播放会话可另行对齐。
 
 ## 到期文件清理
 

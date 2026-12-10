@@ -12,8 +12,12 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from vwt_api import accounts, export_package, exports, package_cli, package_issuance, playback_media
+from vwt_api.app import create_app
 from vwt_api.cleanup import clean_expired_media
+from vwt_api.config import Settings
 from vwt_api.errors import ApiError
 from vwt_api.storage import open_database
 
@@ -488,6 +492,55 @@ class PackageIssuanceTests(TestCase):
                 with self.assertRaises(ApiError) as denied:
                     next(chunks)
                 self.assertEqual(denied.exception.code, "package_not_found")
+
+    def test_online_package_http_contract(self):
+        settings = Settings(data_dir=self.data, auth_mode="local")
+        options = self.prepare_viewable_package()
+        token = accounts.issue_token(self.data, options["viewer"], ttl_hours=1, actor="test").token
+        other = accounts.create_account(self.data, "Other receiver", ["investigator"], actor="test")
+        other_token = accounts.issue_token(self.data, other.account_id, ttl_hours=1, actor="test").token
+        auth = {"Authorization": f"Bearer {token}"}
+        base = f'/api/v1/export-packages/{options["package_id"]}'
+        payload = {"password": options["password"].decode()}
+        with patch.dict(os.environ, {"VWT_PACKAGE_SERVER_KEY": options["server_key"].hex()}), \
+                patch("vwt_api.app.load_settings", return_value=settings), \
+                patch.object(package_issuance, "datetime", wraps=datetime) as clock:
+            os.environ.pop("VWT_DEV_EXPORT_TOKEN", None)
+            os.environ.pop("VWT_DEV_INVESTIGATOR_TOKEN", None)
+            clock.now.return_value = self.now
+            with TestClient(create_app()) as client:
+                status = client.get(base + "/view-status", headers=auth)
+                self.assertEqual(status.status_code, 200)
+                self.assertEqual(datetime.fromisoformat(status.json()["expires_at"].replace("Z", "+00:00")), self.expiry)
+                self.assertEqual(status.headers["cache-control"], "private, no-store")
+                whole = client.post(base + "/media", headers=auth, json=payload)
+                self.assertEqual((whole.status_code, whole.content), (200, self.source.read_bytes()))
+                part = client.post(base + "/media", headers=auth | {"Range": "bytes=1-3"}, json=payload)
+                self.assertEqual((part.status_code, part.content), (206, self.source.read_bytes()[1:4]))
+                self.assertEqual(client.post(base + "/media", headers=auth | {"Range": "bytes=999-"},
+                                             json=payload).status_code, 416)
+                wrong = client.post(base + "/media", headers=auth, json={"password": "wrong"})
+                self.assertEqual((wrong.status_code, wrong.json()["error"]["code"]), (422, "package_decryption_failed"))
+                self.assertEqual(wrong.headers["cache-control"], "private, no-store")
+                self.assertEqual(client.post(base + "/media", headers=auth, json={}).json()["error"]["code"],
+                                 "invalid_request")
+                self.assertEqual(client.get(base + "/view-status").status_code, 401)
+                invalid_id = client.get("/api/v1/export-packages/invalid/view-status", headers=auth)
+                self.assertEqual((invalid_id.status_code, invalid_id.json()["error"]["code"]), (422, "invalid_request"))
+                self.assertEqual(client.post(base + "/media", headers={"Authorization": f"Bearer {other_token}"},
+                                             json=payload).status_code, 404)
+                with patch.dict(os.environ, {"VWT_PACKAGE_SERVER_KEY": ""}):
+                    unavailable = client.post(base + "/media", headers=auth, json=payload)
+                self.assertEqual((unavailable.status_code, unavailable.json()["error"]["code"]),
+                                 (503, "package_server_key_unavailable"))
+                clock.now.return_value = self.expiry
+                self.assertEqual(client.get(base + "/view-status", headers=auth).status_code, 404)
+            with patch("vwt_api.app.load_settings", return_value=Settings(data_dir=self.data)), \
+                    patch.dict(os.environ, {"VWT_DEV_EXPORT_TOKEN": "test-dev-token"}):
+                with TestClient(create_app()) as dev:
+                    denied = dev.get(base + "/view-status", headers={"Authorization": "Bearer test-dev-token"})
+                    self.assertEqual((denied.status_code, denied.json()["error"]["code"]),
+                                     (403, "local_account_required"))
 
     def test_package_playback_uses_configured_key_and_rejects_unavailable_configuration(self):
         options = self.prepare_viewable_package()

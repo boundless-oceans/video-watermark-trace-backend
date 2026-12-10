@@ -13,9 +13,10 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import Body, Depends, FastAPI, Header, Request, Response
+from fastapi import Path as PathParameter
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.base import RequestResponseEndpoint
@@ -28,9 +29,10 @@ from .config import load_settings
 from .errors import ApiError
 from .exports import Permission, PlaybackTraceRecord, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
+from .package_issuance import check_online_package_view, initialize_package_issues
 from .playback import PlaybackUnavailable
 from .playback_jobs import PlaybackState, get_playback_state, open_playback_media, start_playback
-from .playback_media import playback_media_response
+from .playback_media import package_playback_response, playback_media_response
 from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
@@ -48,6 +50,17 @@ class Account(BaseModel):
 
 class RecordingCatalog(BaseModel):
     recordings: tuple[Recording, ...]
+
+
+class PackageViewStatus(BaseModel):
+    expires_at: datetime
+
+
+class PackagePlaybackPassword(BaseModel):
+    password: Annotated[SecretStr, Field(min_length=1)]
+
+
+PackageId = Annotated[str, PathParameter(pattern=r"^[0-9a-f]{32}$")]
 
 
 class UnauthorizedDetail(BaseModel):
@@ -90,6 +103,13 @@ AUDITED_OPERATIONS: dict[tuple[str, str], tuple[AccessEvent, str]] = {
 AUTH_FAILURE_RESPONSES = {
     503: {"model": ServiceUnavailableError, "description": "媒体探测或身份校验服务暂不可用"},
 }
+PACKAGE_VIEW_RESPONSES = {
+    401: {"model": UnauthorizedError, "description": "unauthorized"},
+    403: {"description": "local_account_required"},
+    404: {"description": "package_not_found"},
+    422: {"description": "invalid_request"},
+    503: {"description": "service_unavailable"},
+}
 
 
 def local_accounts() -> dict[bytes, Account]:
@@ -127,6 +147,8 @@ def create_app() -> FastAPI:
     else:
         dev_accounts = local_accounts()
     initialize_jobs(settings.data_dir)
+    if settings.auth_mode == "local":
+        initialize_package_issues(settings.data_dir)
     initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
 
@@ -184,6 +206,9 @@ def create_app() -> FastAPI:
         try:
             response = await call_next(request)
             status_code = response.status_code
+            route = request.scope.get("route")
+            if getattr(route, "operation_id", None) in {"getPackageViewStatus", "readPackageMedia"}:
+                response.headers["Cache-Control"] = "private, no-store"
             return response
         finally:
             route = request.scope.get("route")
@@ -241,6 +266,49 @@ def create_app() -> FastAPI:
     def require_local_account() -> None:
         if settings.auth_mode != "local":
             raise ApiError(403, "local_account_required", "此入口需要个人账号。")
+
+    @app.get("/api/v1/export-packages/{package_id}/view-status", operation_id="getPackageViewStatus",
+             responses=PACKAGE_VIEW_RESPONSES)
+    async def package_view_status(
+        package_id: PackageId, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> PackageViewStatus:
+        require_local_account()
+        try:
+            expires_at = await run_in_threadpool(check_online_package_view, settings.data_dir,
+                                                 viewer=account.account_id, package_id=package_id)
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "外发包查看服务暂不可用。") from None
+        return PackageViewStatus(expires_at=datetime.fromisoformat(expires_at))
+
+    @app.post(
+        "/api/v1/export-packages/{package_id}/media", operation_id="readPackageMedia", response_class=Response,
+        responses={
+            **PACKAGE_VIEW_RESPONSES,
+            200: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+            206: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}},
+            416: {"description": "所请求的字节范围无效或不可满足"},
+            422: {"description": "invalid_request 或 package_decryption_failed"},
+            503: {"description": "service_unavailable 或 package_server_key_unavailable"},
+        },
+    )
+    async def read_package_media(
+        package_id: PackageId, body: PackagePlaybackPassword, account: Annotated[Account, Depends(authenticated_account)],
+        requested_range: Annotated[str | None, Header(alias="Range")] = None,
+    ) -> Response:
+        require_local_account()
+        try:
+            from cryptography.exceptions import UnsupportedAlgorithm
+            from .export_package import PackageError
+
+            return await run_in_threadpool(package_playback_response, settings.data_dir, requested_range,
+                                           viewer=account.account_id, package_id=package_id,
+                                           password=body.password.get_secret_value().encode("utf-8"))
+        except ImportError:
+            raise ApiError(503, "service_unavailable", "外发包查看服务暂不可用。") from None
+        except PackageError:
+            raise ApiError(422, "package_decryption_failed", "外发包密码错误或内容无法通过校验。") from None
+        except (OSError, sqlite3.Error, ValueError, UnsupportedAlgorithm):
+            raise ApiError(503, "service_unavailable", "外发包查看服务暂不可用。") from None
 
     async def configured_recording_root() -> Path:
         root = settings.recordings_root

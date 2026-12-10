@@ -30,7 +30,8 @@ class PlaybackTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        # Windows runners may return a noncanonical spelling of the temporary path.
+        root = Path(temp.name).resolve(strict=True)
         self.data = root / "data"
         originals = root / "originals"
         originals.mkdir()

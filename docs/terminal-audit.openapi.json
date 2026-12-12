@@ -1,0 +1,175 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "Video Watermark Trace Terminal Audit",
+    "version": "1.0.0-draft.1",
+    "description": "终端写盘审计联调契约。随实现合入 docs/openapi.json。当前用于模拟和生成类型。"
+  },
+  "servers": [{"url": "/"}],
+  "paths": {
+    "/api/v1/traces/{trace_id}/terminal-events": {
+      "get": {
+        "operationId": "listTraceTerminalEvents",
+        "summary": "查询某个水印编号的终端写盘记录",
+        "description": "需要本地调查账号及 trace:read 权限。按服务端接收顺序由新到旧。已登记且可查的编号没有记录时返回空列表。",
+        "security": [{"LocalBearer": []}],
+        "parameters": [
+          {"name": "trace_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/TraceId"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
+          {"name": "cursor", "in": "query", "description": "上一页的 next_cursor，只能用于同一水印编号。", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
+        ],
+        "responses": {
+          "200": {
+            "description": "终端事件列表",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/TerminalEventPage"},
+                "example": {"items": [], "next_cursor": null}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/terminal-events": {
+      "post": {
+        "operationId": "recordTerminalEvent",
+        "summary": "受控终端上报一次写盘操作的结果",
+        "description": "终端凭证须有效且绑定启用的本地产品账号。后端按该账号授权关联成品，由凭证生成终端身份、来源及产品账号字段。事件按终端身份和 event_id 去重。",
+        "security": [{"TerminalBearer": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TerminalEventInput"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "相同事件已登记。返回原始记录及原始接收时间。",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TerminalEvent"}}}
+          },
+          "201": {
+            "description": "事件已登记",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TerminalEvent"}}}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {
+            "description": "terminal_event_conflict 表示同一终端的事件 ID 已存在且内容不同。trace_artifact_mismatch 表示提供的水印编号与获准上报的成品不匹配。",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+          },
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "LocalBearer": {"type": "http", "scheme": "bearer", "description": "现有本地个人账号凭证。"},
+      "TerminalBearer": {"type": "http", "scheme": "bearer", "description": "管理员为单个登记终端和本地账号签发的专用上报凭证，由终端组件持有。"}
+    },
+    "schemas": {
+      "TraceId": {"type": "string", "pattern": "^[0-9a-f]{8}$"},
+      "ArtifactId": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+      "WriteOutcome": {"type": "string", "enum": ["succeeded", "failed", "blocked"]},
+      "ReadbackStatus": {"type": "string", "enum": ["not_checked", "matched", "mismatched", "read_failed"]},
+      "FailureCode": {
+        "type": "string",
+        "enum": ["device_unavailable", "target_exists", "create_failed", "write_failed", "flush_failed", "close_failed", "io_error", "policy_denied"]
+      },
+      "TerminalEventInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event_id", "artifact_id", "occurred_at", "outcome", "readback"],
+        "properties": {
+          "event_id": {"type": "string", "format": "uuid"},
+          "artifact_id": {"$ref": "#/components/schemas/ArtifactId"},
+          "trace_id": {"$ref": "#/components/schemas/TraceId"},
+          "occurred_at": {"type": "string", "format": "date-time", "description": "终端观察到结果的时间，含时区。"},
+          "outcome": {"$ref": "#/components/schemas/WriteOutcome"},
+          "readback": {"$ref": "#/components/schemas/ReadbackStatus", "description": "由终端报告用 SHA-256 与写入前的成品比较所得结果。"},
+          "device_label": {"type": "string", "minLength": 1, "maxLength": 64, "description": "本地登记的设备代号，避免携带绝对路径或设备序列号。"},
+          "failure_code": {"$ref": "#/components/schemas/FailureCode"}
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"outcome": {"const": "succeeded"}}},
+            "then": {"not": {"required": ["failure_code"]}}
+          },
+          {
+            "if": {"properties": {"outcome": {"const": "failed"}}},
+            "then": {"required": ["failure_code"], "properties": {"readback": {"const": "not_checked"}, "failure_code": {"not": {"const": "policy_denied"}}}}
+          },
+          {
+            "if": {"properties": {"outcome": {"const": "blocked"}}},
+            "then": {"required": ["failure_code"], "properties": {"failure_code": {"const": "policy_denied"}, "readback": {"const": "not_checked"}}}
+          }
+        ]
+      },
+      "TerminalEvent": {
+        "type": "object",
+        "required": ["event_id", "artifact_id", "trace_id", "occurred_at", "received_at", "outcome", "source", "terminal_id", "actor_account_id", "readback"],
+        "properties": {
+          "event_id": {"type": "string", "format": "uuid"},
+          "artifact_id": {"$ref": "#/components/schemas/ArtifactId"},
+          "trace_id": {"$ref": "#/components/schemas/TraceId"},
+          "occurred_at": {"type": "string", "format": "date-time"},
+          "received_at": {"type": "string", "format": "date-time", "description": "后端首次接受该事件的 UTC 时间。"},
+          "outcome": {"$ref": "#/components/schemas/WriteOutcome"},
+          "source": {"type": "string", "enum": ["terminal", "simulation"]},
+          "terminal_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+          "actor_account_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "与凭证绑定并经后端核对的产品账号。"},
+          "readback": {"$ref": "#/components/schemas/ReadbackStatus"},
+          "device_label": {"type": "string", "minLength": 1, "maxLength": 64},
+          "failure_code": {"$ref": "#/components/schemas/FailureCode"}
+        }
+      },
+      "TerminalEventPage": {
+        "type": "object",
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/TerminalEvent"}},
+          "next_cursor": {"type": ["string", "null"]}
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {"code": {"type": "string"}, "message": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "unauthorized。凭证缺失、无效、过期或已撤销。",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+      },
+      "Forbidden": {
+        "description": "forbidden 表示调用方缺少权限或终端绑定的账号已停用。查询时联调凭证返回 local_account_required。",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+      },
+      "NotFound": {
+        "description": "查询返回 trace_not_found。上报返回 artifact_not_found，涵盖成品不存在或超出绑定账号范围。",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+      },
+      "InvalidRequest": {
+        "description": "invalid_request。请求字段、分页参数或状态组合无效。",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+      },
+      "Unavailable": {
+        "description": "service_unavailable。终端审计存储当前不可用。",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+      }
+    }
+  }
+}

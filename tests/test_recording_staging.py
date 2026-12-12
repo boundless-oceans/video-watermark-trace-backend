@@ -128,8 +128,8 @@ class RecordingStagingTests(unittest.TestCase):
     def test_remux_keeps_digest_of_original_copy(self):
         normalized = b"remuxed output"
 
-        for container in ("mpeg", "dhav"):
-            with self.subTest(container=container):
+        for container, codec in (("mpeg", "h264"), ("dhav", "h264"), ("dhav", "hevc")):
+            with self.subTest(container=container, codec=codec):
                 def media_tool(command, **kwargs):
                     source = Path(command[command.index("-i") + 1])
                     allowed = command[command.index("-format_whitelist") + 1]
@@ -140,7 +140,7 @@ class RecordingStagingTests(unittest.TestCase):
                         else:
                             self.assertEqual(source.read_bytes(), normalized)
                             format_name, brand = "mov,mp4", "isom"
-                        metadata = {"streams": [{"codec_name": "h264"}],
+                        metadata = {"streams": [{"codec_name": codec}],
                                     "format": {"format_name": format_name, "tags": {"major_brand": brand}}}
                         return CompletedProcess(command, 0, stdout=json.dumps(metadata).encode())
                     self.assertEqual(allowed, container)
@@ -155,7 +155,18 @@ class RecordingStagingTests(unittest.TestCase):
                 self.assertEqual(source.recording, self.recording)
                 self.assertEqual(source.source_sha256, hashlib.sha256(self.content).hexdigest())
                 self.assertEqual((self.data / "assets" / f"{asset.asset_id}.mp4").read_bytes(), normalized)
+                with open_database(self.data) as db:
+                    stored = db.execute("SELECT codec FROM assets WHERE asset_id = ?", (asset.asset_id,)).fetchone()
+                self.assertEqual(stored[0], codec)
                 self.assertEqual(self.original.read_bytes(), self.content)
+
+    def test_remux_rejects_output_with_a_different_video_codec(self):
+        with (patch("vwt_api.assets.probe_video", side_effect=[("dhav", "hevc"), ("mp4", "h264")]),
+              patch("vwt_api.assets.remux_recording")):
+            with self.assertRaises(ApiError) as caught:
+                self.stage()
+        self.assertEqual((caught.exception.status, caught.exception.code), (422, "media_probe_failed"))
+        self.assert_no_staged_asset()
 
     def test_existing_asset_without_catalog_has_no_recording_source(self):
         with open_database(self.data) as db, db:

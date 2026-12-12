@@ -133,7 +133,7 @@ def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: b
         # FFprobe reports a shared demuxer for Matroska and WebM.
         if b"\x42\x82\x88matroska" in header:
             container = "mkv"
-    elif codec == "h264" and (formats == ["mpeg"] or (allow_dhav and formats == ["dhav"])):
+    elif (formats == ["mpeg"] and codec == "h264") or (allow_dhav and formats == ["dhav"]):
         container = formats[0]
     if container is None or codec not in {"h264", "hevc"}:
         raise ApiError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
@@ -191,9 +191,12 @@ def prepare_media(
     if container in {"mpeg", "dhav"}:
         normalized = staging / "normalized.mp4"
         remux_recording(staged, normalized, settings, input_format=container)
-        container, codec = probe_video(normalized, settings.ffprobe, settings.probe_timeout_seconds)
-        if (container, codec) != ("mp4", "h264"):
-            raise ApiError(422, "media_probe_failed", "转封装结果不是可用的 H.264 MP4。")
+        normalized_container, normalized_codec = probe_video(
+            normalized, settings.ffprobe, settings.probe_timeout_seconds,
+        )
+        if (normalized_container, normalized_codec) != ("mp4", codec):
+            raise ApiError(422, "media_probe_failed", "转封装结果无法作为保留原视频编码的 MP4 使用。")
+        container = normalized_container
         staged = normalized
         size = staged.stat().st_size
     return PreparedMedia(staged, container, codec, size, recording,

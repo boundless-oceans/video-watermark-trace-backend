@@ -2,7 +2,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -64,6 +64,19 @@ class TerminalWriteClientTests(unittest.TestCase):
         self.write()
         with self.assertRaises(ValueError):
             client.load_receipt(self.journal, "https://another.example")
+
+    def test_invalid_destination_explains_failure_before_download(self):
+        token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
+        error = io.StringIO()
+        with (patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token}),
+              patch.object(client, "_destination", side_effect=client.DestinationError("请选择 U 盘。")),
+              patch.object(client, "_download") as download, redirect_stderr(error)):
+            code = client.main(["--server", self.base, "write", self.artifact,
+                                "--destination", str(self.target), "--receipt", str(self.journal)])
+        self.assertEqual(code, 1)
+        self.assertIn("请选择 U 盘", error.getvalue())
+        download.assert_not_called()
+        self.assertFalse(self.journal.exists())
 
     def test_plain_http_is_limited_to_loopback(self):
         self.assertEqual(client.server_url(self.base + "/"), self.base)

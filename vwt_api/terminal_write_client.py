@@ -30,6 +30,10 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class DestinationError(ValueError):
+    """An actionable destination message that does not include local paths."""
+
+
 def server_url(address: str) -> str:
     url = urlsplit(address)
     if (not url.hostname or url.username is not None or url.path not in ("", "/")
@@ -157,19 +161,24 @@ def submit_event(base: str, token: str, event: TerminalEventInput) -> int:
 
 
 def _destination(path: Path, journal: Path) -> Path:
-    if (os.name != "nt" or not path.is_absolute() or path.suffix.lower() != ".mp4"
+    if os.name != "nt":
+        raise DestinationError("写盘命令需要在 Windows 上运行。")
+    if (not path.is_absolute() or path.suffix.lower() != ".mp4"
             or path.is_reserved() or any(char in path.name for char in '<>:"/\\|?*')):
-        raise ValueError("Choose an absolute MP4 destination on a Windows removable drive.")
-    parent = path.parent.resolve(strict=True)
+        raise DestinationError("请使用带盘符的 MP4 绝对路径作为写入目标。")
+    try:
+        parent = path.parent.resolve(strict=True)
+    except OSError:
+        raise DestinationError("目标目录不可访问，请确认 U 盘已挂载且目录存在。") from None
     if not parent.is_dir() or parent.anchor.casefold() != path.anchor.casefold():
-        raise ValueError("The destination directory must exist on the selected drive.")
+        raise DestinationError("请选择位于目标盘符上的现有目录。")
     drive_type = ctypes.windll.kernel32.GetDriveTypeW
     drive_type.argtypes = [ctypes.c_wchar_p]
     drive_type.restype = ctypes.c_uint
     if drive_type(parent.anchor) != 2:
-        raise ValueError("Windows must recognize the destination drive as removable.")
+        raise DestinationError("Windows 未将目标盘符识别为可移动驱动器，请选择 U 盘盘符。")
     if journal.anchor.casefold() == parent.anchor.casefold():
-        raise ValueError("Keep the audit receipt on a different drive.")
+        raise DestinationError("请把审计回执保存到与写入目标不同的盘符。")
     return parent / path.name
 
 
@@ -212,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
                 event = write_with_receipt(download, destination, journal, artifact_id, base, args.device_label)
         else:
             event = load_receipt(journal, base)
+    except DestinationError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except HTTPError as error:
         error.close()
         print(f"下载成品失败（HTTP {error.code}）。", file=sys.stderr)

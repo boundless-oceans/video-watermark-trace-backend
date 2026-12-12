@@ -12,6 +12,7 @@ from vwt_api.config import Settings
 from vwt_api.worker import run_worker
 from vwt_watermark.engine import VideoSealEngine
 from vwt_watermark.media import VideoInfo, frame_decoder, video_encoder
+from vwt_watermark.timeline import VideoTimeline
 
 
 class ThreadTests(unittest.TestCase):
@@ -49,6 +50,24 @@ class ThreadTests(unittest.TestCase):
             for value in (-1,True,1.5,'4'):
                 with self.subTest(key=key,value=value),self.assertRaises(ValidationError):
                     Settings(**{key:value})
+
+    def test_historical_matroska_aac_is_decoded_before_reencoding(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "output.mp4"
+            timeline = VideoTimeline(1000, (0, 42), 42)
+            for formats, preserve, expected in (
+                (("matroska", "webm"), True, "aac"),
+                (("matroska", "webm"), False, "copy"),
+                (("mov", "mp4"), True, "copy"),
+            ):
+                with self.subTest(formats=formats, preserve=preserve):
+                    video = VideoInfo("h264", 480, 288, Fraction(24), Fraction(1), ("aac", "opus"),
+                                      container_formats=formats)
+                    command = video_encoder("ffmpeg", Path("source"), output, video,
+                                            timeline=timeline if preserve else None)
+                    self.assertEqual(command[command.index("-c:a:0") + 1], expected)
+                    self.assertEqual("-filter:a:0" in command, expected == "aac")
+                    self.assertNotIn("-filter:a:1", command)
 
     def test_engine_uses_the_same_limits_for_embed_and_extract(self):
         calls = []

@@ -22,6 +22,7 @@ class VideoInfo:
     sample_aspect_ratio: Fraction
     audio_codecs: tuple[str, ...]
     duration_seconds: float | None = None
+    container_formats: tuple[str, ...] = ()
 
     @property
     def frame_bytes(self) -> int:
@@ -33,13 +34,14 @@ def probe_video(path: Path, ffprobe: str, *, timeout_seconds: int = 30) -> Video
         [ffprobe, "-v", "error", "-protocol_whitelist", "file",
          "-format_whitelist", "mov,matroska,webm", "-show_entries",
          "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_aspect_ratio,duration"
-         ":stream_disposition=attached_pic:stream_side_data=rotation",
+         ":stream_disposition=attached_pic:stream_side_data=rotation:format=format_name",
          "-of", "json", "-i", str(path)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
     )
     if result.returncode:
         raise ValueError("Cannot probe the input video. Select an MP4, MOV, MKV or WebM file.")
-    streams = json.loads(result.stdout)["streams"]
+    metadata = json.loads(result.stdout)
+    streams = metadata["streams"]
     video = next((stream for stream in streams if stream.get("codec_type") == "video"
                   and not stream.get("disposition", {}).get("attached_pic")), None)
     if video is None:
@@ -71,7 +73,8 @@ def probe_video(path: Path, ffprobe: str, *, timeout_seconds: int = 30) -> Video
     except (TypeError, ValueError):
         duration = math.nan
     return VideoInfo(video["codec_name"], width + width % 2, height + height % 2, fps, sar, audio_codecs,
-                     duration if math.isfinite(duration) and duration > 0 else None)
+                     duration if math.isfinite(duration) and duration > 0 else None,
+                     tuple(metadata.get("format", {}).get("format_name", "").split(",")))
 
 
 def sample_positions(duration: float, window: float) -> list[float]:
@@ -146,7 +149,12 @@ def video_encoder(
     codec_options = ["-threads:v", str(threads)] if threads else []
     audio_options = []
     for index, codec in enumerate(video.audio_codecs):
-        audio_options.extend((f"-c:a:{index}", "copy" if codec == "aac" else "aac"))
+        if timeline is not None and "matroska" in video.container_formats and codec == "aac":
+            # Decode Matroska's AAC skip/discard metadata before muxing MP4.
+            # Silence up to the original audio start keeps the new AAC priming at zero.
+            audio_options.extend((f"-c:a:{index}", "aac", f"-filter:a:{index}", "aresample=async=1:first_pts=0"))
+        else:
+            audio_options.extend((f"-c:a:{index}", "copy" if codec == "aac" else "aac"))
     filters = ["-vf", f"setsar={video.sample_aspect_ratio}"]
     input_options, timestamp_options = [], []
     if timeline is not None:

@@ -270,6 +270,23 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。写盘和回读状态由登记终端报告，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
 
+#### Windows 受控写盘
+
+终端组件通过环境变量 `VWT_EXPORT_TOKEN` 获取导出账号的个人凭证，通过 `VWT_TERMINAL_TOKEN` 获取与该账号绑定的终端凭证。选择 Windows 识别为可移动驱动器的目标，指定尚未存在的 MP4 文件名，并在本机磁盘上指定唯一的回执文件。以下示例使用已有导出成品的 `artifact_id`，将路径替换为实际位置。
+
+```powershell
+$artifactId = '此处替换为导出返回的 artifact_id'
+python -m vwt_api.terminal_write_client --server http://127.0.0.1:8000 write $artifactId --destination 'F:\\study-export.mp4' --receipt '.\\write-receipt.json' --device-label 'USB-01'
+```
+
+CLI 先下载完整 MP4，再独占创建目标文件，完成刷盘和 SHA-256 回读。输出包含 `event_id`、写入结果、回读结果及上报状态。退出码为 0 时，回读匹配且上报已接受。2 表示写入或回读有异常且审计已接受。3 表示后端尚未确认上报，使用同一份回执重试。1 表示准备或回执出错，应先检查目标是否已创建。发生写入中断时，目标上可能残留不完整文件，CLI 会保留该文件供现场核对。
+
+```powershell
+python -m vwt_api.terminal_write_client --server http://127.0.0.1:8000 retry --receipt '.\\write-receipt.json'
+```
+
+重试使用终端凭证及原事件编号。它只上报回执，断电或进程中止留下的不完整回执需人工核对。远程 API 地址使用 HTTPS。本工具的审计范围是通过该命令发起的写盘。
+
 ### 管理历史录像调阅授权
 
 在后端主机上使用录像编号和个人账号编号管理调阅授权。调阅授权与导出授权分别设置。

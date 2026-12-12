@@ -11,6 +11,7 @@ from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
 from .profile import LEGACY_PROFILE
 from .payload64 import encode_payload64
+from .timeline import probe_timeline
 from .videoseal import embed_on_cuda, frame_batches, load_model
 
 
@@ -44,6 +45,7 @@ def embed_video_with_model(
     probe_timeout_seconds: int = 30, use_cuda: bool = False,
     experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
+    preserve_timestamps: bool = False,
 ) -> None:
     source, output = source.resolve(strict=True), output.absolute()
     if not source.is_file():
@@ -56,6 +58,8 @@ def embed_video_with_model(
     video = probe_video(source, ffprobe, timeout_seconds=probe_timeout_seconds)
     if video.codec not in {"h264", "hevc"}:
         raise ValueError("The primary video stream must use H.264 or H.265.")
+    timeline = probe_timeline(source, ffprobe, timeout_seconds=probe_timeout_seconds) if preserve_timestamps else None
+    expected_frames = len(timeline.timestamps) if timeline is not None else None
     model.blender.scaling_w = LEGACY_PROFILE.embedding_strength
     payload = encode_payload64(identifier) if experimental_payload64 else checked_word(identifier) * COPIES
     message = torch.tensor([[int(bit) for byte in payload for bit in f"{byte:08b}"]], dtype=torch.float32)
@@ -63,13 +67,14 @@ def embed_video_with_model(
         directory = Path(staging)
         staged_output = directory / "export.mp4"
         overlay = visible_filter(directory, visible_text, font_file)
-        filters = [f"fps=fps={video.fps}:start_time=0", f"scale={video.width}:{video.height}"]
+        filters = [] if timeline is not None else [f"fps=fps={video.fps}:start_time=0"]
+        filters.append(f"scale={video.width}:{video.height}")
         if overlay:
             filters.append(overlay)
         decoder = frame_decoder(ffmpeg, source, filters, threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
         encoder = video_encoder(ffmpeg, source, staged_output, video,
-                                threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
-        produced = False
+                                threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads, timeline=timeline)
+        produced = 0
         with (
             ffmpeg_process(decoder, directory, decode=True) as reader,
             ffmpeg_process(encoder, directory, decode=False) as writer,
@@ -77,17 +82,25 @@ def embed_video_with_model(
         ):
             assert reader.stdout is not None and writer.stdin is not None
             for frames in frame_batches(reader.stdout, video, model.chunk_size, alignment=model.step_size):
+                produced += len(frames)
+                if expected_frames is not None and produced > expected_frames:
+                    raise ValueError("Decoded video has more frames than its timestamp table.")
                 if use_cuda:
                     marked = embed_on_cuda(model, frames, message)
                 else:
                     marked = model.embed(frames, message, True)
                 encoded = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
                 writer.stdin.write(encoded.permute(0, 2, 3, 1).contiguous().numpy().tobytes())
-                produced = True
             writer.stdin.close()
             if not produced:
                 raise ValueError("The input produced no video frames.")
+            if expected_frames is not None and produced != expected_frames:
+                raise ValueError("Decoded video has fewer frames than its timestamp table.")
 
+        if timeline is not None:
+            encoded_timeline = probe_timeline(staged_output, ffprobe, timeout_seconds=probe_timeout_seconds)
+            if encoded_timeline != timeline:
+                raise ValueError("The encoded video did not preserve the recording's timestamps.")
         # Publish without replacing an existing path, including a concurrent export.
         if os.name == "nt":
             staged_output.rename(output)

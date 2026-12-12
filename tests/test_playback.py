@@ -170,6 +170,7 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), b"recording fixture")
             self.assertEqual(payload.hex(), "31f4e1bf")
             self.assertIn("31f4e1bf", kwargs["visible_text"])
+            self.assertTrue(kwargs["preserve_timestamps"])
             output.write_bytes(b"marked")
 
         engine = SimpleNamespace(embed=embed, window_seconds=2,

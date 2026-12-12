@@ -87,16 +87,22 @@ def prepare_export(
     try:
         log_event("embedding_started", job_id=job.job_id, watermark_profile=job.watermark_profile,
                   embedding_device=engine.embedding_device)
+        started = perf_counter()
         engine.embed(
             job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
             probe_timeout_seconds=settings.probe_timeout_seconds,
             preserve_timestamps=job.historical_recording,
         )
+        embedded_at = perf_counter()
+        log_event("embedding_finished", job_id=job.job_id, watermark_profile=job.watermark_profile,
+                  embedding_device=engine.embedding_device, duration_ms=round((embedded_at - started) * 1000))
+        started = perf_counter()
         verified, method = verify_export_watermark(output, engine, job.trace_id, settings,
                                                    ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("export_watermark_readback", job_id=job.job_id, method=method,
-                  outcome="verified" if verified else "rejected")
+                  outcome="verified" if verified else "rejected",
+                  duration_ms=round((perf_counter() - started) * 1000))
         if not verified:
             return JobError(code="watermark_verification_failed", message="成品水印回读校验失败，请重新导出。")
         return None
@@ -124,12 +130,17 @@ def prepare_playback_copy(
         source = open_playback_recording(settings.data_dir, root, session_id, account_id)
         media = prepare_media(source, staging, settings)
         output = staging / "marked.mp4"
+        started = perf_counter()
         engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
                      visible_text=f"{settings.visible_watermark_text} | {trace_id}",
                      probe_timeout_seconds=settings.probe_timeout_seconds, preserve_timestamps=True)
+        log_event("playback_embedding_finished", session_id=session_id,
+                  duration_ms=round((perf_counter() - started) * 1000))
+        started = perf_counter()
         verified, method = verify_export_watermark(output, engine, trace_id, settings, ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("playback_watermark_readback", session_id=session_id, method=method,
-                  outcome="verified" if verified else "rejected")
+                  outcome="verified" if verified else "rejected",
+                  duration_ms=round((perf_counter() - started) * 1000))
         if not verified:
             raise RuntimeError("Playback watermark verification failed.")
         get_playback_session(settings.data_dir, session_id, account_id)

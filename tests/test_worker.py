@@ -84,6 +84,17 @@ class WorkerReadbackTests(unittest.TestCase):
         self.assertIsNone(outcome)
         self.assertTrue(kept)
 
+    def test_export_logs_embedding_and_readback_durations_separately(self):
+        with (patch("vwt_api.worker.log_event") as log,
+              patch("vwt_api.worker.perf_counter", side_effect=[1, 1.125, 2, 2.5])):
+            outcome, kept, _ = self.prepare(8, [readback(TRACE_ID)])
+        self.assertIsNone(outcome)
+        self.assertTrue(kept)
+        events = {call.args[0]: call.kwargs for call in log.call_args_list}
+        self.assertEqual(events["embedding_finished"]["duration_ms"], 125)
+        self.assertEqual(events["export_watermark_readback"]["duration_ms"], 500)
+        self.assertEqual(events["export_watermark_readback"]["method"], "full")
+
     def test_window_decoder_seeks_before_input_and_limits_output(self):
         command = frame_decoder("ffmpeg", Path("video.mp4"), ["select=1"], time_span=(24, 2))
         input_index = command.index("-i")

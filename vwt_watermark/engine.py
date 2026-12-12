@@ -30,7 +30,7 @@ class WatermarkEngine(Protocol):
     def embed(
         self, source: Path, output: Path, identifier: bytes, *, ffmpeg: str, ffprobe: str,
         visible_text: str | None = None, font_file: Path | None = None,
-        probe_timeout_seconds: int = 30,
+        probe_timeout_seconds: int = 30, preserve_timestamps: bool = False,
     ) -> None: ...
 
     def extract(
@@ -86,7 +86,7 @@ class VideoSealEngine:
     def embed(
         self, source: Path, output: Path, identifier: bytes, *, ffmpeg: str, ffprobe: str,
         visible_text: str | None = None, font_file: Path | None = None,
-        probe_timeout_seconds: int = 30,
+        probe_timeout_seconds: int = 30, preserve_timestamps: bool = False,
     ) -> None:
         from .embed import embed_video_with_model
         from .videoseal import CudaEmbeddingError
@@ -104,6 +104,7 @@ class VideoSealEngine:
                 probe_timeout_seconds=probe_timeout_seconds, use_cuda=self._cuda_model is not None,
                 experimental_payload64=self._experimental_payload64,
                 ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
+                preserve_timestamps=preserve_timestamps,
             )
         except CudaEmbeddingError as error:
             self._cuda_model = None

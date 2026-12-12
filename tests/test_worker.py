@@ -23,18 +23,19 @@ def readback(*ids):
 
 
 class WorkerReadbackTests(unittest.TestCase):
-    def prepare(self, seconds, readings, minimum=30):
+    def prepare(self, seconds, readings, minimum=30, *, historical=False):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         data_dir = Path(directory.name)
         source = data_dir / "source.mp4"
         source.write_bytes(b"source")
-        job = ClaimedJob("sample-job", "embed", source, TRACE_ID, False)
+        job = ClaimedJob("sample-job", "embed", source, TRACE_ID, False, historical_recording=historical)
         output = export_path(data_dir, job.job_id)
         extract = Mock(side_effect=readings)
 
         def embed(input_path, output_path, *args, **kwargs):
             self.assertEqual(input_path, source)
+            self.assertEqual(kwargs["preserve_timestamps"], historical)
             output_path.write_bytes(b"encoded video")
 
         engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2, embedding_device="cpu")
@@ -77,6 +78,11 @@ class WorkerReadbackTests(unittest.TestCase):
                 self.assertIsNone(outcome)
                 self.assertTrue(kept)
                 self.assertEqual(windows, [None])
+
+    def test_historical_export_requests_timestamp_preservation(self):
+        outcome, kept, _ = self.prepare(8, [readback(TRACE_ID)], historical=True)
+        self.assertIsNone(outcome)
+        self.assertTrue(kept)
 
     def test_window_decoder_seeks_before_input_and_limits_output(self):
         command = frame_decoder("ffmpeg", Path("video.mp4"), ["select=1"], time_span=(24, 2))

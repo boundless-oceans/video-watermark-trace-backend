@@ -96,6 +96,7 @@ class ClaimedJob:
     trace_id: str | None
     visible_watermark: bool
     watermark_profile: str = LEGACY_PROFILE.profile_id
+    historical_recording: bool = False
 
 
 CREATE_JOBS = """
@@ -251,10 +252,13 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
         job = db.execute(
-            """SELECT j.job_id, j.type, j.visible_watermark, j.watermark_profile, a.filename, r.trace_id FROM jobs AS j
+            """SELECT j.job_id, j.type, j.visible_watermark, j.watermark_profile, a.filename, r.trace_id,
+                      s.asset_id IS NOT NULL AS historical_recording
+               FROM jobs AS j
                LEFT JOIN assets AS a ON j.asset_id = a.asset_id AND j.account_id = a.account_id
                    AND a.purpose = CASE j.type WHEN 'embed' THEN 'source' ELSE 'sample' END
                LEFT JOIN trace_reservations AS r ON r.job_id = j.job_id
+               LEFT JOIN recording_sources AS s ON s.asset_id = a.asset_id
                WHERE j.status = 'queued'
                ORDER BY j.submitted_at, j.job_id LIMIT 1""",
         ).fetchone()
@@ -266,6 +270,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
             job_id=job["job_id"], type=job["type"], source=source, trace_id=job["trace_id"],
             visible_watermark=bool(job["visible_watermark"]),
             watermark_profile=job["watermark_profile"],
+            historical_recording=bool(job["historical_recording"]),
         )
 
 

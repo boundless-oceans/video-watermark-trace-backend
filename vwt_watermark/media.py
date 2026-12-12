@@ -10,6 +10,8 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from .timeline import VideoTimeline
+
 
 @dataclass(frozen=True)
 class VideoInfo:
@@ -136,6 +138,7 @@ def frame_decoder(
 
 def video_encoder(
     ffmpeg: str, source: Path, output: Path, video: VideoInfo, *, threads: int = 0, filter_threads: int = 0,
+    timeline: VideoTimeline | None = None,
 ) -> list[str]:
     validate_thread_limit(threads)
     validate_thread_limit(filter_threads)
@@ -144,11 +147,25 @@ def video_encoder(
     audio_options = []
     for index, codec in enumerate(video.audio_codecs):
         audio_options.extend((f"-c:a:{index}", "copy" if codec == "aac" else "aac"))
+    filters = ["-vf", f"setsar={video.sample_aspect_ratio}"]
+    input_options, timestamp_options = [], []
+    if timeline is not None:
+        clock = output.parent / "frame-clock.txt"
+        timeline.write_filter(clock, video.sample_aspect_ratio)
+        filters = ["-/filter:v", clock.name]
+        input_options = ["-copyts"]
+        # Without B frames the final encoded packet is the last displayed frame.
+        final_frame = len(timeline.timestamps) - 1
+        timestamp_options = [
+            "-fps_mode", "passthrough", "-enc_time_base", f"1/{timeline.timescale}",
+            "-video_track_timescale", str(timeline.timescale), "-avoid_negative_ts", "disabled", "-bf", "0",
+            "-bsf:v", f"setts=pts=PTS:dts=DTS:duration='if(eq(N,{final_frame}),{timeline.last_duration},DURATION)'",
+        ]
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
-            *filter_options,
+            *filter_options, *input_options,
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-video_size", f"{video.width}x{video.height}", "-framerate", str(video.fps), "-i", "-",
             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm", "-i", str(source),
             "-map", "0:v:0", "-map", "1:a?", *audio_options,
-            "-vf", f"setsar={video.sample_aspect_ratio}", "-c:v", "libx264", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", *codec_options, str(output)]
+            *filters, "-c:v", "libx264", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", *codec_options, *timestamp_options, str(output)]

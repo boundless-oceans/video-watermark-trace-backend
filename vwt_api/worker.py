@@ -91,6 +91,7 @@ def prepare_export(
             job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
             probe_timeout_seconds=settings.probe_timeout_seconds,
+            preserve_timestamps=job.historical_recording,
         )
         verified, method = verify_export_watermark(output, engine, job.trace_id, settings,
                                                    ffmpeg=ffmpeg, ffprobe=ffprobe)
@@ -125,7 +126,7 @@ def prepare_playback_copy(
         output = staging / "marked.mp4"
         engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
                      visible_text=f"{settings.visible_watermark_text} | {trace_id}",
-                     probe_timeout_seconds=settings.probe_timeout_seconds)
+                     probe_timeout_seconds=settings.probe_timeout_seconds, preserve_timestamps=True)
         verified, method = verify_export_watermark(output, engine, trace_id, settings, ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("playback_watermark_readback", session_id=session_id, method=method,
                   outcome="verified" if verified else "rejected")

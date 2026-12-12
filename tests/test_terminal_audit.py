@@ -1,0 +1,134 @@
+import json
+import os
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from vwt_api import accounts, terminal_audit, terminal_cli
+from vwt_api.app import create_app
+from vwt_api.storage import open_database
+
+
+class TerminalAuditTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(__file__).resolve().parents[1] / "test-media"
+        scratch.mkdir(exist_ok=True)
+        directory = TemporaryDirectory(dir=scratch)
+        self.addCleanup(directory.cleanup)
+        self.data = Path(directory.name) / "data"
+        config = Path(directory.name) / "local.yml"
+        config.write_text("auth_mode: local\n", encoding="utf-8")
+        env = patch.dict(os.environ, {"VWT_CONFIG": str(config), "VWT_DATA_DIR": str(self.data)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN", "VWT_RECORDINGS_ROOT"):
+            os.environ.pop(name, None)
+        self.client = TestClient(create_app())
+        self.addCleanup(self.client.close)
+        self.exporter = self.person("exporter")
+        self.investigator = self.person("investigator")
+        self.other = self.person("exporter")
+        self.artifact, self.trace = self.export(self.exporter.account_id, "1")
+        self.terminal_id = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+        self.issued = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+        self.event = {"event_id": str(uuid4()), "artifact_id": self.artifact,
+                      "occurred_at": "2026-12-12T12:30:00+08:00", "outcome": "succeeded", "readback": "matched"}
+
+    def person(self, role):
+        return accounts.create_account(self.data, role, [role], actor="test")
+
+    def export(self, account_id, digit):
+        artifact, trace = digit * 32, digit * 8
+        with open_database(self.data) as db, db:
+            db.execute("""INSERT INTO export_records(job_id, artifact_id, trace_id, asset_id, account_id,
+                       permissions_json, issued_at, artifact_ready_at, artifact_expires_at)
+                       VALUES (?, ?, ?, ?, ?, '["watermark:embed"]', ?, ?, ?)""",
+                       (uuid4().hex, artifact, trace, uuid4().hex, account_id, "2026-12-12T04:00:00Z",
+                        "2026-12-12T04:00:00Z", "2026-12-12T05:00:00Z"))
+        return artifact, trace
+
+    def post(self, body=None, token=None):
+        return self.client.post("/api/v1/terminal-events", json=self.event if body is None else body,
+                                headers={"Authorization": "Bearer " + (token or self.issued["token"])})
+
+    def query(self, person=None, trace=None, **params):
+        token = accounts.issue_token(self.data, (person or self.investigator).account_id, ttl_hours=1, actor="test").token
+        return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
+                               headers={"Authorization": "Bearer " + token})
+
+    def test_report_duplicate_query_and_cursor(self):
+        self.assertEqual(self.query().json(), {"items": [], "next_cursor": None})
+        response = self.post()
+        self.assertEqual(response.status_code, 201, response.text)
+        saved = response.json()
+        self.assertEqual(saved["source"], "terminal")
+        self.assertEqual(saved["actor_account_id"], self.exporter.account_id)
+        self.assertEqual(saved["trace_id"], self.trace)
+        replay = self.post(self.event | {"trace_id": self.trace, "occurred_at": "2026-12-12T04:30:00Z"})
+        self.assertEqual((replay.status_code, replay.json()), (200, saved))
+        self.assertEqual(self.post(self.event | {"readback": "mismatched"}).status_code, 409)
+        second = self.post(self.event | {"event_id": str(uuid4()), "outcome": "blocked",
+                                         "readback": "not_checked", "failure_code": "policy_denied"}).json()
+        page = self.query(limit=1).json()
+        self.assertEqual(page["items"], [second])
+        self.assertEqual(self.query(limit=1, cursor=page["next_cursor"]).json(), {"items": [saved], "next_cursor": None})
+        _, other_trace = self.export(self.investigator.account_id, "2")
+        self.assertEqual(self.query(trace=other_trace, cursor=page["next_cursor"]).status_code, 422)
+
+    def test_rejects_wrong_owner_credentials_and_invalid_reports(self):
+        foreign, _ = self.export(self.other.account_id, "2")
+        self.assertEqual(self.post(self.event | {"artifact_id": foreign}).status_code, 404)
+        self.assertEqual(self.post(self.event | {"trace_id": "2" * 8}).status_code, 409)
+        self.assertEqual(self.post(self.event | {"source": "simulation"}).status_code, 422)
+        self.assertEqual(self.post(self.event | {"failure_code": "write_failed"}).status_code, 422)
+        self.assertEqual(self.post(self.event | {"device_label": "D:\\folder"}).status_code, 422)
+        self.assertEqual(self.post(self.event | {"occurred_at": "2026-12-12T04:30:00"}).status_code, 422)
+        self.assertEqual(self.query(person=self.exporter).status_code, 403)
+        self.assertEqual(self.query(trace="3" * 8).status_code, 404)
+        personal = accounts.issue_token(self.data, self.exporter.account_id, ttl_hours=1, actor="test")
+        self.assertEqual(self.post(token=personal.token).status_code, 401)
+        expired = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE terminal_credentials SET expires_at = issued_at WHERE credential_id = ?",
+                       (expired["credential_id"],))
+        self.assertEqual(self.post(token=expired["token"]).status_code, 401)
+        terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+        self.assertEqual(self.post().status_code, 401)
+
+    def test_simulation_and_terminal_disable(self):
+        terminal = terminal_audit.register_terminal(self.data, self.exporter.account_id, "simulation")
+        credential = terminal_audit.issue_credential(self.data, terminal, 1)
+        response = self.post(token=credential["token"])
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["source"], "simulation")
+        terminal_audit.disable_terminal(self.data, terminal)
+        self.assertEqual(self.post(token=credential["token"]).status_code, 403)
+
+    def test_admin_cli_credentials_and_openapi_contract(self):
+        def cli(*arguments):
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(terminal_cli.main(list(arguments)), 0)
+            return json.loads(output.getvalue())
+
+        terminal = cli("register", self.exporter.account_id)["terminal_id"]
+        issued = cli("issue-token", terminal)
+        self.assertEqual(self.post(token=issued["token"]).status_code, 201)
+        self.assertTrue(cli("revoke-token", issued["credential_id"])["revoked"])
+        self.assertEqual(self.post(token=issued["token"]).status_code, 401)
+        self.assertTrue(cli("disable", terminal)["disabled"])
+
+        spec = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
+        declared = json.loads(spec.read_text(encoding="utf-8"))["paths"]
+        runtime = self.client.app.openapi()["paths"]
+        for route, method in (("/api/v1/terminal-events", "post"),
+                              ("/api/v1/traces/{trace_id}/terminal-events", "get")):
+            for key in ("operationId", "security"):
+                self.assertEqual(runtime[route][method][key], declared[route][method][key])
+            self.assertEqual(set(runtime[route][method]["responses"]), set(declared[route][method]["responses"]))

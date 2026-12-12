@@ -1,0 +1,211 @@
+"""Store terminal credentials and append-only write audit events."""
+
+import base64
+import hashlib
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from secrets import compare_digest, token_urlsafe
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .errors import ApiError
+from .exports import get_trace
+from .storage import open_database
+
+TraceId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
+ArtifactId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+Outcome = Literal["succeeded", "failed", "blocked"]
+Readback = Literal["not_checked", "matched", "mismatched", "read_failed"]
+FailureCode = Literal["device_unavailable", "target_exists", "create_failed", "write_failed",
+                      "flush_failed", "close_failed", "io_error", "policy_denied"]
+Source = Literal["terminal", "simulation"]
+DeviceLabel = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^:/\\\x00-\x1f\x7f]+$")]
+TOKEN = re.compile(r"vwt_terminal_([0-9a-f]{32})\.[A-Za-z0-9_-]{43}")
+
+
+class TerminalEventInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    artifact_id: ArtifactId
+    trace_id: TraceId | None = None
+    occurred_at: AwareDatetime
+    outcome: Outcome
+    readback: Readback
+    device_label: DeviceLabel | None = None
+    failure_code: FailureCode | None = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def require_timestamp(cls, value):
+        if not isinstance(value, datetime) and (
+            not isinstance(value, str)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", value)
+        ):
+            raise ValueError("Use a date-time string with a timezone.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_result(self):
+        if any(getattr(self, name) is None for name in self.model_fields_set
+               & {"trace_id", "device_label", "failure_code"}):
+            raise ValueError("Optional event fields must be omitted when unavailable.")
+        if self.outcome == "succeeded":
+            if self.failure_code is not None:
+                raise ValueError("Successful writes cannot include a failure code.")
+        elif (self.readback != "not_checked" or self.failure_code is None
+              or (self.outcome == "blocked") != (self.failure_code == "policy_denied")):
+            raise ValueError("Invalid failure, policy or readback combination.")
+        self.occurred_at = self.occurred_at.astimezone(timezone.utc)
+        return self
+
+
+class TerminalEvent(TerminalEventInput):
+    trace_id: TraceId
+    received_at: AwareDatetime
+    source: Source
+    terminal_id: ArtifactId
+    actor_account_id: ArtifactId
+
+
+class TerminalEventPage(BaseModel):
+    items: list[TerminalEvent]
+    next_cursor: str | None
+
+
+def initialize_terminal_audit(data_dir: Path) -> None:
+    with open_database(data_dir) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS audit_terminals (
+            terminal_id TEXT PRIMARY KEY NOT NULL, account_id TEXT NOT NULL,
+            source TEXT NOT NULL, created_at TEXT NOT NULL, disabled_at TEXT
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS terminal_credentials (
+            credential_id TEXT PRIMARY KEY NOT NULL, terminal_id TEXT NOT NULL,
+            digest TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS terminal_write_events (
+            sequence INTEGER PRIMARY KEY, terminal_id TEXT NOT NULL, event_id TEXT NOT NULL,
+            trace_id TEXT NOT NULL, event_json TEXT NOT NULL, UNIQUE(terminal_id, event_id)
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS terminal_events_trace ON terminal_write_events(trace_id, sequence)")
+
+
+def register_terminal(data_dir: Path, account_id: str, source: Source) -> str:
+    terminal_id = uuid4().hex
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if source not in ("terminal", "simulation") or not _exporter_enabled(db, account_id):
+            raise ValueError("An enabled exporter and a valid source are required.")
+        db.execute("INSERT INTO audit_terminals VALUES (?, ?, ?, ?, NULL)",
+                   (terminal_id, account_id, source, datetime.now(timezone.utc).isoformat()))
+    return terminal_id
+
+
+def _exporter_enabled(db, account_id: str) -> bool:
+    return db.execute("""SELECT 1 FROM local_accounts a JOIN account_roles r USING(account_id)
+                         WHERE a.account_id = ? AND a.enabled = 1 AND r.role = 'exporter'""",
+                      (account_id,)).fetchone() is not None
+
+
+def issue_credential(data_dir: Path, terminal_id: str, ttl_hours: int) -> dict[str, str]:
+    credential_id = uuid4().hex
+    token = f"vwt_terminal_{credential_id}.{token_urlsafe(32)}"
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(hours=ttl_hours)
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT account_id FROM audit_terminals WHERE terminal_id = ? AND disabled_at IS NULL",
+                         (terminal_id,)).fetchone()
+        if ttl_hours <= 0 or row is None or not _exporter_enabled(db, row["account_id"]):
+            raise ValueError("Terminal or bound account is unavailable.")
+        db.execute("INSERT INTO terminal_credentials VALUES (?, ?, ?, ?, ?, NULL)",
+                   (credential_id, terminal_id, _digest(token), now.isoformat(), expires.isoformat()))
+    return {"credential_id": credential_id, "terminal_id": terminal_id,
+            "expires_at": expires.isoformat(), "token": token}
+
+
+def revoke_credential(data_dir: Path, credential_id: str) -> None:
+    with open_database(data_dir) as db, db:
+        changed = db.execute("""UPDATE terminal_credentials SET revoked_at = COALESCE(revoked_at, ?)
+                                WHERE credential_id = ?""", (datetime.now(timezone.utc).isoformat(), credential_id))
+        if not changed.rowcount:
+            raise ValueError("Unknown terminal credential.")
+
+
+def disable_terminal(data_dir: Path, terminal_id: str) -> None:
+    with open_database(data_dir) as db, db:
+        changed = db.execute("""UPDATE audit_terminals SET disabled_at = COALESCE(disabled_at, ?)
+                                WHERE terminal_id = ?""", (datetime.now(timezone.utc).isoformat(), terminal_id))
+        if not changed.rowcount:
+            raise ValueError("Unknown terminal.")
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def record_event(data_dir: Path, token: str, incoming: TerminalEventInput) -> tuple[TerminalEvent, bool]:
+    match = TOKEN.fullmatch(token)
+    if not match:
+        raise ApiError(401, "unauthorized", "需要有效的终端凭证。")
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
+        credential = db.execute("""SELECT c.*, t.account_id, t.source, t.disabled_at FROM terminal_credentials c
+                                   JOIN audit_terminals t USING(terminal_id) WHERE credential_id = ?""",
+                                (match[1],)).fetchone()
+        if (credential is None or not compare_digest(credential["digest"], _digest(token))
+                or credential["revoked_at"] is not None
+                or not datetime.fromisoformat(credential["issued_at"]) <= now
+                < datetime.fromisoformat(credential["expires_at"])):
+            raise ApiError(401, "unauthorized", "需要有效的终端凭证。")
+        terminal_id, account_id = credential["terminal_id"], credential["account_id"]
+        if credential["disabled_at"] is not None or not _exporter_enabled(db, account_id):
+            raise ApiError(403, "forbidden", "终端或绑定的产品账号不可用。")
+        export = db.execute("SELECT trace_id FROM export_records WHERE artifact_id = ? AND account_id = ?",
+                            (incoming.artifact_id, account_id)).fetchone()
+        if export is None:
+            raise ApiError(404, "artifact_not_found", "找不到可上报的导出成品。")
+        trace_id = export["trace_id"]
+        if incoming.trace_id is not None and incoming.trace_id != trace_id:
+            raise ApiError(409, "trace_artifact_mismatch", "水印编号与导出成品不匹配。")
+        candidate = TerminalEvent(**(incoming.model_dump(exclude_none=True) | {"trace_id": trace_id}),
+                                  received_at=now, source=credential["source"], terminal_id=terminal_id,
+                                  actor_account_id=account_id)
+        row = db.execute("SELECT event_json FROM terminal_write_events WHERE terminal_id = ? AND event_id = ?",
+                         (terminal_id, str(incoming.event_id))).fetchone()
+        if row is not None:
+            existing = TerminalEvent.model_validate_json(row["event_json"])
+            if existing != candidate.model_copy(update={"received_at": existing.received_at}):
+                raise ApiError(409, "terminal_event_conflict", "同一事件编号已有不同内容。")
+            return existing, False
+        db.execute("""INSERT INTO terminal_write_events(terminal_id, event_id, trace_id, event_json)
+                      VALUES (?, ?, ?, ?)""", (terminal_id, str(candidate.event_id), trace_id,
+                                               candidate.model_dump_json(exclude_none=True)))
+        return candidate, True
+
+
+def list_events(data_dir: Path, trace_id: str, limit: int, cursor: str | None) -> TerminalEventPage:
+    get_trace(data_dir, trace_id)
+    before = 2**63 - 1
+    if cursor is not None:
+        try:
+            tag, before = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+            if tag != trace_id or type(before) is not int or not 0 < before < 2**63:
+                raise ValueError
+        except (ValueError, TypeError, UnicodeError):
+            raise ApiError(422, "invalid_request", "无效的终端事件分页游标。") from None
+    with open_database(data_dir) as db:
+        rows = db.execute("""SELECT sequence, event_json FROM terminal_write_events
+                             WHERE trace_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT ?""",
+                          (trace_id, before, limit + 1)).fetchall()
+    items = [TerminalEvent.model_validate_json(row["event_json"]) for row in rows[:limit]]
+    next_cursor = None
+    if len(rows) > limit:
+        position = json.dumps([trace_id, rows[limit - 1]["sequence"]]).encode("ascii")
+        next_cursor = base64.urlsafe_b64encode(position).decode("ascii")
+    return TerminalEventPage(items=items, next_cursor=next_cursor)

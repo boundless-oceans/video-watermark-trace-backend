@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Body, Depends, FastAPI, Header, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, Query, Request, Response
 from fastapi import Path as PathParameter
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -37,6 +37,11 @@ from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
 )
+from .terminal_audit import (TerminalEvent, TerminalEventInput, TerminalEventPage,
+                             initialize_terminal_audit, list_events, record_event)
+
+
+terminal_bearer = HTTPBearer(auto_error=False, scheme_name="TerminalBearer")
 
 
 class Health(BaseModel):
@@ -149,6 +154,7 @@ def create_app() -> FastAPI:
     initialize_jobs(settings.data_dir)
     if settings.auth_mode == "local":
         initialize_package_issues(settings.data_dir)
+        initialize_terminal_audit(settings.data_dir)
     initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")
 
@@ -503,5 +509,53 @@ def create_app() -> FastAPI:
         if "trace:read" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
         return await run_in_threadpool(get_trace, settings.data_dir, trace_id)
+
+    @app.post("/api/v1/terminal-events", operation_id="recordTerminalEvent", status_code=201,
+              response_model_exclude_unset=True, responses={
+                  **AUTH_FAILURE_RESPONSES, 200: {"model": TerminalEvent},
+                  401: {"model": UnauthorizedError, "description": "unauthorized"},
+                  403: {"description": "forbidden"},
+                  404: {"description": "artifact_not_found"},
+                  409: {"description": "terminal_event_conflict or trace_artifact_mismatch"},
+                  422: {"description": "invalid_request"}, 503: {"description": "service_unavailable"},
+              })
+    async def report_terminal_event(
+        event: TerminalEventInput, response: Response,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(terminal_bearer)],
+    ) -> TerminalEvent:
+        if credentials is None or settings.auth_mode != "local":
+            raise Unauthorized
+        try:
+            saved, created = await run_in_threadpool(record_event, settings.data_dir, credentials.credentials, event)
+        except ApiError as error:
+            if error.status == 401:
+                raise Unauthorized from None
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "终端审计暂不可用。") from None
+        if not created:
+            response.status_code = 200
+        return saved
+
+    @app.get("/api/v1/traces/{trace_id}/terminal-events", operation_id="listTraceTerminalEvents",
+             response_model_exclude_unset=True, responses={
+                 **AUTH_FAILURE_RESPONSES, 404: {"description": "trace_not_found"},
+                 401: {"model": UnauthorizedError, "description": "unauthorized"},
+                 403: {"description": "forbidden or local_account_required"},
+                 422: {"description": "invalid_request"}, 503: {"description": "service_unavailable"},
+             })
+    async def read_terminal_events(
+        trace_id: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{8}$")],
+        account: Annotated[Account, Depends(authenticated_account)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        cursor: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    ) -> TerminalEventPage:
+        require_local_account()
+        if "trace:read" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
+        try:
+            return await run_in_threadpool(list_events, settings.data_dir, trace_id, limit, cursor)
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "终端审计暂不可用。") from None
 
     return app

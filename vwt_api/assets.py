@@ -92,11 +92,14 @@ async def parse_upload(request: Request) -> FormData:
         raise invalid_request() from error
 
 
-def probe_video(path: Path, ffprobe: str, timeout_seconds: int) -> tuple[str, str]:
+def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: bool = False) -> tuple[str, str]:
+    formats_allowed = "mov,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg,mp3,wav,flac"
+    if allow_dhav:
+        formats_allowed += ",dhav"
     try:
         result = subprocess.run(
             [ffprobe, "-v", "error", "-protocol_whitelist", "file",
-             "-format_whitelist", "mov,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg,mp3,wav,flac",
+             "-format_whitelist", formats_allowed,
              "-select_streams", "V", "-show_entries",
              "stream=codec_name:format=format_name:format_tags=major_brand",
              "-of", "json", "-i", str(path)],
@@ -130,18 +133,18 @@ def probe_video(path: Path, ffprobe: str, timeout_seconds: int) -> tuple[str, st
         # FFprobe reports a shared demuxer for Matroska and WebM.
         if b"\x42\x82\x88matroska" in header:
             container = "mkv"
-    elif formats == ["mpeg"] and codec == "h264":
-        container = "mpeg"
+    elif codec == "h264" and (formats == ["mpeg"] or (allow_dhav and formats == ["dhav"])):
+        container = formats[0]
     if container is None or codec not in {"h264", "hevc"}:
         raise ApiError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
     return container, codec
 
 
-def remux_mpeg_ps(source: Path, output: Path, settings: Settings) -> None:
+def remux_recording(source: Path, output: Path, settings: Settings, *, input_format: str) -> None:
     try:
         result = subprocess.run(
             [settings.ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-n", "-xerror",
-             "-protocol_whitelist", "file", "-format_whitelist", "mpeg", "-i", str(source),
+             "-protocol_whitelist", "file", "-format_whitelist", input_format, "-i", str(source),
              "-map", "0:V:0", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac",
              "-movflags", "+faststart", "-f", "mp4", str(output)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=settings.import_remux_timeout_seconds,
@@ -182,10 +185,12 @@ def prepare_media(
     if size == 0:
         raise invalid_request()
 
-    container, codec = probe_video(staged, settings.ffprobe, settings.probe_timeout_seconds)
-    if container == "mpeg":
+    container, codec = probe_video(
+        staged, settings.ffprobe, settings.probe_timeout_seconds, allow_dhav=recording is not None,
+    )
+    if container in {"mpeg", "dhav"}:
         normalized = staging / "normalized.mp4"
-        remux_mpeg_ps(staged, normalized, settings)
+        remux_recording(staged, normalized, settings, input_format=container)
         container, codec = probe_video(normalized, settings.ffprobe, settings.probe_timeout_seconds)
         if (container, codec) != ("mp4", "h264"):
             raise ApiError(422, "media_probe_failed", "转封装结果不是可用的 H.264 MP4。")

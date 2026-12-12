@@ -67,7 +67,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
 | `ffmpeg_filter_threads` | `0` | 水印处理简单滤镜的线程数；`0` 沿用 FFmpeg 自动行为，正整数限制滤镜线程。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
-| `import_remux_timeout_seconds` | `60` | 导入 H.264 MPEG-PS 录像时，转封装为 MP4 的最长等待时间，单位为秒。 |
+| `import_remux_timeout_seconds` | `60` | H.264 MPEG-PS 或服务端目录中 H.264 DAV 转封装为 MP4 的最长等待时间，单位为秒。 |
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
@@ -248,6 +248,8 @@ python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号
 登记成功会返回录像编号、机位和 UTC 时段。保存录像编号供授权使用。登记后的默认状态为无授权，获准账号还需处于启用状态并具备导出角色。撤销只移除该账号的录像授权。
 
 获准的 `local` 个人导出账号可用 `GET /api/v1/recordings` 获取目录，然后向 `POST /api/v1/recordings/{recording_id}/assets` 发送无正文请求。拿到响应中的 `asset_id` 后，用既有任务接口生成带水印成品。暂存独立使用 150 秒客户端预算可覆盖默认探测和转封装预算并给文件复制留出时间。暂存超时可手动重试，已经成功返回素材编号时，重试任务提交应复用该素材编号和原幂等键。查档时仅对目录来源的成品返回 `recording_source`。
+
+管理员可登记 FFprobe 识别为 `dhav` 且主视频为 H.264 的 DAV 文件。准备导出素材或调阅副本时，后端自动转为 MP4，直接复制视频流并将音轨转换为 AAC。原片按只读方式打开，来源记录保留原始 DAV 的 SHA-256 和登记时段。服务端的 FFmpeg 和 FFprobe 均需支持 `dhav`。浏览器手工上传 DAV 尚待接入。
 
 ### 管理历史录像调阅授权
 

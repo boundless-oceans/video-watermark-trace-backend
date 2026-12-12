@@ -1,8 +1,10 @@
 import hashlib
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -96,7 +98,7 @@ class RecordingStagingTests(unittest.TestCase):
         self.assert_no_staged_asset()
 
     def test_permission_revoked_while_preparing_prevents_registration(self):
-        def probe(*args):
+        def probe(*args, **kwargs):
             self.allow(False)
             return "mp4", "h264"
 
@@ -123,19 +125,37 @@ class RecordingStagingTests(unittest.TestCase):
         probe.assert_not_called()
         self.assert_no_staged_asset()
 
-    @patch("vwt_api.assets.probe_video", side_effect=[("mpeg", "h264"), ("mp4", "h264")])
-    def test_remux_keeps_digest_of_original_copy(self, probe):
+    def test_remux_keeps_digest_of_original_copy(self):
         normalized = b"remuxed output"
 
-        def remux(source, output, settings):
-            self.assertEqual(source.read_bytes(), self.content)
-            output.write_bytes(normalized)
+        for container in ("mpeg", "dhav"):
+            with self.subTest(container=container):
+                def media_tool(command, **kwargs):
+                    source = Path(command[command.index("-i") + 1])
+                    allowed = command[command.index("-format_whitelist") + 1]
+                    if "-show_entries" in command:
+                        if source.read_bytes() == self.content:
+                            self.assertIn(container, allowed.split(","))
+                            format_name, brand = container, ""
+                        else:
+                            self.assertEqual(source.read_bytes(), normalized)
+                            format_name, brand = "mov,mp4", "isom"
+                        metadata = {"streams": [{"codec_name": "h264"}],
+                                    "format": {"format_name": format_name, "tags": {"major_brand": brand}}}
+                        return CompletedProcess(command, 0, stdout=json.dumps(metadata).encode())
+                    self.assertEqual(allowed, container)
+                    self.assertEqual(source.read_bytes(), self.content)
+                    Path(command[-1]).write_bytes(normalized)
+                    return CompletedProcess(command, 0)
 
-        with patch("vwt_api.assets.remux_mpeg_ps", side_effect=remux):
-            asset = self.stage()
-        source = recordings.get_recording_source(self.data, asset.asset_id)
-        self.assertEqual(source.source_sha256, hashlib.sha256(self.content).hexdigest())
-        self.assertEqual((self.data / "assets" / f"{asset.asset_id}.mp4").read_bytes(), normalized)
+                with patch("vwt_api.assets.subprocess.run", side_effect=media_tool) as run:
+                    asset = self.stage()
+                self.assertEqual(run.call_count, 3)
+                source = recordings.get_recording_source(self.data, asset.asset_id)
+                self.assertEqual(source.recording, self.recording)
+                self.assertEqual(source.source_sha256, hashlib.sha256(self.content).hexdigest())
+                self.assertEqual((self.data / "assets" / f"{asset.asset_id}.mp4").read_bytes(), normalized)
+                self.assertEqual(self.original.read_bytes(), self.content)
 
     def test_existing_asset_without_catalog_has_no_recording_source(self):
         with open_database(self.data) as db, db:

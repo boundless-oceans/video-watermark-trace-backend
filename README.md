@@ -255,6 +255,21 @@ python -m vwt_api.recording_cli revoke $vwtRecording.recording_id '<个人账号
 
 历史 MKV 的 AAC 音轨会先解码，再按原时间轴补齐起始静音并重新编码为 AAC。这样可以保留有效声音的开始位置，并应用源轨道的预填充和末尾裁剪信息。
 
+### 终端写盘审计
+
+使用本地账号模式。管理员在后端工作区用已有的导出账号登记终端并签发凭证：
+
+```powershell
+python -m vwt_api.terminal_cli register <account_id>
+python -m vwt_api.terminal_cli issue-token <terminal_id>
+python -m vwt_api.terminal_cli revoke-token <credential_id>
+python -m vwt_api.terminal_cli disable <terminal_id>
+```
+
+登记和签发时使用命令返回的编号替换占位符。实际操作按需运行撤销或停用命令。联调模拟终端登记时加 `--source simulation`。凭证有效期沿用 `auth_token_ttl_hours`，签发时输出明文，交给终端组件保存。
+
+终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。写盘和回读状态由登记终端报告，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
+
 ### 管理历史录像调阅授权
 
 在后端主机上使用录像编号和个人账号编号管理调阅授权。调阅授权与导出授权分别设置。

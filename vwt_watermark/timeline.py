@@ -37,7 +37,8 @@ class VideoTimeline:
 def probe_timeline(path: Path, ffprobe: str, *, timeout_seconds: int) -> VideoTimeline:
     result = subprocess.run(
         [ffprobe, "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm",
-         "-select_streams", "V:0", "-show_packets", "-show_entries", "stream=time_base:packet=pts,duration,flags",
+         "-select_streams", "V:0", "-show_packets", "-show_entries",
+         "stream=time_base,start_pts,duration_ts:packet=pts,duration,flags",
          "-of", "json", "-i", str(path)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
     )
@@ -45,14 +46,21 @@ def probe_timeline(path: Path, ffprobe: str, *, timeout_seconds: int) -> VideoTi
         raise ValueError("Cannot probe the recording's video timestamps.")
     try:
         data = json.loads(result.stdout)
-        base = Fraction(data["streams"][0]["time_base"])
+        video = data["streams"][0]
+        base = Fraction(video["time_base"])
         # Skip packets marked for discard, such as video preroll in an MP4 edit list.
         packets = sorted(
             (packet for packet in data["packets"] if "D" not in packet.get("flags", "")),
             key=lambda packet: int(packet["pts"]),
         )
         ticks = tuple(int(packet["pts"]) * base.numerator for packet in packets)
-        last_duration = int(packets[-1]["duration"]) * base.numerator
+        # MP4 reports the end of the visible track, which can differ from the
+        # duration ffprobe assigns to the last packet in presentation order.
+        start, duration = video.get("start_pts"), video.get("duration_ts")
+        if start not in (None, "N/A") and duration not in (None, "N/A"):
+            last_duration = (int(start) + int(duration)) * base.numerator - ticks[-1]
+        else:
+            last_duration = int(packets[-1]["duration"]) * base.numerator
     except (IndexError, KeyError, TypeError, ValueError, ZeroDivisionError) as error:
         raise ValueError("The recording is missing usable video timestamps or a final frame duration.") from error
     if (base <= 0 or base.denominator > 2**31 - 1 or ticks[0] < 0

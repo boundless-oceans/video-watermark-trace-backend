@@ -10,8 +10,8 @@ from vwt_watermark.timeline import VideoTimeline, probe_timeline
 
 
 class VideoTimelineTests(unittest.TestCase):
-    def probe(self, packets, time_base="1/16000"):
-        payload = {"streams": [{"time_base": time_base}], "packets": packets}
+    def probe(self, packets, time_base="1/16000", **stream_fields):
+        payload = {"streams": [{"time_base": time_base, **stream_fields}], "packets": packets}
         with patch("vwt_watermark.timeline.subprocess.run",
                    return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload))) as run:
             result = probe_timeline(Path("source.mp4"), "ffprobe", timeout_seconds=12)
@@ -40,6 +40,13 @@ class VideoTimelineTests(unittest.TestCase):
         ):
             with self.subTest(packets=packets), self.assertRaises(ValueError):
                 self.probe(packets)
+
+    def test_last_frame_ends_at_visible_track_end_when_duration_is_known(self):
+        packets = [{"pts": 512, "duration": 512}, {"pts": 73216, "duration": 1024}]
+        self.assertEqual(
+            self.probe(packets, "1/12288", start_pts=512, duration_ts=73216),
+            VideoTimeline(12288, (512, 73216), 512),
+        )
 
     def test_keeps_integer_ticks_in_filter_in_frame_order(self):
         with TemporaryDirectory() as directory:

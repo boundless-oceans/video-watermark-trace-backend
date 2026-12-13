@@ -514,6 +514,16 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 ## 多窗口提取实验
 
+调查员上传待查样本后，可向 `POST /api/v1/jobs` 提交以下请求，沿用原有鉴权和 `Idempotency-Key`。切换选项时需更换重试键。
+
+```json
+{"type":"extract","asset_id":"sample-01","experimental_review":true}
+```
+
+按响应的 `Location` 轮询。成功后先看常规 `result.decode_status` 和 `matches`，再看 `result.review.additional_trace_ids` 中的短窗口新增候选。即使常规未命中，也可能有候选。复核区间 `review_intervals` 覆盖两类编号，首末采样点以待查视频的相对毫秒表示。命中次数不能当作置信度，查档仍需 `trace:read` 和人工核对。
+
+未启用时省略 `review`。启用后没有命中时两个数组均为空。采样时间不可用时任务失败，可换键另行提交普通提取。部署时同步更新 API 和 Worker，避免旧 Worker 忽略复核选项。
+
 调查疑似拼接的视频时，可用独立命令检查常规窗口可能漏掉的短片段。
 
 ```powershell

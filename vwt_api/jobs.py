@@ -11,8 +11,9 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from typing_extensions import NotRequired, TypedDict
 from vwt_watermark.payload import TRACE_BYTES
-from vwt_watermark.result import ExtractResult
+from vwt_watermark.result import ExtractResult, ReviewInterval
 from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
 from .errors import ApiError
@@ -37,6 +38,7 @@ class ExtractInput(BaseModel):
 
     type: Literal["extract"]
     asset_id: Annotated[str, Field(min_length=1)]
+    experimental_review: StrictBool = False
 
 
 JobInput = EmbedInput | ExtractInput
@@ -75,9 +77,19 @@ class SucceededJob(JobState):
     error: None = None
 
 
+class InvestigationReview(TypedDict):
+    research_only: Literal[True]
+    additional_trace_ids: list[str]
+    review_intervals: list[ReviewInterval]
+
+
+class JobExtractResult(ExtractResult):
+    review: NotRequired[InvestigationReview]
+
+
 class SucceededExtractJob(SucceededJob):
     type: Literal["extract"] = "extract"
-    result: ExtractResult
+    result: JobExtractResult
 
 
 class SucceededEmbedJob(SucceededJob):
@@ -97,6 +109,7 @@ class ClaimedJob:
     visible_watermark: bool
     watermark_profile: str = LEGACY_PROFILE.profile_id
     historical_recording: bool = False
+    experimental_review: bool = False
 
 
 CREATE_JOBS = """
@@ -107,6 +120,7 @@ CREATE_JOBS = """
         type TEXT NOT NULL,
         asset_id TEXT NOT NULL,
         visible_watermark INTEGER NOT NULL,
+        experimental_review INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         submitted_at TEXT NOT NULL,
         result_json TEXT,
@@ -125,6 +139,8 @@ def initialize_jobs(data_dir: Path) -> None:
         db.execute(CREATE_JOBS)
         initialize_recording_sources(db)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "experimental_review" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN experimental_review INTEGER NOT NULL DEFAULT 0")
         if "result_json" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN result_json TEXT")
         if "error_json" not in columns:
@@ -173,17 +189,18 @@ def submit_job(
     embed_profile_id: str | None = None,
 ) -> AcceptedJob:
     visible = request.visible_watermark if isinstance(request, EmbedInput) else False
+    review = isinstance(request, ExtractInput) and request.experimental_review
     with open_database(data_dir) as db, db:
         # Serialize the lookup and insert across concurrent requests and processes.
         db.execute("BEGIN IMMEDIATE")
         existing = db.execute(
-            """SELECT job_id, type, asset_id, visible_watermark, status FROM jobs
+            """SELECT job_id, type, asset_id, visible_watermark, experimental_review, status FROM jobs
                WHERE account_id = ? AND idempotency_key = ?""",
             (owner, key),
         ).fetchone()
         if existing is not None:
-            if (existing["type"], existing["asset_id"], existing["visible_watermark"]) != (
-                request.type, request.asset_id, visible,
+            if (existing["type"], existing["asset_id"], existing["visible_watermark"], existing["experimental_review"]) != (
+                request.type, request.asset_id, visible, review,
             ):
                 raise ApiError(409, "idempotency_conflict", "该重试标识已用于另一组参数。")
             return AcceptedJob(job_id=existing["job_id"], status=existing["status"])
@@ -215,9 +232,10 @@ def submit_job(
         job_id = uuid4().hex
         db.execute(
             """INSERT INTO jobs (job_id, account_id, idempotency_key, type, asset_id,
-                                 visible_watermark, status, submitted_at, permissions_json, watermark_profile)
-               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
-            (job_id, owner, key, request.type, request.asset_id, visible, now.isoformat(),
+                                 visible_watermark, experimental_review, status, submitted_at,
+                                 permissions_json, watermark_profile)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
+            (job_id, owner, key, request.type, request.asset_id, visible, review, now.isoformat(),
              json.dumps(list(permissions)) if permissions is not None else None, profile_id),
         )
         if isinstance(request, EmbedInput):
@@ -252,7 +270,8 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
         job = db.execute(
-            """SELECT j.job_id, j.type, j.visible_watermark, j.watermark_profile, a.filename, r.trace_id,
+            """SELECT j.job_id, j.type, j.visible_watermark, j.experimental_review, j.watermark_profile,
+                      a.filename, r.trace_id,
                       s.asset_id IS NOT NULL AS historical_recording
                FROM jobs AS j
                LEFT JOIN assets AS a ON j.asset_id = a.asset_id AND j.account_id = a.account_id
@@ -269,6 +288,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
         return ClaimedJob(
             job_id=job["job_id"], type=job["type"], source=source, trace_id=job["trace_id"],
             visible_watermark=bool(job["visible_watermark"]),
+            experimental_review=bool(job["experimental_review"]),
             watermark_profile=job["watermark_profile"],
             historical_recording=bool(job["historical_recording"]),
         )

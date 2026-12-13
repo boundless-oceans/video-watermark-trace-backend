@@ -124,7 +124,7 @@ class VideoSealEngine:
 
 
     def extract_multi_window(self, source: Path, *, ffmpeg: str, ffprobe: str,
-                             window_times: bool = False) -> MultiWindowResult:
+                             window_times: bool = False, probe_timeout_seconds: int = 30) -> MultiWindowResult:
         if self._experimental_payload64:
             raise ValueError("Multi-window extraction requires legacy 32-bit identifiers.")
         from contextlib import nullcontext
@@ -136,13 +136,17 @@ class VideoSealEngine:
             clock = WindowClock(Path(folder) / "samples.txt") if folder else None
             original = extract_video_with_model(
                 source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe, short_ids=short_ids, clock=clock,
+                probe_timeout_seconds=probe_timeout_seconds,
                 ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
             )
             known = {match["trace_id"] for match in original["matches"]}
             result = MultiWindowResult(research_only=True, original_result=original,
                                        additional_trace_ids=[key for key in short_ids if key not in known])
             if clock:
-                result["window_hits"] = clock.resolve()
+                try:
+                    result["window_hits"] = clock.resolve()
+                except FileNotFoundError as exc:
+                    raise ValueError("Sample timestamps unavailable.") from exc
                 result["review_intervals"] = review_intervals(result["window_hits"])
             return result
 

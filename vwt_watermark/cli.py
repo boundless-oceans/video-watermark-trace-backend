@@ -143,6 +143,9 @@ def extract_main() -> int:
             print(f"original: {match['trace_id']}")
         for identifier in result['additional_trace_ids']:
             print(f"additional (short window): {identifier}")
+        for span in result.get('review_intervals', []):
+            print(f"review {span['trace_id']}: {span['first_sample_ms']}..{span['last_sample_ms']} ms "
+                  f"(regular={span['regular_hits']}, short={span['short_hits']})")
         for hit in result.get('window_hits', []):
             print(f"{hit['window']} {hit['trace_id']} samples: "
                   f"{hit['first_sample_ms']}..{hit['last_sample_ms']} ms")

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from vwt_watermark import cli
+from vwt_watermark.result import review_intervals
 
 
 def fixture():
@@ -79,17 +80,34 @@ class ResearchCliTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
         self.assertEqual(engine.extract_multi_window.call_count, 2)
 
+    def test_review_intervals_keep_gaps_and_overlapping_ids_separate(self):
+        def hit(identifier, first, last, window='short'):
+            return dict(trace_id=identifier, first_sample_ms=first, last_sample_ms=last, window=window)
+
+        hits = [hit('a', 0, 1000, 'regular'), hit('b', 200, 600), hit('a', 300, 500),
+                hit('a', 900, 1500), hit('a', 1500, 1900), hit('a', 1901, 1901)]
+        original = [h.copy() for h in hits]
+        self.assertEqual(review_intervals(hits), [
+            dict(trace_id='a', first_sample_ms=0, last_sample_ms=1900, regular_hits=1, short_hits=3),
+            dict(trace_id='b', first_sample_ms=200, last_sample_ms=600, regular_hits=0, short_hits=1),
+            dict(trace_id='a', first_sample_ms=1901, last_sample_ms=1901, regular_hits=0, short_hits=1),
+        ])
+        self.assertEqual(hits, original)
+        self.assertEqual(review_intervals([]), [])
+
     def test_window_times_require_multi_window_and_label_samples(self):
         hit = dict(trace_id='01020304', window='short', first_sample_ms=160, last_sample_ms=1280)
         data = dict(research_only=True, original_result=fixture()['original_result'],
-                    additional_trace_ids=['01020304'], window_hits=[hit])
+                    additional_trace_ids=['01020304'], window_hits=[hit], review_intervals=review_intervals([hit]))
         engine = SimpleNamespace(extract_multi_window=Mock(return_value=data))
         option = '--experimental-window-times'
         with self.assertRaises(SystemExit):
             self.call([option], engine)
         engine.extract_multi_window.assert_not_called()
         args = ['--experimental-multi-window', option]
-        self.assertIn('short 01020304 samples: 160..1280 ms', self.call(args, engine)[1])
+        text = self.call(args, engine)[1]
+        self.assertIn('short 01020304 samples: 160..1280 ms', text)
+        self.assertIn('review 01020304: 160..1280 ms (regular=0, short=1)', text)
         self.assertTrue(engine.extract_multi_window.call_args.kwargs['window_times'])
         self.assertEqual(json.loads(self.call([*args, '--json'], engine)[1]), data)
 

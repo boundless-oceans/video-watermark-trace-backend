@@ -528,6 +528,8 @@ vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --e
 
 JSON 的 `window_hits` 按时间列出每个命中窗口的 `trace_id`、`window`（`regular` 或 `short`）、`first_sample_ms` 和 `last_sample_ms`。时间为待查视频播放时间，单位毫秒，首尾均指实际采样点。窗口可以重叠或跨越剪辑点，只用于定位复核范围，不能据此断定精确剪辑边界、原录像时刻或外发时间。
 
+开启时间定位后，可先看 `review_intervals`，再用 `window_hits` 核对明细。相同编号的窗口重叠或共用端点时合并，存在时间间隔时分开，不同编号各自保留。每段按首个采样点排序，包含编号、首末采样毫秒值，以及常规窗口和短窗口的命中数 `regular_hits`、`short_hits`。没有命中时两个列表均为空。命中数不代表置信度，区间内也可能出现其他编号。
+
 ## 有限软判决研究原型
 
 `vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。研究能力仅在独立提取 CLI 显式开启，不进入 API 或 Worker，也不会自动改变默认读取结果。

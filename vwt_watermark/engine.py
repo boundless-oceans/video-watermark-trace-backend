@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from .result import ExtractResult, MultiWindowResult, ResearchExtractResult
+from .result import ExtractResult, MultiWindowResult, ResearchExtractResult, review_intervals
 from .media import VideoInfo, validate_thread_limit
 from .recovery import DEFAULT_RECOVERY_AGREEMENT_PERCENT
 from .profile import (LEGACY_PROFILE, EXPERIMENTAL64_PROFILE,
@@ -143,6 +143,7 @@ class VideoSealEngine:
                                        additional_trace_ids=[key for key in short_ids if key not in known])
             if clock:
                 result["window_hits"] = clock.resolve()
+                result["review_intervals"] = review_intervals(result["window_hits"])
             return result
 
     def extract_research(

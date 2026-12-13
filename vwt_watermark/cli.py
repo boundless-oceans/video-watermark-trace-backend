@@ -97,6 +97,8 @@ def main() -> int:
 
 def extract_main() -> int:
     parser = command_parser("vwt-extract", "Extract candidate trace identifiers from a video.")
+    parser.add_argument('--experimental-multi-window', action='store_true',
+                        help='report additional legacy IDs from eight-sample windows for manual review')
     parser.add_argument('--experimental-soft-recovery', action='store_true',
                         help='legacy-only research recovery; keep original and recovered evidence separate')
     parser.add_argument('--experimental-recovery-agreement', type=int, choices=RECOVERY_AGREEMENT_CHOICES,
@@ -106,13 +108,19 @@ def extract_main() -> int:
         parser.error('--experimental-recovery-agreement requires --experimental-soft-recovery')
     if args.experimental_soft_recovery and args.experimental_payload64:
         parser.error('--experimental-soft-recovery cannot be combined with --experimental-payload64')
+    if args.experimental_multi_window:
+        if args.experimental_payload64 or args.experimental_soft_recovery:
+            parser.error('--experimental-multi-window requires legacy extraction without soft recovery')
+        print('vwt-extract: experimental short-window candidates require manual review.', file=sys.stderr)
     if args.experimental_soft_recovery:
         print('vwt-extract: experimental recovery; checksum validation does not authenticate an identity.', file=sys.stderr)
     try:
         ffmpeg, ffprobe = media_tools()
 
         engine = command_engine(args)
-        if args.experimental_soft_recovery:
+        if args.experimental_multi_window:
+            result = engine.extract_multi_window(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        elif args.experimental_soft_recovery:
             result = engine.extract_research(
                 args.input, ffmpeg=ffmpeg, ffprobe=ffprobe,
                 recovery_agreement_percent=args.experimental_recovery_agreement or DEFAULT_RECOVERY_AGREEMENT_PERCENT,
@@ -124,6 +132,12 @@ def extract_main() -> int:
         return 1
     if args.json:
         print(json.dumps(result))
+    elif args.experimental_multi_window:
+        print(f"research_only=True original_result: {result['original_result']['decode_status']}")
+        for match in result['original_result']['matches']:
+            print(f"original: {match['trace_id']}")
+        for identifier in result['additional_trace_ids']:
+            print(f"additional (short window): {identifier}")
     elif args.experimental_soft_recovery:
         print(f"research_only=True method={result['recovery_method']}")
         print(f"recovery_agreement_percent={result['recovery_agreement_percent']}")

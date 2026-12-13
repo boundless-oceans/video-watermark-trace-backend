@@ -52,6 +52,43 @@ class ResearchExtractTests(unittest.TestCase):
         self.assertEqual(state['calls'],1)
         return result
 
+    def test_short_windows_match_offline_scan_across_batches_and_tail(self):
+        from vwt_watermark import extract
+        for length in (8, 9, 12, 15, 16, 25):
+            with self.subTest(length=length):
+                scores = self.window().repeat(13, 1)[:length]
+                chunks = scores.split(3)
+                expected = list(extract.detection_windows(iter(chunks), 8))
+                ids = {}
+                with patch.object(extract, 'read_window', wraps=extract.read_window) as read:
+                    forwarded = list(extract._observe_short_windows(iter(chunks), ids))
+                self.assertTrue(torch.equal(torch.cat(forwarded), scores))
+                self.assertEqual([len(c.args[0]) for c in read.call_args_list], list(map(len, expected)))
+                self.assertEqual(list(ids), [b'abcd'.hex()])
+
+    def test_multi_window_uses_one_detection_pass_and_preserves_original(self):
+        from vwt_watermark.engine import VideoSealEngine
+        from vwt_watermark import extract
+        from vwt_watermark.payload import checked_word
+        a = self.window().repeat(4, 1) * 3
+        bits = [1. if byte & (1 << bit) else -1. for byte in checked_word(b'efgh') * 4
+                for bit in range(7, -1, -1)]
+        scores = torch.cat([a, torch.tensor([bits] * 8), a])
+        calls = []
+
+        def detect(batch, video):
+            calls.append(len(batch))
+            return torch.cat([torch.zeros(len(batch), 1), batch], dim=1)
+
+        engine = VideoSealEngine(SimpleNamespace(chunk_size=5, detect=detect))
+        with (patch.object(extract, 'probe_video', return_value=SimpleNamespace(width=2,height=2,fps=25)),
+              patch.object(extract, 'ffmpeg_process', return_value=nullcontext(SimpleNamespace(stdout=io.BytesIO()))),
+              patch.object(extract, 'frame_batches', return_value=iter(scores.split(5)))):
+            result = engine.extract_multi_window(Path(__file__), ffmpeg='ffmpeg', ffprobe='ffprobe')
+        self.assertEqual(calls, [5, 5, 5, 5, 4])
+        self.assertEqual([m['trace_id'] for m in result['original_result']['matches']], [b'abcd'.hex()])
+        self.assertEqual(result['additional_trace_ids'], [b'efgh'.hex()])
+
     def test_original_and_recovered_evidence_stay_separate(self):
         windows=[self.window(),self.window(error=True)]
         baseline=self.execute(windows,research=False)

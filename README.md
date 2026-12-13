@@ -512,6 +512,18 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 分析采用 Python 双精度重算，零值按 0 判位；接近零时可能与原 Torch float32 判位不同，返回的 `arithmetic` 明确标注这一点。原提取器独立捕获的候选与状态才是实际读取结果。分数幅度和副本一致率均不是校准概率，也不验证水印身份。本工具不校验预期码字的来源，不能用于阴性样本针对已知编号“找答案”。验证见 `tests/test_score_analysis.py`。
 
+## 多窗口提取实验
+
+调查疑似拼接的视频时，可用独立命令检查常规窗口可能漏掉的短片段。
+
+```powershell
+vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-multi-window --json --ffmpeg-threads 2 --ffmpeg-filter-threads 1
+```
+
+命令复用同一次模型推理的分数。当常规窗口大于 8 个采样帧时，增加 8 帧窗口，每次移动 4 帧。采样帧数不对应固定秒数。JSON 中 `research_only` 为真，`original_result` 保留常规提取结果，`additional_trace_ids` 按首次发现顺序列出短窗口新增的去重编号。列表为空也不能排除拼接，尤其是强压缩的短片段。
+
+新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。HTTP 接口和发布回读均沿用常规提取。
+
 ## 有限软判决研究原型
 
 `vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。研究能力仅在独立提取 CLI 显式开启，不进入 API 或 Worker，也不会自动改变默认读取结果。

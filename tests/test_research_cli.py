@@ -63,6 +63,22 @@ class ResearchCliTests(unittest.TestCase):
                 self.assertEqual(error.exception.code,2)
                 media.assert_not_called();load.assert_not_called()
 
+    def test_multi_window_separates_candidates_and_rejects_other_experiments(self):
+        data = dict(research_only=True, original_result=fixture()['original_result'],
+                    additional_trace_ids=['01020304'])
+        engine = SimpleNamespace(extract_multi_window=Mock(return_value=data), extract=Mock())
+        option = '--experimental-multi-window'
+        code, out, err = self.call([option, '--json'], engine)
+        self.assertEqual((code, json.loads(out)), (0, data))
+        self.assertIn('manual review', err)
+        self.assertIn('additional (short window): 01020304', self.call([option], engine)[1])
+        engine.extract.assert_not_called()
+        for other in ('--experimental-soft-recovery', '--experimental-payload64'):
+            with self.assertRaises(SystemExit) as error:
+                self.call([option, other], engine)
+            self.assertEqual(error.exception.code, 2)
+        self.assertEqual(engine.extract_multi_window.call_count, 2)
+
     def test_research_error_has_no_partial_stdout(self):
         engine=SimpleNamespace(extract_research=Mock(side_effect=RuntimeError('failed research')))
         code,out,err=self.call(['--experimental-soft-recovery','--json'],engine)

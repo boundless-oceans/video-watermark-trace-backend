@@ -36,6 +36,24 @@ def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iter
         yield buffer
 
 
+def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None]) -> Iterator[torch.Tensor]:
+    """Forward scores unchanged, keeping only the overlap for the next eight-sample window."""
+    pending = torch.empty((0, COPIES * WORD_BITS))
+    for batch in batches:
+        pending = torch.cat((pending, batch))
+        while len(pending) >= 8:
+            identifier, _ = read_window(pending[:8])
+            if identifier:
+                ids[identifier] = None
+            pending = pending[4:]
+        yield batch
+    # Four samples after a full window are just overlap, not a new tail.
+    if len(pending) > 4:
+        identifier, _ = read_window(pending)
+        if identifier:
+            ids[identifier] = None
+
+
 def repeat_agreement(copies: torch.Tensor, bits: torch.Tensor) -> float:
     return ((copies > 0) == bits).float().mean().item()
 
@@ -62,10 +80,11 @@ def extract_video_with_model(
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
     experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
+    short_ids: dict[str, None] | None = None,
 ) -> ExtractResult:
     return cast(ExtractResult, _extract_video_core(
         source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
-        video=video, time_span=time_span, experimental_payload64=experimental_payload64,
+        video=video, time_span=time_span, experimental_payload64=experimental_payload64, short_ids=short_ids,
         ffmpeg_threads=ffmpeg_threads, ffmpeg_filter_threads=ffmpeg_filter_threads))
 
 
@@ -90,6 +109,7 @@ def _extract_video_core(
     probe_timeout_seconds: int = 30, video: VideoInfo | None = None,
     time_span: tuple[float, float] | None = None, experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0, research: bool = False,
+    short_ids: dict[str, None] | None = None,
     recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
 ) -> ExtractResult | ResearchExtractResult:
     source = source.resolve(strict=True)
@@ -125,6 +145,8 @@ def _extract_video_core(
         predictions = (model.detect(batch, True).reshape(len(batch), 1 + COPIES * WORD_BITS, -1)
                        for batch in frames)
         scores = (pred[:, 1:].mean(dim=2) for pred in predictions)
+        if short_ids is not None and window_size > 8:
+            scores = _observe_short_windows(scores, short_ids)
         for window in detection_windows(scores, window_size):
             saw_frames = True
             trace_id, review_window = read_window(window)

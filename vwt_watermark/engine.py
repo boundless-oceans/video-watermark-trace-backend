@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from .result import ExtractResult, ResearchExtractResult
+from .result import ExtractResult, MultiWindowResult, ResearchExtractResult
 from .media import VideoInfo, validate_thread_limit
 from .recovery import DEFAULT_RECOVERY_AGREEMENT_PERCENT
 from .profile import (LEGACY_PROFILE, EXPERIMENTAL64_PROFILE,
@@ -122,6 +122,20 @@ class VideoSealEngine:
                                         ffmpeg_threads=self._ffmpeg_threads,
                                         ffmpeg_filter_threads=self._ffmpeg_filter_threads)
 
+
+    def extract_multi_window(self, source: Path, *, ffmpeg: str, ffprobe: str) -> MultiWindowResult:
+        if self._experimental_payload64:
+            raise ValueError("Multi-window extraction requires legacy 32-bit identifiers.")
+        from .extract import extract_video_with_model
+
+        short_ids: dict[str, None] = {}
+        original = extract_video_with_model(
+            source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe, short_ids=short_ids,
+            ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
+        )
+        known = {match["trace_id"] for match in original["matches"]}
+        return {"research_only": True, "original_result": original,
+                "additional_trace_ids": [key for key in short_ids if key not in known]}
 
     def extract_research(
         self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,

@@ -16,6 +16,12 @@ class ExtractResult(TypedDict):
     matches: list[TraceMatch]
 
 
+class MultiWindowResult(TypedDict):
+    research_only: Literal[True]
+    original_result: ExtractResult
+    additional_trace_ids: list[str]
+
+
 class RecoveryCandidate(TypedDict):
     trace_id: str
     flipped_positions: list[int]

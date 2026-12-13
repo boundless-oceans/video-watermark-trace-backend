@@ -89,8 +89,12 @@ def embed_video_with_model(
                     marked = embed_on_cuda(model, frames, message)
                 else:
                     marked = model.embed(frames, message, True)
+                # Release large batches before converting pixels or reading the next batch.
+                del frames
                 encoded = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
+                del marked
                 writer.stdin.write(encoded.permute(0, 2, 3, 1).contiguous().numpy().tobytes())
+                del encoded
             writer.stdin.close()
             if not produced:
                 raise ValueError("The input produced no video frames.")

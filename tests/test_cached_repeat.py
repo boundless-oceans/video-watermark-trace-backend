@@ -55,6 +55,16 @@ class CachedRepeatTests(unittest.TestCase):
                     self.assertTrue(torch.equal(actual, expected))
                     self.assertEqual(blender.call_count, int(not verified or scale != 1.))
 
+    def test_clamping_does_not_modify_input_when_blender_returns_a_view(self):
+        self.model.blender = lambda x, p: x[:]
+        cache = self.Cache(self.model)
+        with torch.inference_mode():
+            for size in (4, 3, 2):
+                frames = torch.full((size, 3, 256, 256), 1.25)
+                marked = cache.embed(frames, self.message, True)
+                self.assertTrue(torch.equal(marked, torch.ones_like(frames)))
+                self.assertTrue(torch.all(frames == 1.25))
+
     def test_input_changes_are_rejected_before_cache_is_used(self):
         with torch.inference_mode():
             cache=self.Cache(self.model)

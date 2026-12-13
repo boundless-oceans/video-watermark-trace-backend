@@ -28,8 +28,9 @@ class CachedRepeatEmbedder:
         blender = self.blender
         if getattr(blender, "_vwt_linear_blend", False) is True and blender.scaling_i == 1.0:
             # Avoid allocating a full RGB batch for frames * 1.0.
-            return frames + prediction * blender.scaling_w
-        return blender(frames, prediction)
+            return (frames + prediction * blender.scaling_w).clamp_(0, 1)
+        # A custom blender may return a view of the input.
+        return blender(frames, prediction).clamp(0, 1)
 
     @staticmethod
     def _resize(values: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
@@ -50,7 +51,8 @@ class CachedRepeatEmbedder:
         if self._geometry is None:
             self._geometry, self._message = geometry, message.clone()
 
-        output = torch.empty_like(frames)
+        # Only a batch spanning two prediction groups needs an assembly buffer.
+        output = torch.empty_like(frames) if self._position + len(frames) > self._group_size else None
         offset = 0
         while offset < len(frames):
             count = min(self._group_size - self._position, len(frames) - offset)
@@ -65,10 +67,11 @@ class CachedRepeatEmbedder:
                 self._prediction = self._model.embedder(self._model.rgb2yuv(anchor)[:, :1], message)
             prediction = self._prediction.repeat(count, 1, 1, 1)
             prediction = self._model.attenuation.heatmaps(low, 0.3) * prediction
-            marked = self._blend(part, self._resize(prediction, geometry)).clamp(0, 1)
-            output[offset:offset + count] = marked
+            marked = self._blend(part, self._resize(prediction, geometry))
+            if output is not None:
+                output[offset:offset + count] = marked
             offset += count
             self._position = (self._position + count) % self._group_size
             if self._position == 0:
                 self._prediction = None
-        return output
+        return marked if output is None else output

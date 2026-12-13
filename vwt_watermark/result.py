@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 class TraceMatch(TypedDict):
@@ -16,10 +16,18 @@ class ExtractResult(TypedDict):
     matches: list[TraceMatch]
 
 
+class WindowHit(TypedDict):
+    trace_id: str
+    window: Literal["regular", "short"]
+    first_sample_ms: int
+    last_sample_ms: int
+
+
 class MultiWindowResult(TypedDict):
     research_only: Literal[True]
     original_result: ExtractResult
     additional_trace_ids: list[str]
+    window_hits: NotRequired[list[WindowHit]]
 
 
 class RecoveryCandidate(TypedDict):

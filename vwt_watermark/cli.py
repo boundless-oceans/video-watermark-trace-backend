@@ -97,6 +97,8 @@ def main() -> int:
 
 def extract_main() -> int:
     parser = command_parser("vwt-extract", "Extract candidate trace identifiers from a video.")
+    parser.add_argument('--experimental-window-times', action='store_true',
+                        help='include first and last sample timestamps for each matching window')
     parser.add_argument('--experimental-multi-window', action='store_true',
                         help='report additional legacy IDs from eight-sample windows for manual review')
     parser.add_argument('--experimental-soft-recovery', action='store_true',
@@ -106,6 +108,8 @@ def extract_main() -> int:
     args = parse_args(parser)
     if args.experimental_recovery_agreement is not None and not args.experimental_soft_recovery:
         parser.error('--experimental-recovery-agreement requires --experimental-soft-recovery')
+    if args.experimental_window_times and not args.experimental_multi_window:
+        parser.error('--experimental-window-times requires --experimental-multi-window')
     if args.experimental_soft_recovery and args.experimental_payload64:
         parser.error('--experimental-soft-recovery cannot be combined with --experimental-payload64')
     if args.experimental_multi_window:
@@ -119,7 +123,8 @@ def extract_main() -> int:
 
         engine = command_engine(args)
         if args.experimental_multi_window:
-            result = engine.extract_multi_window(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
+            result = engine.extract_multi_window(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                                                 window_times=args.experimental_window_times)
         elif args.experimental_soft_recovery:
             result = engine.extract_research(
                 args.input, ffmpeg=ffmpeg, ffprobe=ffprobe,
@@ -138,6 +143,9 @@ def extract_main() -> int:
             print(f"original: {match['trace_id']}")
         for identifier in result['additional_trace_ids']:
             print(f"additional (short window): {identifier}")
+        for hit in result.get('window_hits', []):
+            print(f"{hit['window']} {hit['trace_id']} samples: "
+                  f"{hit['first_sample_ms']}..{hit['last_sample_ms']} ms")
     elif args.experimental_soft_recovery:
         print(f"research_only=True method={result['recovery_method']}")
         print(f"recovery_agreement_percent={result['recovery_agreement_percent']}")

@@ -89,6 +89,22 @@ class ResearchExtractTests(unittest.TestCase):
         self.assertEqual([m['trace_id'] for m in result['original_result']['matches']], [b'abcd'.hex()])
         self.assertEqual(result['additional_trace_ids'], [b'efgh'.hex()])
 
+    def test_window_clock_handles_irregular_samples_and_rejects_broken_timing(self):
+        from vwt_watermark.extract import WindowClock
+        with TemporaryDirectory() as folder:
+            clock = WindowClock(Path(folder) / 'pts')
+            clock.count = 3
+            clock.hits = [(1, 2, 'abcd', 'short'), (0, 2, 'efgh', 'regular')]
+            clock.path.write_text('0 0\n1 160000\n2 410600\n')
+            self.assertEqual(clock.resolve(), [
+                dict(trace_id='efgh', window='regular', first_sample_ms=0, last_sample_ms=411),
+                dict(trace_id='abcd', window='short', first_sample_ms=160, last_sample_ms=411),
+            ])
+            for invalid in ('0 0\n1 100', '0 0\n2 100\n3 200', '0 0\n1 100\n2 100', '0 N/A'):
+                clock.path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    clock.resolve()
+
     def test_original_and_recovered_evidence_stay_separate(self):
         windows=[self.window(),self.window(error=True)]
         baseline=self.execute(windows,research=False)

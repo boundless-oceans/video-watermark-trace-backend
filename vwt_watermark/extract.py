@@ -2,14 +2,14 @@
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import torch
 
 from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
 from .payload64 import decode_payload_candidates
-from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceMatch
+from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceMatch, WindowHit
 from .recovery import (
     DEFAULT_RECOVERY_AGREEMENT_PERCENT, RECOVERY_AGREEMENT_CHOICES, RECOVERY_METHOD, recover_legacy_scores,
 )
@@ -36,15 +36,44 @@ def detection_windows(batches: Iterator[torch.Tensor], window_size: int) -> Iter
         yield buffer
 
 
-def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None]) -> Iterator[torch.Tensor]:
+class WindowClock:
+    """Match decoder output ordinals to PTS from the same FFmpeg invocation."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.count = 0
+        self.hits: list[tuple[int, int, str, Literal["regular", "short"]]] = []
+
+    def resolve(self) -> list[WindowHit]:
+        times = []
+        with self.path.open(encoding="ascii") as stream:
+            for line in stream:
+                index, pts = map(int, line.split())
+                if index != len(times) or (times and pts <= times[-1]) or pts < 0:
+                    raise ValueError("Invalid sample timestamps.")
+                times.append(pts)
+        if len(times) != self.count:
+            raise ValueError("Sample timestamps do not match decoded frames.")
+        return [WindowHit(trace_id=identifier, window=kind,
+                          first_sample_ms=(times[first] + 500) // 1000,
+                          last_sample_ms=(times[last] + 500) // 1000)
+                for first, last, identifier, kind in sorted(self.hits)]
+
+
+def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None],
+                           clock: WindowClock | None = None) -> Iterator[torch.Tensor]:
     """Forward scores unchanged, keeping only the overlap for the next eight-sample window."""
     pending = torch.empty((0, COPIES * WORD_BITS))
+    start = 0
     for batch in batches:
         pending = torch.cat((pending, batch))
         while len(pending) >= 8:
             identifier, _ = read_window(pending[:8])
             if identifier:
                 ids[identifier] = None
+                if clock is not None:
+                    clock.hits.append((start, start + 7, identifier, "short"))
+            start += 4
             pending = pending[4:]
         yield batch
     # Four samples after a full window are just overlap, not a new tail.
@@ -52,6 +81,8 @@ def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None]
         identifier, _ = read_window(pending)
         if identifier:
             ids[identifier] = None
+            if clock is not None:
+                clock.hits.append((start, start + len(pending) - 1, identifier, "short"))
 
 
 def repeat_agreement(copies: torch.Tensor, bits: torch.Tensor) -> float:
@@ -81,10 +112,11 @@ def extract_video_with_model(
     experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
     short_ids: dict[str, None] | None = None,
+    clock: WindowClock | None = None,
 ) -> ExtractResult:
     return cast(ExtractResult, _extract_video_core(
         source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
-        video=video, time_span=time_span, experimental_payload64=experimental_payload64, short_ids=short_ids,
+        video=video, time_span=time_span, experimental_payload64=experimental_payload64, short_ids=short_ids, clock=clock,
         ffmpeg_threads=ffmpeg_threads, ffmpeg_filter_threads=ffmpeg_filter_threads))
 
 
@@ -110,6 +142,7 @@ def _extract_video_core(
     time_span: tuple[float, float] | None = None, experimental_payload64: bool = False,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0, research: bool = False,
     short_ids: dict[str, None] | None = None,
+    clock: WindowClock | None = None,
     recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
 ) -> ExtractResult | ResearchExtractResult:
     source = source.resolve(strict=True)
@@ -127,6 +160,9 @@ def _extract_video_core(
     else:
         decoder = frame_decoder(ffmpeg, source, filters, time_span=time_span,
                                 threads=ffmpeg_threads, filter_threads=ffmpeg_filter_threads)
+    if clock is not None:
+        decoder[-1:-1] = ["-enc_time_base", "1:1000000", "-stats_mux_pre", str(clock.path),
+                          "-stats_mux_pre_fmt", "{n} {pts}"]
     window_size = max(1, round(min(video.fps, SAMPLE_FPS) * WINDOW_SECONDS))
     matches: dict[str, TraceMatch] = {}
     needs_review = False
@@ -146,10 +182,15 @@ def _extract_video_core(
                        for batch in frames)
         scores = (pred[:, 1:].mean(dim=2) for pred in predictions)
         if short_ids is not None and window_size > 8:
-            scores = _observe_short_windows(scores, short_ids)
-        for window in detection_windows(scores, window_size):
+            scores = _observe_short_windows(scores, short_ids, clock)
+        for ordinal, window in enumerate(detection_windows(scores, window_size)):
             saw_frames = True
             trace_id, review_window = read_window(window)
+            if clock is not None:
+                first = ordinal * max(1, window_size // 2)
+                clock.count = first + len(window)
+                if trace_id:
+                    clock.hits.append((first, clock.count - 1, trace_id, "regular"))
             identifiers = [trace_id] if trace_id is not None else []
             if experimental_payload64:
                 identifiers.extend(candidate.identifier.hex()

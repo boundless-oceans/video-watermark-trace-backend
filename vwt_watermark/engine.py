@@ -123,19 +123,27 @@ class VideoSealEngine:
                                         ffmpeg_filter_threads=self._ffmpeg_filter_threads)
 
 
-    def extract_multi_window(self, source: Path, *, ffmpeg: str, ffprobe: str) -> MultiWindowResult:
+    def extract_multi_window(self, source: Path, *, ffmpeg: str, ffprobe: str,
+                             window_times: bool = False) -> MultiWindowResult:
         if self._experimental_payload64:
             raise ValueError("Multi-window extraction requires legacy 32-bit identifiers.")
-        from .extract import extract_video_with_model
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        from .extract import WindowClock, extract_video_with_model
 
         short_ids: dict[str, None] = {}
-        original = extract_video_with_model(
-            source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe, short_ids=short_ids,
-            ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
-        )
-        known = {match["trace_id"] for match in original["matches"]}
-        return {"research_only": True, "original_result": original,
-                "additional_trace_ids": [key for key in short_ids if key not in known]}
+        with TemporaryDirectory() if window_times else nullcontext() as folder:
+            clock = WindowClock(Path(folder) / "samples.txt") if folder else None
+            original = extract_video_with_model(
+                source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe, short_ids=short_ids, clock=clock,
+                ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
+            )
+            known = {match["trace_id"] for match in original["matches"]}
+            result = MultiWindowResult(research_only=True, original_result=original,
+                                       additional_trace_ids=[key for key in short_ids if key not in known])
+            if clock:
+                result["window_hits"] = clock.resolve()
+            return result
 
     def extract_research(
         self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,

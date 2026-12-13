@@ -524,6 +524,10 @@ vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --e
 
 新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。HTTP 接口和发布回读均沿用常规提取。
 
+在上述命令末尾追加 `--experimental-window-times` 可定位需要回看的片段。该选项需要 FFmpeg 支持 `-stats_mux_pre`，从解码输出记录采样帧的显示时间戳，时间戳缺失、乱序或与帧数不符时命令失败。未开启时沿用原有输出。
+
+JSON 的 `window_hits` 按时间列出每个命中窗口的 `trace_id`、`window`（`regular` 或 `short`）、`first_sample_ms` 和 `last_sample_ms`。时间为待查视频播放时间，单位毫秒，首尾均指实际采样点。窗口可以重叠或跨越剪辑点，只用于定位复核范围，不能据此断定精确剪辑边界、原录像时刻或外发时间。
+
 ## 有限软判决研究原型
 
 `vwt_watermark.recovery.recover_legacy_scores(scores)` 只接收 64 个有限聚合分数的列表/元组，不是 N×256 原始窗口，也不接收预期编号。核心函数已纳入安装包；源码目录中的 `scripts.soft_recovery` 保留同一函数的兼容导入。研究能力仅在独立提取 CLI 显式开启，不进入 API 或 Worker，也不会自动改变默认读取结果。

@@ -26,7 +26,10 @@ def load_model(path: Path) -> torch.jit.ScriptModule:
         if digest.hexdigest() != MODEL_SHA256:
             raise ValueError("Expected the official VideoSeal y_256b_img.jit checkpoint.")
         checkpoint.seek(0)
-        return torch.jit.load(checkpoint, map_location="cpu").eval()
+        model = torch.jit.load(checkpoint, map_location="cpu").eval()
+        # Only the pinned checkpoint is known to implement a plain weighted sum.
+        model.blender._vwt_linear_blend = True
+        return model
 
 
 def embed_on_cuda(model: torch.jit.ScriptModule, frames: torch.Tensor, message: torch.Tensor) -> torch.Tensor:

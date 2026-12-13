@@ -39,6 +39,22 @@ class CachedRepeatTests(unittest.TestCase):
                 torch.testing.assert_close(actual,expected[:,None,None,None].expand_as(actual),rtol=0,atol=3e-8)
                 self.assertEqual(self.model.step_size,4)
 
+    def test_only_verified_unit_scale_skips_original_blender(self):
+        from unittest.mock import Mock
+        frames = torch.full((3, 3, 256, 256), .25)
+        with torch.inference_mode():
+            for verified, scale in ((False, 1.), (True, .75), (True, 1.)):
+                with self.subTest(verified=verified, scale=scale):
+                    blender = Mock(side_effect=lambda x, p: x * scale + p * .4)
+                    blender.scaling_i, blender.scaling_w = scale, .4
+                    if verified:
+                        blender._vwt_linear_blend = True
+                    self.model.blender = blender
+                    actual = self.Cache(self.model).embed(frames, self.message, True)
+                    expected = frames * scale + ((frames[:, :1] + .1) * .5) * .4
+                    self.assertTrue(torch.equal(actual, expected))
+                    self.assertEqual(blender.call_count, int(not verified or scale != 1.))
+
     def test_input_changes_are_rejected_before_cache_is_used(self):
         with torch.inference_mode():
             cache=self.Cache(self.model)

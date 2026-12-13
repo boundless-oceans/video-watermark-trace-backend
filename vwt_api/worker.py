@@ -153,6 +153,10 @@ def verify_export_watermark(
 ) -> tuple[bool, str]:
     from vwt_watermark.media import probe_video, sample_positions
 
+    def matches_only_expected(result: ExtractResult) -> bool:
+        # Investigation can report multiple IDs, but a published copy must identify one source.
+        return {match["trace_id"] for match in result["matches"]} == {trace_id}
+
     window_seconds = engine.window_seconds
     timeout = settings.probe_timeout_seconds
     minimum = settings.export_sample_min_seconds
@@ -165,7 +169,7 @@ def verify_export_watermark(
             for offset in sample_positions(duration, window_seconds):
                 sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
                                         time_span=(offset, window_seconds))
-                if [match["trace_id"] for match in sample["matches"]] != [trace_id]:
+                if not matches_only_expected(sample):
                     break
             else:
                 return True, "sampled"
@@ -174,7 +178,7 @@ def verify_export_watermark(
 
     full = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe,
                           probe_timeout_seconds=timeout, video=video)
-    return any(match["trace_id"] == trace_id for match in full["matches"]), method
+    return matches_only_expected(full), method
 
 
 def process_playback_job(

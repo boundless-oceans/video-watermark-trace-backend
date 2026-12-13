@@ -71,6 +71,15 @@ class WorkerReadbackTests(unittest.TestCase):
         self.assertFalse(kept)
         self.assertEqual(windows, [(0, 2), None])
 
+    def test_conflicting_full_scan_deletes_export_even_when_expected_id_is_present(self):
+        for seconds, samples in ((8, []), (50, [readback()])):
+            for ids in ((TRACE_ID, OTHER_ID), (OTHER_ID, TRACE_ID)):
+                with self.subTest(seconds=seconds, ids=ids):
+                    outcome, kept, windows = self.prepare(seconds, [*samples, readback(*ids)])
+                    self.assertFalse(kept)
+                    self.assertEqual(outcome.code, "watermark_verification_failed")
+                    self.assertIsNone(windows[-1])
+
     def test_short_unknown_and_disabled_all_use_full_scan(self):
         for seconds, minimum in ((8, 30), (None, 30), (50, 0)):
             with self.subTest(seconds=seconds, minimum=minimum):

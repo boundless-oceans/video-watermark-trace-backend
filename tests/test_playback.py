@@ -183,14 +183,14 @@ class PlaybackTests(unittest.TestCase):
         self.assertFalse((self.data / "artifacts").exists())
 
     def test_failed_readback_or_revocation_does_not_yield_or_leave_media(self):
-        for revoke in (False, True):
-            with self.subTest(revoke=revoke):
+        for revoke, ids in ((False, ["12345678"]), (False, ["31f4e1bf", "12345678"]), (True, ["31f4e1bf"])):
+            with self.subTest(revoke=revoke, ids=ids):
                 def embed(source, output, payload, **kwargs):
                     output.write_bytes(b"marked")
                     if revoke:
                         self.grant(False)
 
-                matches = [{"trace_id": "31f4e1bf" if revoke else "12345678"}]
+                matches = [{"trace_id": identifier} for identifier in ids]
                 engine = SimpleNamespace(embed=embed, window_seconds=2,
                                          extract=Mock(return_value={"matches": matches}))
                 error = PlaybackUnavailable if revoke else RuntimeError

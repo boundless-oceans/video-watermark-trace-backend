@@ -160,7 +160,26 @@ def submit_event(base: str, token: str, event: TerminalEventInput) -> int:
         return response.status
 
 
-def _destination(path: Path, journal: Path) -> Path:
+def _volume_info(directory: Path) -> tuple[int, str]:
+    """Resolve the hosting volume, including directories below volume mount points."""
+    kernel = ctypes.windll.kernel32
+    root = ctypes.create_unicode_buffer(32768)
+    name = ctypes.create_unicode_buffer(64)
+    for function, path, buffer in (
+        (kernel.GetVolumePathNameW, str(directory), root),
+        (kernel.GetVolumeNameForVolumeMountPointW, root, name),
+    ):
+        function.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        if not function(path, buffer, len(buffer)):
+            raise DestinationError("无法确认存储卷，请检查本地回执目录和目标 U 盘。")
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = [ctypes.c_wchar_p]
+    drive_type.restype = ctypes.c_uint
+    return drive_type(root.value), name.value.casefold()
+
+
+def _destination(path: Path, journal: Path) -> tuple[Path, str, str]:
     if os.name != "nt":
         raise DestinationError("写盘命令需要在 Windows 上运行。")
     if (not path.is_absolute() or path.suffix.lower() != ".mp4"
@@ -172,14 +191,17 @@ def _destination(path: Path, journal: Path) -> Path:
         raise DestinationError("目标目录不可访问，请确认 U 盘已挂载且目录存在。") from None
     if not parent.is_dir() or parent.anchor.casefold() != path.anchor.casefold():
         raise DestinationError("请选择位于目标盘符上的现有目录。")
-    drive_type = ctypes.windll.kernel32.GetDriveTypeW
-    drive_type.argtypes = [ctypes.c_wchar_p]
-    drive_type.restype = ctypes.c_uint
-    if drive_type(parent.anchor) != 2:
+    target_type, target_id = _volume_info(parent)
+    if target_type != 2:  # DRIVE_REMOVABLE
         raise DestinationError("Windows 未将目标盘符识别为可移动驱动器，请选择 U 盘盘符。")
     if journal.anchor.casefold() == parent.anchor.casefold():
         raise DestinationError("请把审计回执保存到与写入目标不同的盘符。")
-    return parent / path.name
+    if not journal.parent.is_dir():
+        raise DestinationError("请先创建本地审计回执目录。")
+    journal_type, journal_id = _volume_info(journal.parent)
+    if journal_type != 3 or journal_id == target_id:  # DRIVE_FIXED
+        raise DestinationError("审计回执和下载临时文件必须保存在本地固定磁盘。")
+    return parent / path.name, target_id, journal_id
 
 
 def _token(name: str) -> str:
@@ -213,11 +235,13 @@ def main(argv: list[str] | None = None) -> int:
         journal = args.receipt.resolve()
         if args.command == "write":
             artifact_id = TypeAdapter(ArtifactId).validate_python(args.artifact_id)
-            destination = _destination(args.destination, journal)
+            destination, target_id, journal_id = _destination(args.destination, journal)
             if journal.exists():
                 raise FileExistsError
             with TemporaryFile(dir=journal.parent) as download:
                 _download(base, artifact_id, _token("VWT_EXPORT_TOKEN"), download)
+                if _destination(args.destination, journal) != (destination, target_id, journal_id):
+                    raise DestinationError("下载期间存储卷或目标目录发生变化，请重新选择后再写入。")
                 event = write_with_receipt(download, destination, journal, artifact_id, base, args.device_label)
         else:
             event = load_receipt(journal, base)

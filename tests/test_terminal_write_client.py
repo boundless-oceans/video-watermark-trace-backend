@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -77,6 +77,56 @@ class TerminalWriteClientTests(unittest.TestCase):
         self.assertIn("请选择 U 盘", error.getvalue())
         download.assert_not_called()
         self.assertFalse(self.journal.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows volume selection")
+    def test_only_separate_fixed_volume_can_hold_download_and_receipt(self):
+        # Fake only the volume lookup. No removable device is accessed.
+        journal = PureWindowsPath("Z:/receipt.json" if self.target.drive.upper() != "Z:" else "Y:/receipt.json")
+        with patch.object(PureWindowsPath, "is_dir", create=True, return_value=True):
+            for volume in [(2, "usb2"), (4, "remote"), (0, "unknown"), (3, "usb")]:
+                with self.subTest(volume=volume), patch.object(
+                    client, "_volume_info", side_effect=[(2, "usb"), volume]
+                ), self.assertRaises(client.DestinationError):
+                    client._destination(self.target, journal)
+            with patch.object(client, "_volume_info", side_effect=[(2, "usb"), (3, "local")]):
+                self.assertEqual(client._destination(self.target, journal), (self.target, "usb", "local"))
+
+    def test_stable_destination_is_rechecked_before_write_and_report(self):
+        token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
+
+        def download(base, artifact, credential, output):
+            output.write(b"test video")
+            output.seek(0)
+
+        with (patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token, "VWT_EXPORT_TOKEN": "test"}),
+              patch.object(client, "_destination", return_value=(self.target, "usb", "local")) as select,
+              patch.object(client, "_download", side_effect=download),
+              patch.object(client, "submit_event", return_value=201) as submit, redirect_stdout(io.StringIO())):
+            code = client.main(["--server", self.base, "write", self.artifact,
+                                "--destination", str(self.target), "--receipt", str(self.journal)])
+        self.assertEqual(code, 0)
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(self.target.read_bytes(), b"test video")
+        event = client.load_receipt(self.journal, self.base)
+        self.assertEqual(event.readback, "matched")
+        submit.assert_called_once_with(self.base, token, event)
+
+    def test_changed_volume_or_directory_during_download_prevents_write(self):
+        token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
+        before = (self.target, "usb", "local")
+        for after in ((self.target, "replacement", "local"), (self.target, "usb", "changed"),
+                      (self.target.with_name("other.mp4"), "usb", "local"), client.DestinationError("已拔出")):
+            with (self.subTest(after=after), redirect_stderr(io.StringIO()),
+                  patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token, "VWT_EXPORT_TOKEN": "test"}),
+                  patch.object(client, "_destination", side_effect=[before, after]),
+                  patch.object(client, "_download") as download, patch.object(client, "submit_event") as submit):
+                code = client.main(["--server", self.base, "write", self.artifact,
+                                    "--destination", str(self.target), "--receipt", str(self.journal)])
+                self.assertEqual(code, 1)
+                download.assert_called_once()
+                submit.assert_not_called()
+                self.assertFalse(self.journal.exists())
+                self.assertFalse(self.target.exists())
 
     def test_plain_http_is_limited_to_loopback(self):
         self.assertEqual(client.server_url(self.base + "/"), self.base)

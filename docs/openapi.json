@@ -571,7 +571,7 @@
       "post": {
         "operationId": "checkTerminalWrite",
         "summary": "受控写盘前核对个人账号、终端和成品资格",
-        "description": "仅供本地账号模式的受控终端使用。下载前与写盘前分别检查。个人账号须有 watermark:embed 权限，并与已启用的 terminal 类型终端绑定，且成品当前可下载。检查不生成写盘事件，不授予离线写入权。网页无需持有终端凭证。",
+        "description": "仅供本地账号模式的受控终端使用。下载前与写盘前分别检查。个人账号须有 watermark:embed 权限，并与已启用的 terminal 类型终端绑定，且成品当前可下载。符合上述条件但卷未登记或已撤销时，服务端在该成品的溯源记录下添加 blocked 策略事件。检查成功不生成写盘事件，也不授予离线写入权。网页无需持有终端凭证。",
         "security": [{"LocalBearer": [], "WriteTerminalToken": []}],
         "parameters": [
           {

@@ -1,12 +1,13 @@
 import json
 import os
+import sqlite3
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
@@ -102,16 +103,65 @@ class TerminalAuditTests(unittest.TestCase):
         self.assertEqual(response.content, b"")
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertEqual(response.headers["X-VWT-Volume-Fingerprint"], fingerprint)
+        self.assertEqual(self.query().json()["items"], [])
         terminal_audit.set_volume_allowed(self.data, self.terminal_id, fingerprint, allowed=False)
         self.assertEqual(self.client.post(route, headers=headers).status_code, 403)
         terminal_audit.set_volume_allowed(self.data, self.terminal_id, fingerprint, allowed=True)
-        self.assertEqual(self.query().json()["items"], [])
+        blocked, = self.query().json()["items"]
+        self.assertEqual(blocked["failure_code"], "policy_denied")
+        self.assertIn("已撤销", blocked["device_label"])
         with open_database(self.data) as db, db:
             db.execute("UPDATE export_records SET artifact_expires_at='2000-01-01T00:00:00Z'")
         self.assertEqual(self.client.post(route, headers=headers).status_code, 404)
         self.assertEqual(self.post().status_code, 201)  # A delayed receipt can still be reported.
         terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
         self.assertEqual(self.client.post(route, headers=headers).status_code, 401)
+
+    def test_unknown_volume_denial_is_traceable_only_for_an_available_owned_export(self):
+        route = f"/api/v1/artifacts/{self.artifact}/write-check"
+        personal = accounts.issue_token(self.data, self.exporter.account_id, ttl_hours=1, actor="test").token
+        fingerprint = "abcd" * 16
+        headers = {"Authorization": "Bearer " + personal, "X-VWT-Terminal-Token": self.issued["token"],
+                   "X-VWT-Volume-Fingerprint": fingerprint}
+        with open_database(self.data) as db, db:
+            job = db.execute("SELECT job_id FROM export_records WHERE artifact_id=?", (self.artifact,)).fetchone()
+            db.execute("UPDATE export_records SET artifact_expires_at='2099-01-01T00:00:00Z'")
+        path = export_path(self.data, job["job_id"])
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"test")
+        foreign, foreign_trace = self.export(self.other.account_id, "2")
+        self.assertEqual(self.client.post(route.replace(self.artifact, foreign), headers=headers).status_code, 403)
+        self.assertEqual(self.query(trace=foreign_trace).json()["items"], [])
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 403)
+        event, = self.query().json()["items"]
+        self.assertEqual((event["outcome"], event["failure_code"], event["readback"]),
+                         ("blocked", "policy_denied", "not_checked"))
+        self.assertEqual(event["occurred_at"], event["received_at"])
+        self.assertEqual(event["actor_account_id"], self.exporter.account_id)
+        self.assertEqual(event["terminal_id"], self.terminal_id)
+        self.assertEqual(event["artifact_id"], self.artifact)
+        self.assertEqual(event["trace_id"], self.trace)
+        self.assertIn("未登记", event["device_label"])
+        self.assertIn(fingerprint[:12], event["device_label"])
+        with open_database(self.data) as db:
+            audit = db.execute("SELECT * FROM audit_events WHERE request_id=?",
+                               (UUID(event["event_id"]).hex,)).fetchone()
+        self.assertEqual((audit["event_type"], audit["resource_id"], audit["outcome"], audit["status_code"]),
+                         ("terminal_write_checked", self.artifact, "denied", 403))
+        for secret in (fingerprint, personal, self.issued["token"]):
+            self.assertNotIn(secret, json.dumps([event, dict(audit)]))
+
+        append = terminal_audit._append_event
+
+        def fail_after_insert(db, item):
+            append(db, item)
+            raise sqlite3.OperationalError("test rollback")
+
+        with patch.object(terminal_audit, "_append_event", side_effect=fail_after_insert):
+            response = self.client.post(route, headers=headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"]["code"], "service_unavailable")
+        self.assertEqual(self.query().json()["items"], [event])
 
     def test_report_duplicate_query_and_cursor(self):
         self.assertEqual(self.query().json(), {"items": [], "next_cursor": None})

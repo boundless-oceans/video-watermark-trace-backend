@@ -14,7 +14,8 @@ from vwt_watermark.payload import TRACE_BYTES
 
 from .storage import open_database
 
-AccessEvent = Literal["artifact_download_requested", "trace_lookup", "playback_requested", "playback_media_requested"]
+AccessEvent = Literal["artifact_download_requested", "trace_lookup", "playback_requested",
+                      "playback_media_requested", "terminal_write_checked"]
 
 
 def initialize_audit(data_dir: Path) -> None:

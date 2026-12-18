@@ -271,7 +271,7 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 登记和签发时使用命令返回的编号替换占位符。实际操作按需运行撤销或停用命令。联调模拟终端登记时加 `--source simulation`。凭证有效期沿用 `auth_token_ttl_hours`，签发时输出明文，交给终端组件保存。
 
-终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。写盘和回读状态由登记终端报告，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
+终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。实际写盘和回读状态由登记终端报告，卷白名单拒绝由服务端记录，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
 
 #### Windows 受控写盘
 
@@ -292,7 +292,11 @@ python -m vwt_api.terminal_cli allow-volume $terminalId $fingerprint
 python -m vwt_api.terminal_cli list-volumes $terminalId
 ```
 
-需要撤销时执行 `python -m vwt_api.terminal_cli revoke-volume $terminalId $fingerprint`。列表中 `revoked_at` 非空表示已撤销。再次授权会更新当前登记。两次预检均须收到 HTTP 204 且 `X-VWT-Volume-Fingerprint` 响应头与请求一致。卷未授权、旧版服务未确认摘要、检查超时、凭证撤销或成品过期时，命令退出 1，不创建目标文件、回执或写盘事件。`retry` 只补报既有回执，无需重新下载成品。
+需要撤销时执行 `python -m vwt_api.terminal_cli revoke-volume $terminalId $fingerprint`。列表中 `revoked_at` 非空表示已撤销。再次授权会更新当前登记。两次预检均须收到 HTTP 204 且 `X-VWT-Volume-Fingerprint` 响应头与请求一致。卷未授权、旧版服务未确认摘要、检查超时、凭证撤销或成品过期时，命令退出 1，客户端不创建目标文件或回执，也不上报写盘结果。`retry` 只补报既有回执，无需重新下载成品。
+
+服务端核实终端绑定和本人可下载成品后，若卷未登记或已撤销，每次拒绝预检都在对应溯源编号下记录一条 `blocked / policy_denied` 事件。设备标签只附卷摘要前 12 位。预检成功、身份不符或成品不可用时只记请求审计。预检拒绝仅说明服务端未授权，不能证明发生了实际写入或 Windows 系统级拦截。
+
+可用 `python -m vwt_api.audit --event-type terminal_write_checked --resource-id $artifactId` 查询请求审计。核实服务端拒绝时，将事件的 `event_id` 去掉连字符后与 `request_id` 匹配，并核对账号、成品和 403 状态，避免仅凭终端可填写的设备标签判断来源。
 
 摘要来自本机 Windows 卷 GUID 路径，盘符和手填标签不参与授权。更换终端或重新格式化后需重新核对。写盘事件的 `device_label` 附加摘要前 12 位，手填标签最多 49 个字符。该字段用于查档提示。服务端依赖受控客户端上报，无法据此验证物理硬件身份。预检不能阻止其他应用写盘，也无法撤回最终检查后已写出的数据。
 

@@ -100,6 +100,7 @@ request_logger.propagate = False
 request_logger.addHandler(logging.StreamHandler())
 
 AUDITED_OPERATIONS: dict[tuple[str, str], tuple[AccessEvent, str]] = {
+    ("POST", "checkTerminalWrite"): ("terminal_write_checked", "artifact_id"),
     ("GET", "downloadArtifact"): ("artifact_download_requested", "artifact_id"),
     ("GET", "getTrace"): ("trace_lookup", "trace_id"),
     ("POST", "startPlayback"): ("playback_requested", "recording_id"),
@@ -208,6 +209,7 @@ def create_app() -> FastAPI:
     async def log_request(request: Request, call_next: RequestResponseEndpoint) -> Response:
         started = perf_counter()
         request_id = uuid4().hex
+        request.state.request_id = request_id
         status_code = 500
         try:
             response = await call_next(request)
@@ -511,6 +513,7 @@ def create_app() -> FastAPI:
                   404: {"description": "artifact_not_found"}, 422: {"description": "invalid_request"},
               })
     async def check_write(
+        request: Request,
         artifact_id: ArtifactId, account: Annotated[Account, Depends(authenticated_account)],
         fingerprint: Annotated[str, Header(alias="X-VWT-Volume-Fingerprint", pattern=r"^[0-9a-f]{64}$")],
         terminal_token: Annotated[str | None, Header(alias="X-VWT-Terminal-Token")] = None,
@@ -522,7 +525,7 @@ def create_app() -> FastAPI:
             raise Unauthorized
         try:
             await run_in_threadpool(check_terminal_write, settings.data_dir, terminal_token,
-                                    account.account_id, artifact_id, fingerprint)
+                                    account.account_id, artifact_id, fingerprint, request.state.request_id)
         except ApiError as error:
             if error.status == 401:
                 raise Unauthorized from None

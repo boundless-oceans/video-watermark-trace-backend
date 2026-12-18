@@ -200,19 +200,43 @@ def _require_terminal(db: sqlite3.Connection, token: str, now: datetime) -> sqli
     return credential
 
 
-def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_id: str, fingerprint: str) -> None:
-    """Authorize a new copy without recording a write or changing retry eligibility."""
+def _append_event(db: sqlite3.Connection, event: TerminalEvent) -> None:
+    db.execute("""INSERT INTO terminal_write_events(terminal_id, event_id, trace_id, event_json)
+                  VALUES (?, ?, ?, ?)""", (event.terminal_id, str(event.event_id), event.trace_id,
+                                           event.model_dump_json(exclude_none=True)))
+
+
+def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_id: str,
+                         fingerprint: str, request_id: str) -> None:
+    """Record a verified volume denial without claiming that any bytes were written."""
     with open_database(data_dir) as db, db:
-        db.execute("BEGIN")
+        db.execute("BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc)
         credential = _require_terminal(db, token, now)
         if credential["source"] != "terminal" or credential["account_id"] != account_id:
             raise ApiError(403, "forbidden", "当前终端不能为该账号写盘。")
-        if db.execute("""SELECT 1 FROM terminal_volumes
-                         WHERE terminal_id = ? AND fingerprint = ? AND revoked_at IS NULL""",
-                      (credential["terminal_id"], fingerprint)).fetchone() is None:
-            raise ApiError(403, "forbidden", "目标存储卷未获当前终端授权。")
-        require_available_export(db, data_dir, account_id, artifact_id, now=now)
+        volume = db.execute("SELECT revoked_at FROM terminal_volumes WHERE terminal_id=? AND fingerprint=?",
+                            (credential["terminal_id"], fingerprint)).fetchone()
+        allowed = volume is not None and volume["revoked_at"] is None
+        try:
+            export = require_available_export(db, data_dir, account_id, artifact_id, now=now)
+        except ApiError as error:
+            # Keep the same 403 for unapproved volumes regardless of artifact ownership.
+            if allowed or error.status != 404:
+                raise
+        else:
+            if allowed:
+                return
+            reason = "未登记" if volume is None else "已撤销"
+            _append_event(db, TerminalEvent(
+                event_id=UUID(request_id), artifact_id=artifact_id, trace_id=export["trace_id"],
+                occurred_at=now, received_at=now, actor_account_id=account_id,
+                terminal_id=credential["terminal_id"], source="terminal",
+                device_label=f"写盘预检·卷{reason} [{fingerprint[:12]}]",
+                outcome="blocked", failure_code="policy_denied", readback="not_checked",
+            ))
+    # Raising inside the transaction would roll back the denial record.
+    raise ApiError(403, "forbidden", "目标存储卷未获当前终端授权。")
 
 
 def record_event(data_dir: Path, token: str, incoming: TerminalEventInput) -> tuple[TerminalEvent, bool]:
@@ -238,9 +262,7 @@ def record_event(data_dir: Path, token: str, incoming: TerminalEventInput) -> tu
             if existing != candidate.model_copy(update={"received_at": existing.received_at}):
                 raise ApiError(409, "terminal_event_conflict", "同一事件编号已有不同内容。")
             return existing, False
-        db.execute("""INSERT INTO terminal_write_events(terminal_id, event_id, trace_id, event_json)
-                      VALUES (?, ?, ?, ?)""", (terminal_id, str(candidate.event_id), trace_id,
-                                               candidate.model_dump_json(exclude_none=True)))
+        _append_event(db, candidate)
         return candidate, True
 
 

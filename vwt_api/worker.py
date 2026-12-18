@@ -170,8 +170,11 @@ def verify_export_watermark(
             for offset in sample_positions(duration, window_seconds):
                 sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
                                         time_span=(offset, window_seconds))
-                if not matches_only_expected(sample):
+                if not sample["matches"]:
                     break
+                if not matches_only_expected(sample):
+                    # Full-scan windows can miss an ID already decoded by a targeted seek.
+                    return False, "sample_conflict"
             else:
                 return True, "sampled"
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):

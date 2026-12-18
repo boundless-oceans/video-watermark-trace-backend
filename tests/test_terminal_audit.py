@@ -70,15 +70,24 @@ class TerminalAuditTests(unittest.TestCase):
 
         auth = {"Authorization": personal(self.exporter)}
         terminal = {"X-VWT-Terminal-Token": self.issued["token"]}
-        headers = auth | terminal
+        fingerprint = "a" * 64
+        volume = {"X-VWT-Volume-Fingerprint": fingerprint}
+        headers = auth | terminal | volume
+        for invalid in ({}, {"X-VWT-Volume-Fingerprint": "USB-01"}):
+            self.assertEqual(self.client.post(route, headers=auth | terminal | invalid).status_code, 422)
         for incomplete in (auth, terminal):
-            self.assertEqual(self.client.post(route, headers=incomplete).status_code, 401)
+            self.assertEqual(self.client.post(route, headers=incomplete | volume).status_code, 401)
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 403)
+        other = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+        terminal_audit.set_volume_allowed(self.data, other, fingerprint, allowed=True)
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 403)
+        terminal_audit.set_volume_allowed(self.data, self.terminal_id, fingerprint, allowed=True)
         for person in (self.other, self.investigator):
-            self.assertEqual(self.client.post(route, headers=terminal | {
+            self.assertEqual(self.client.post(route, headers=terminal | volume | {
                 "Authorization": personal(person)}).status_code, 403)
         simulated = terminal_audit.register_terminal(self.data, self.exporter.account_id, "simulation")
         fake = terminal_audit.issue_credential(self.data, simulated, 1)
-        self.assertEqual(self.client.post(route, headers=auth | {
+        self.assertEqual(self.client.post(route, headers=auth | volume | {
             "X-VWT-Terminal-Token": fake["token"]}).status_code, 403)
         self.assertEqual(self.client.post(route, headers=headers).status_code, 404)
         with open_database(self.data) as db, db:
@@ -92,6 +101,10 @@ class TerminalAuditTests(unittest.TestCase):
         self.assertEqual(response.status_code, 204, response.text)
         self.assertEqual(response.content, b"")
         self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.headers["X-VWT-Volume-Fingerprint"], fingerprint)
+        terminal_audit.set_volume_allowed(self.data, self.terminal_id, fingerprint, allowed=False)
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 403)
+        terminal_audit.set_volume_allowed(self.data, self.terminal_id, fingerprint, allowed=True)
         self.assertEqual(self.query().json()["items"], [])
         with open_database(self.data) as db, db:
             db.execute("UPDATE export_records SET artifact_expires_at='2000-01-01T00:00:00Z'")
@@ -156,6 +169,10 @@ class TerminalAuditTests(unittest.TestCase):
             return json.loads(output.getvalue())
 
         terminal = cli("register", self.exporter.account_id)["terminal_id"]
+        self.assertTrue(cli("allow-volume", terminal, "a" * 64)["allowed"])
+        self.assertIsNone(cli("list-volumes", terminal)["items"][0]["revoked_at"])
+        self.assertFalse(cli("revoke-volume", terminal, "a" * 64)["allowed"])
+        self.assertIsNotNone(cli("list-volumes", terminal)["items"][0]["revoked_at"])
         issued = cli("issue-token", terminal)
         self.assertEqual(self.post(token=issued["token"]).status_code, 201)
         self.assertTrue(cli("revoke-token", issued["credential_id"])["revoked"])
@@ -165,6 +182,15 @@ class TerminalAuditTests(unittest.TestCase):
         spec = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
         declared = json.loads(spec.read_text(encoding="utf-8"))["paths"]
         runtime = self.client.app.openapi()["paths"]
+        for paths in (declared, runtime):
+            operation = paths["/api/v1/artifacts/{artifact_id}/write-check"]["post"]
+            header = "X-VWT-Volume-Fingerprint"
+            request = next(p for p in operation["parameters"] if p["name"] == header)
+            self.assertTrue(request["required"])
+            self.assertEqual(request["in"], "header")
+            response = operation["responses"]["204"]["headers"][header]
+            self.assertTrue(response["required"])
+            self.assertEqual(response["schema"]["pattern"], request["schema"]["pattern"])
         for route, method in (("/api/v1/terminal-events", "post"),
                               ("/api/v1/traces/{trace_id}/terminal-events", "get")):
             for key in ("operationId", "security"):

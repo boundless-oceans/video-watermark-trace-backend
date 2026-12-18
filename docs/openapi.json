@@ -575,6 +575,13 @@
         "security": [{"LocalBearer": [], "WriteTerminalToken": []}],
         "parameters": [
           {
+            "name": "X-VWT-Volume-Fingerprint",
+            "in": "header",
+            "required": true,
+            "description": "目标卷 GUID 路径转为小写后按 UTF-8 计算的 SHA-256 摘要。必须在当前终端的授权清单内。",
+            "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          },
+          {
             "name": "artifact_id",
             "in": "path",
             "required": true,
@@ -582,9 +589,17 @@
           }
         ],
         "responses": {
-          "204": {"description": "本次检查通过，无响应体，禁止缓存"},
+          "204": {
+            "description": "本次检查通过，无响应体，禁止缓存。客户端须核对响应头与请求中的卷摘要一致。",
+            "headers": {
+              "X-VWT-Volume-Fingerprint": {
+                "required": true,
+                "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+              }
+            }
+          },
           "401": {"$ref": "#/components/responses/Unauthorized"},
-          "403": {"description": "forbidden 或 local_account_required，权限、终端类型、启用状态、绑定关系或账号模式不符合要求"},
+          "403": {"description": "forbidden 或 local_account_required，卷未登记或已撤销，或账号权限、终端类型、启用状态、绑定关系或账号模式不符合要求"},
           "404": {"$ref": "#/components/responses/ArtifactNotFound"},
           "422": {"$ref": "#/components/responses/InvalidRequest"},
           "503": {"$ref": "#/components/responses/Unavailable"}

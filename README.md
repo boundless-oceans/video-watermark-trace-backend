@@ -277,7 +277,24 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 先同步更新 API 和 CLI。写盘命令下载前、下载完成后各调用一次 `POST /api/v1/artifacts/{artifact_id}/write-check`，用个人 Bearer 凭证和 `X-VWT-Terminal-Token` 终端凭证核对权限。仅允许绑定同一导出账号的有效 `terminal` 终端操作本人当前可下载的成品。请勿在代理日志中记录凭证头。模拟终端仍可上报模拟事件。
 
-两次检查均须收到 HTTP 204。旧服务缺少该接口、超时、凭证被撤销或成品过期时，命令退出 1，不创建目标文件、回执或写盘事件。`retry` 只补报既有回执，无需重新下载成品。预检只反映检查时的状态，不能阻止其他应用写盘，也无法撤回最终检查后已写出的数据。
+**升级后需先登记目标卷。** 重启新版 API，更新终端 CLI。每个终端的白名单初始为空。管理员在实际写盘的 Windows 终端确认盘符并只读查询卷摘要，无需提供凭证。
+
+```powershell
+python -m vwt_api.terminal_write_client volume-id 'F:\'
+```
+
+在后端主机使用已有终端编号和上一步输出的完整摘要授权。请限制后端数据目录和管理命令的访问权限，普通写盘账号不应能直接修改授权数据库。
+
+```powershell
+$terminalId = '登记终端时返回的 terminal_id'
+$fingerprint = '上一步输出的 64 位小写十六进制 fingerprint'
+python -m vwt_api.terminal_cli allow-volume $terminalId $fingerprint
+python -m vwt_api.terminal_cli list-volumes $terminalId
+```
+
+需要撤销时执行 `python -m vwt_api.terminal_cli revoke-volume $terminalId $fingerprint`。列表中 `revoked_at` 非空表示已撤销。再次授权会更新当前登记。两次预检均须收到 HTTP 204 且 `X-VWT-Volume-Fingerprint` 响应头与请求一致。卷未授权、旧版服务未确认摘要、检查超时、凭证撤销或成品过期时，命令退出 1，不创建目标文件、回执或写盘事件。`retry` 只补报既有回执，无需重新下载成品。
+
+摘要来自本机 Windows 卷 GUID 路径，盘符和手填标签不参与授权。更换终端或重新格式化后需重新核对。写盘事件的 `device_label` 附加摘要前 12 位，手填标签最多 49 个字符。该字段用于查档提示。服务端依赖受控客户端上报，无法据此验证物理硬件身份。预检不能阻止其他应用写盘，也无法撤回最终检查后已写出的数据。
 
 终端组件通过环境变量 `VWT_EXPORT_TOKEN` 获取导出账号的个人凭证，通过 `VWT_TERMINAL_TOKEN` 获取与该账号绑定的终端凭证。选择 Windows 识别为可移动驱动器的目标，指定尚未存在的 MP4 文件名，并在本机磁盘上指定唯一的回执文件。以下示例使用已有导出成品的 `artifact_id`，将路径替换为实际位置。
 
@@ -286,7 +303,7 @@ $artifactId = '此处替换为导出返回的 artifact_id'
 python -m vwt_api.terminal_write_client --server http://127.0.0.1:8000 write $artifactId --destination 'F:\\study-export.mp4' --receipt '.\\write-receipt.json' --device-label 'USB-01'
 ```
 
-回执目录同时用于暂存完整 MP4，必须是已存在的本地固定磁盘目录，且与目标 U 盘分属不同盘符和卷。CLI 在下载前和下载完成后核对目标目录、目标卷与回执卷。无法识别卷、换盘导致卷标识改变或目标目录变化时，停止本次操作，退出码为 1，不生成写盘事件。请重新确认设备后再执行。卷标识仅在本次操作中比较，不作为硬件序列号上报。
+回执目录同时用于暂存完整 MP4，必须是已存在的本地固定磁盘目录，且与目标 U 盘分属不同盘符和卷。CLI 在下载前和下载完成后核对目标目录、目标卷与回执卷。无法识别卷、换盘导致卷标识改变或目标目录变化时，停止本次操作，退出码为 1，不生成写盘事件。请重新确认设备后再执行。
 
 复查通过后，CLI 独占创建目标文件，完成刷盘和 SHA-256 回读。输出包含 `event_id`、写入结果、回读结果及上报状态。退出码为 0 时，回读匹配且上报已接受。2 表示写入或回读有异常且审计已接受。3 表示后端尚未确认上报，使用同一份回执重试。1 表示准备或回执出错，应先检查目标是否已创建。发生写入中断时，目标上可能残留不完整文件，CLI 会保留该文件供现场核对。
 

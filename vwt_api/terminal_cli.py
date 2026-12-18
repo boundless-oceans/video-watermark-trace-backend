@@ -18,6 +18,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("issue-token").add_argument("terminal_id")
     commands.add_parser("revoke-token").add_argument("credential_id")
     commands.add_parser("disable").add_argument("terminal_id")
+    for name in ("allow-volume", "revoke-volume"):
+        volume = commands.add_parser(name)
+        volume.add_argument("terminal_id")
+        volume.add_argument("fingerprint")
+    commands.add_parser("list-volumes").add_argument("terminal_id")
     args = parser.parse_args(argv)
     try:
         settings = load_settings()
@@ -27,6 +32,12 @@ def main(argv: list[str] | None = None) -> int:
         terminal_audit.initialize_terminal_audit(data_dir)
         if args.command == "register":
             result = {"terminal_id": terminal_audit.register_terminal(data_dir, args.account_id, args.source)}
+        elif args.command == "list-volumes":
+            result = {"terminal_id": args.terminal_id, "items": terminal_audit.list_volumes(data_dir, args.terminal_id)}
+        elif args.command in ("allow-volume", "revoke-volume"):
+            allowed = args.command == "allow-volume"
+            terminal_audit.set_volume_allowed(data_dir, args.terminal_id, args.fingerprint, allowed=allowed)
+            result = {"terminal_id": args.terminal_id, "fingerprint": args.fingerprint, "allowed": allowed}
         elif args.command == "issue-token":
             result = terminal_audit.issue_credential(data_dir, args.terminal_id, settings.auth_token_ttl_hours)
         elif args.command == "revoke-token":

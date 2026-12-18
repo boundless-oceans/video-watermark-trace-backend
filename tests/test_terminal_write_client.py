@@ -108,22 +108,42 @@ class TerminalWriteClientTests(unittest.TestCase):
                 self.assertFalse(self.journal.exists())
                 self.assertFalse(self.target.exists())
 
+    @unittest.skipUnless(os.name == "nt", "Windows volume selection")
+    def test_volume_id_is_read_only_and_only_accepts_removable_storage(self):
+        output = io.StringIO()
+        with (patch.object(client, "_volume_info", return_value=(2, "Volume-A")),
+              patch.object(client, "_request") as request, redirect_stdout(output)):
+            self.assertEqual(client.main(["volume-id", str(self.target.parent)]), 0)
+            request.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {"fingerprint": client._fingerprint("volume-a")})
+        with patch.object(client, "_volume_info", return_value=(3, "fixed")), redirect_stderr(io.StringIO()):
+            self.assertEqual(client.main(["volume-id", str(self.target.parent)]), 1)
+        self.assertFalse(list(self.target.parent.iterdir()))
+
     def test_write_check_requires_explicit_204_and_sends_both_credentials(self):
+        fingerprint = "a" * 64
         with patch.object(client, "build_opener") as opener:
             request = opener.return_value.open
             request.return_value.__enter__.return_value.status = 200
             with self.assertRaises(client.DestinationError):
-                client._check_write(self.base, self.artifact, "personal", "terminal")
+                client._check_write(self.base, self.artifact, "personal", "terminal", fingerprint)
             sent = request.call_args.args[0]
             self.assertEqual(sent.get_method(), "POST")
             self.assertEqual(sent.full_url, f"{self.base}/api/v1/artifacts/{self.artifact}/write-check")
             self.assertEqual(sent.get_header("Authorization"), "Bearer personal")
             self.assertEqual(sent.get_header("X-vwt-terminal-token"), "terminal")
-            request.return_value.__enter__.return_value.status = 204
-            client._check_write(self.base, self.artifact, "personal", "terminal")
+            self.assertEqual(sent.get_header("X-vwt-volume-fingerprint"), fingerprint)
+            response = request.return_value.__enter__.return_value
+            response.status = 204
+            for headers in ({}, {client.VOLUME_HEADER: "b" * 64}):
+                response.headers = headers
+                with self.assertRaises(client.DestinationError):
+                    client._check_write(self.base, self.artifact, "personal", "terminal", fingerprint)
+            response.headers = {client.VOLUME_HEADER: fingerprint}
+            client._check_write(self.base, self.artifact, "personal", "terminal", fingerprint)
             request.side_effect = TimeoutError()
             with self.assertRaises(client.DestinationError):
-                client._check_write(self.base, self.artifact, "personal", "terminal")
+                client._check_write(self.base, self.artifact, "personal", "terminal", fingerprint)
 
     def test_stable_destination_is_rechecked_before_write_and_report(self):
         token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
@@ -142,6 +162,9 @@ class TerminalWriteClientTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(select.call_count, 2)
         self.assertEqual(check.call_count, 2)
+        for call in check.call_args_list:
+            self.assertEqual(call.args[-1], client._fingerprint("usb"))
+        self.assertIn(client._fingerprint("usb")[:12], client.load_receipt(self.journal, self.base).device_label)
         self.assertEqual(self.target.read_bytes(), b"test video")
         event = client.load_receipt(self.journal, self.base)
         self.assertEqual(event.readback, "matched")

@@ -46,10 +46,16 @@ def server_url(address: str) -> str:
     return f"{url.scheme}://{url.netloc}"
 
 
-def _request(base: str, path: str, token: str, data: bytes | None = None, *, terminal_token: str | None = None):
+VOLUME_HEADER = "X-VWT-Volume-Fingerprint"
+
+
+def _request(base: str, path: str, token: str, data: bytes | None = None, *,
+             terminal_token: str | None = None, fingerprint: str | None = None):
     headers = {"Authorization": f"Bearer {token}"}
     if terminal_token is not None:
         headers["X-VWT-Terminal-Token"] = terminal_token
+        if fingerprint is not None:
+            headers[VOLUME_HEADER] = fingerprint
     elif data is not None:
         headers["Content-Type"] = "application/json"
     return build_opener(ProxyHandler({}), _NoRedirect()).open(
@@ -57,11 +63,11 @@ def _request(base: str, path: str, token: str, data: bytes | None = None, *, ter
     )
 
 
-def _check_write(base: str, artifact_id: str, personal: str, terminal: str) -> None:
+def _check_write(base: str, artifact_id: str, personal: str, terminal: str, fingerprint: str) -> None:
     try:
         with _request(base, f"/api/v1/artifacts/{artifact_id}/write-check", personal,
-                      b"", terminal_token=terminal) as response:
-            if response.status != 204:
+                      b"", terminal_token=terminal, fingerprint=fingerprint) as response:
+            if response.status != 204 or response.headers.get(VOLUME_HEADER) != fingerprint:
                 raise DestinationError("服务端未确认写盘资格，已停止写入。")
     except HTTPError as error:
         error.close()
@@ -226,10 +232,15 @@ def _token(name: str) -> str:
     return value
 
 
+def _fingerprint(volume_id: str) -> str:
+    return hashlib.sha256(volume_id.casefold().encode("utf-8")).hexdigest()
+
+
 def _arguments(argv: list[str] | None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", required=True, help="API server origin")
+    parser.add_argument("--server", help="API server origin")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("volume-id").add_argument("directory", type=Path)
     write = commands.add_parser("write")
     write.add_argument("artifact_id")
     write.add_argument("--destination", required=True, type=Path)
@@ -237,12 +248,23 @@ def _arguments(argv: list[str] | None):
     resend = commands.add_parser("retry")
     for command in (write, resend):
         command.add_argument("--receipt", required=True, type=Path)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command != "volume-id" and not args.server:
+        parser.error("--server is required for write and retry")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     try:
+        if args.command == "volume-id":
+            if os.name != "nt" or not args.directory.is_absolute() or not args.directory.is_dir():
+                raise DestinationError("请选择 Windows 可移动盘上的现有绝对目录。")
+            kind, volume = _volume_info(args.directory.resolve(strict=True))
+            if kind != 2:
+                raise DestinationError("请选择 Windows 识别为可移动驱动器的目录。")
+            print(json.dumps({"fingerprint": _fingerprint(volume)}))
+            return 0
         base = server_url(args.server)
         token = _token("VWT_TERMINAL_TOKEN")
         if not TERMINAL_TOKEN_PATTERN.fullmatch(token):
@@ -254,13 +276,17 @@ def main(argv: list[str] | None = None) -> int:
             if journal.exists():
                 raise FileExistsError
             personal = _token("VWT_EXPORT_TOKEN")
-            _check_write(base, artifact_id, personal, token)
+            fingerprint = _fingerprint(target_id)
+            label = f"{args.device_label or 'USB'} [{fingerprint[:12]}]"
+            if len(label) > 64:
+                raise DestinationError("设备标签最多 49 个字符，请为卷摘要预留空间。")
+            _check_write(base, artifact_id, personal, token, fingerprint)
             with TemporaryFile(dir=journal.parent) as download:
                 _download(base, artifact_id, personal, download)
-                _check_write(base, artifact_id, personal, token)
+                _check_write(base, artifact_id, personal, token, fingerprint)
                 if _destination(args.destination, journal) != (destination, target_id, journal_id):
                     raise DestinationError("下载期间存储卷或目标目录发生变化，请重新选择后再写入。")
-                event = write_with_receipt(download, destination, journal, artifact_id, base, args.device_label)
+                event = write_with_receipt(download, destination, journal, artifact_id, base, label)
         else:
             event = load_receipt(journal, base)
     except DestinationError as error:

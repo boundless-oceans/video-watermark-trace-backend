@@ -503,12 +503,16 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/artifacts/{artifact_id}/write-check", operation_id="checkTerminalWrite",
               status_code=204, response_class=Response, responses={
+                  204: {"headers": {"X-VWT-Volume-Fingerprint": {
+                      "required": True, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  }}},
                   **AUTH_FAILURE_RESPONSES, 401: {"model": UnauthorizedError},
                   403: {"description": "forbidden or local_account_required"},
                   404: {"description": "artifact_not_found"}, 422: {"description": "invalid_request"},
               })
     async def check_write(
         artifact_id: ArtifactId, account: Annotated[Account, Depends(authenticated_account)],
+        fingerprint: Annotated[str, Header(alias="X-VWT-Volume-Fingerprint", pattern=r"^[0-9a-f]{64}$")],
         terminal_token: Annotated[str | None, Header(alias="X-VWT-Terminal-Token")] = None,
     ) -> Response:
         require_local_account()
@@ -518,14 +522,14 @@ def create_app() -> FastAPI:
             raise Unauthorized
         try:
             await run_in_threadpool(check_terminal_write, settings.data_dir, terminal_token,
-                                    account.account_id, artifact_id)
+                                    account.account_id, artifact_id, fingerprint)
         except ApiError as error:
             if error.status == 401:
                 raise Unauthorized from None
             raise
         except (OSError, sqlite3.Error, ValueError):
             raise ApiError(503, "service_unavailable", "写盘资格暂时无法核对。") from None
-        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return Response(status_code=204, headers={"Cache-Control": "no-store", "X-VWT-Volume-Fingerprint": fingerprint})
 
     @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace", responses=AUTH_FAILURE_RESPONSES,
              response_model_exclude_none=True)

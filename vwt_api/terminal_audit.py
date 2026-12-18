@@ -88,6 +88,10 @@ def initialize_terminal_audit(data_dir: Path) -> None:
             credential_id TEXT PRIMARY KEY NOT NULL, terminal_id TEXT NOT NULL,
             digest TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS terminal_volumes (
+            terminal_id TEXT NOT NULL, fingerprint TEXT NOT NULL, allowed_at TEXT NOT NULL,
+            revoked_at TEXT, PRIMARY KEY(terminal_id, fingerprint)
+        )""")
         db.execute("""CREATE TABLE IF NOT EXISTS terminal_write_events (
             sequence INTEGER PRIMARY KEY, terminal_id TEXT NOT NULL, event_id TEXT NOT NULL,
             trace_id TEXT NOT NULL, event_json TEXT NOT NULL, UNIQUE(terminal_id, event_id)
@@ -110,6 +114,36 @@ def _exporter_enabled(db, account_id: str) -> bool:
     return db.execute("""SELECT 1 FROM local_accounts a JOIN account_roles r USING(account_id)
                          WHERE a.account_id = ? AND a.enabled = 1 AND r.role = 'exporter'""",
                       (account_id,)).fetchone() is not None
+
+
+def set_volume_allowed(data_dir: Path, terminal_id: str, fingerprint: str, *, allowed: bool) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("Invalid volume fingerprint.")
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc).isoformat()
+        if not allowed:
+            result = db.execute("""UPDATE terminal_volumes SET revoked_at = COALESCE(revoked_at, ?)
+                                   WHERE terminal_id = ? AND fingerprint = ?""", (now, terminal_id, fingerprint))
+            if not result.rowcount:
+                raise ValueError("Unknown volume.")
+            return
+        row = db.execute("""SELECT account_id FROM audit_terminals
+                            WHERE terminal_id = ? AND source = 'terminal' AND disabled_at IS NULL""",
+                         (terminal_id,)).fetchone()
+        if row is None or not _exporter_enabled(db, row["account_id"]):
+            raise ValueError("An enabled physical terminal and exporter are required.")
+        db.execute("""INSERT INTO terminal_volumes (terminal_id, fingerprint, allowed_at) VALUES (?, ?, ?)
+                      ON CONFLICT(terminal_id, fingerprint) DO UPDATE SET allowed_at=excluded.allowed_at,
+                      revoked_at=NULL WHERE terminal_volumes.revoked_at IS NOT NULL""",
+                   (terminal_id, fingerprint, now))
+
+
+def list_volumes(data_dir: Path, terminal_id: str) -> list[dict]:
+    with open_database(data_dir) as db:
+        return [dict(row) for row in db.execute(
+            """SELECT fingerprint, allowed_at, revoked_at FROM terminal_volumes
+               WHERE terminal_id = ? ORDER BY fingerprint""", (terminal_id,))]
 
 
 def issue_credential(data_dir: Path, terminal_id: str, ttl_hours: int) -> dict[str, str]:
@@ -166,7 +200,7 @@ def _require_terminal(db: sqlite3.Connection, token: str, now: datetime) -> sqli
     return credential
 
 
-def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_id: str) -> None:
+def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_id: str, fingerprint: str) -> None:
     """Authorize a new copy without recording a write or changing retry eligibility."""
     with open_database(data_dir) as db, db:
         db.execute("BEGIN")
@@ -174,6 +208,10 @@ def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_i
         credential = _require_terminal(db, token, now)
         if credential["source"] != "terminal" or credential["account_id"] != account_id:
             raise ApiError(403, "forbidden", "当前终端不能为该账号写盘。")
+        if db.execute("""SELECT 1 FROM terminal_volumes
+                         WHERE terminal_id = ? AND fingerprint = ? AND revoked_at IS NULL""",
+                      (credential["terminal_id"], fingerprint)).fetchone() is None:
+            raise ApiError(403, "forbidden", "目标存储卷未获当前终端授权。")
         require_available_export(db, data_dir, account_id, artifact_id, now=now)
 
 

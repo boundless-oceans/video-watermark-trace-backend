@@ -62,27 +62,31 @@ class WindowClock:
 
 def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None],
                            clock: WindowClock | None = None) -> Iterator[torch.Tensor]:
-    """Forward scores unchanged, keeping only the overlap for the next eight-sample window."""
-    pending = torch.empty((0, COPIES * WORD_BITS))
-    start = 0
-    for batch in batches:
-        pending = torch.cat((pending, batch))
-        while len(pending) >= 8:
-            identifier, _ = read_window(pending[:8])
-            if identifier:
-                ids[identifier] = None
-                if clock is not None:
-                    clock.hits.append((start, start + 7, identifier, "short"))
-            start += 4
-            pending = pending[4:]
-        yield batch
-    # Four samples after a full window are just overlap, not a new tail.
-    if len(pending) > 4:
-        identifier, _ = read_window(pending)
+    """Inspect full four-sample windows and the existing eight-sample scan in one pass."""
+    def observe(window: torch.Tensor, first: int) -> None:
+        identifier, _ = read_window(window)
         if identifier:
             ids[identifier] = None
             if clock is not None:
-                clock.hits.append((start, start + len(pending) - 1, identifier, "short"))
+                clock.hits.append((first, first + len(window) - 1, identifier, "short"))
+
+    pending = torch.empty((0, COPIES * WORD_BITS))
+    start = 0
+    next_four = 0
+    for batch in batches:
+        pending = torch.cat((pending, batch))
+        while next_four + 4 <= start + len(pending):
+            offset = next_four - start
+            observe(pending[offset:offset + 4], next_four)
+            next_four += 2
+            if offset == 4:
+                observe(pending[:8], start)
+                start += 4
+                pending = pending[4:]
+        yield batch
+    # Four samples after a full window are just overlap, not a new tail.
+    if len(pending) > 4:
+        observe(pending, start)
 
 
 def repeat_agreement(copies: torch.Tensor, bits: torch.Tensor) -> float:

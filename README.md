@@ -530,9 +530,11 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-multi-window --json --ffmpeg-threads 2 --ffmpeg-filter-threads 1
 ```
 
-命令复用同一次模型推理的分数。当常规窗口大于 8 个采样帧时，增加 8 帧窗口，每次移动 4 帧。采样帧数不对应固定秒数。JSON 中 `research_only` 为真，`original_result` 保留常规提取结果，`additional_trace_ids` 按首次发现顺序列出短窗口新增的去重编号。列表为空也不能排除拼接，尤其是强压缩的短片段。
+命令和 HTTP 实验复核复用同一次模型推理的分数。当常规窗口大于 8 个采样帧时，同时检查 8 帧窗口（步长 4）和 4 帧窗口（步长 2）。4 帧窗口只检查完整窗口。两种窗口的命中都计入 `short_hits`，重叠窗口可能覆盖同一批采样点，次数不能视为独立证据。采样帧数不对应固定秒数。
 
-新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。HTTP 接口和发布回读均沿用常规提取。
+命令行 JSON 中 `research_only` 为真，`original_result` 保留常规提取结果，`additional_trace_ids` 按首次发现顺序列出短窗口新增的去重编号。列表为空也不能排除拼接，尤其是强压缩的短片段。
+
+新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。未启用复核的 HTTP 任务和发布回读均沿用常规提取。
 
 在上述命令末尾追加 `--experimental-window-times` 可定位需要回看的片段。该选项需要 FFmpeg 支持 `-stats_mux_pre`，从解码输出记录采样帧的显示时间戳，时间戳缺失、乱序或与帧数不符时命令失败。未开启时沿用原有输出。
 

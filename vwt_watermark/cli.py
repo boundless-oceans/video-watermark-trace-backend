@@ -100,7 +100,7 @@ def extract_main() -> int:
     parser.add_argument('--experimental-window-times', action='store_true',
                         help='include first and last sample timestamps for each matching window')
     parser.add_argument('--experimental-multi-window', action='store_true',
-                        help='report additional legacy IDs from eight-sample windows for manual review')
+                        help='report additional legacy IDs from eight- and four-sample windows for manual review')
     parser.add_argument('--experimental-soft-recovery', action='store_true',
                         help='legacy-only research recovery; keep original and recovered evidence separate')
     parser.add_argument('--experimental-recovery-agreement', type=int, choices=RECOVERY_AGREEMENT_CHOICES,

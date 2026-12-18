@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -13,7 +14,7 @@ from uuid import UUID, uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .errors import ApiError
-from .exports import get_trace
+from .exports import get_trace, require_available_export
 from .storage import open_database
 
 TraceId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
@@ -148,24 +149,40 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-def record_event(data_dir: Path, token: str, incoming: TerminalEventInput) -> tuple[TerminalEvent, bool]:
+def _require_terminal(db: sqlite3.Connection, token: str, now: datetime) -> sqlite3.Row:
     match = TOKEN.fullmatch(token)
     if not match:
         raise ApiError(401, "unauthorized", "需要有效的终端凭证。")
+    credential = db.execute("""SELECT c.*, t.account_id, t.source, t.disabled_at FROM terminal_credentials c
+                               JOIN audit_terminals t USING(terminal_id) WHERE credential_id = ?""",
+                            (match[1],)).fetchone()
+    if (credential is None or not compare_digest(credential["digest"], _digest(token))
+            or credential["revoked_at"] is not None
+            or not datetime.fromisoformat(credential["issued_at"]) <= now
+            < datetime.fromisoformat(credential["expires_at"])):
+        raise ApiError(401, "unauthorized", "需要有效的终端凭证。")
+    if credential["disabled_at"] is not None or not _exporter_enabled(db, credential["account_id"]):
+        raise ApiError(403, "forbidden", "终端或绑定的产品账号不可用。")
+    return credential
+
+
+def check_terminal_write(data_dir: Path, token: str, account_id: str, artifact_id: str) -> None:
+    """Authorize a new copy without recording a write or changing retry eligibility."""
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN")
+        now = datetime.now(timezone.utc)
+        credential = _require_terminal(db, token, now)
+        if credential["source"] != "terminal" or credential["account_id"] != account_id:
+            raise ApiError(403, "forbidden", "当前终端不能为该账号写盘。")
+        require_available_export(db, data_dir, account_id, artifact_id, now=now)
+
+
+def record_event(data_dir: Path, token: str, incoming: TerminalEventInput) -> tuple[TerminalEvent, bool]:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc)
-        credential = db.execute("""SELECT c.*, t.account_id, t.source, t.disabled_at FROM terminal_credentials c
-                                   JOIN audit_terminals t USING(terminal_id) WHERE credential_id = ?""",
-                                (match[1],)).fetchone()
-        if (credential is None or not compare_digest(credential["digest"], _digest(token))
-                or credential["revoked_at"] is not None
-                or not datetime.fromisoformat(credential["issued_at"]) <= now
-                < datetime.fromisoformat(credential["expires_at"])):
-            raise ApiError(401, "unauthorized", "需要有效的终端凭证。")
+        credential = _require_terminal(db, token, now)
         terminal_id, account_id = credential["terminal_id"], credential["account_id"]
-        if credential["disabled_at"] is not None or not _exporter_enabled(db, account_id):
-            raise ApiError(403, "forbidden", "终端或绑定的产品账号不可用。")
         export = db.execute("SELECT trace_id FROM export_records WHERE artifact_id = ? AND account_id = ?",
                             (incoming.artifact_id, account_id)).fetchone()
         if export is None:

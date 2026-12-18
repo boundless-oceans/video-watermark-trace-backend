@@ -567,6 +567,30 @@
         }
       }
     },
+    "/api/v1/artifacts/{artifact_id}/write-check": {
+      "post": {
+        "operationId": "checkTerminalWrite",
+        "summary": "受控写盘前核对个人账号、终端和成品资格",
+        "description": "仅供本地账号模式的受控终端使用。下载前与写盘前分别检查。个人账号须有 watermark:embed 权限，并与已启用的 terminal 类型终端绑定，且成品当前可下载。检查不生成写盘事件，不授予离线写入权。网页无需持有终端凭证。",
+        "security": [{"LocalBearer": [], "WriteTerminalToken": []}],
+        "parameters": [
+          {
+            "name": "artifact_id",
+            "in": "path",
+            "required": true,
+            "schema": {"$ref": "#/components/schemas/ArtifactId"}
+          }
+        ],
+        "responses": {
+          "204": {"description": "本次检查通过，无响应体，禁止缓存"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"description": "forbidden 或 local_account_required，权限、终端类型、启用状态、绑定关系或账号模式不符合要求"},
+          "404": {"$ref": "#/components/responses/ArtifactNotFound"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
     "/api/v1/artifacts/{artifact_id}": {
       "parameters": [
         {
@@ -1112,6 +1136,12 @@
   },
   "components": {
     "securitySchemes": {
+      "WriteTerminalToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-VWT-Terminal-Token",
+        "description": "仅用于写盘资格检查。传原始终端凭证，不加 Bearer 前缀。"
+      },
       "TerminalBearer": {
         "type": "http",
         "scheme": "bearer",

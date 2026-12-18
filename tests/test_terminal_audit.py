@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from vwt_api import accounts, terminal_audit, terminal_cli
 from vwt_api.app import create_app
+from vwt_api.exports import export_path
 from vwt_api.storage import open_database
 
 
@@ -61,6 +62,43 @@ class TerminalAuditTests(unittest.TestCase):
         token = accounts.issue_token(self.data, (person or self.investigator).account_id, ttl_hours=1, actor="test").token
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
+
+    def test_write_check_requires_live_credentials_same_owner_and_available_artifact(self):
+        route = f"/api/v1/artifacts/{self.artifact}/write-check"
+        def personal(person):
+            return "Bearer " + accounts.issue_token(self.data, person.account_id, ttl_hours=1, actor="test").token
+
+        auth = {"Authorization": personal(self.exporter)}
+        terminal = {"X-VWT-Terminal-Token": self.issued["token"]}
+        headers = auth | terminal
+        for incomplete in (auth, terminal):
+            self.assertEqual(self.client.post(route, headers=incomplete).status_code, 401)
+        for person in (self.other, self.investigator):
+            self.assertEqual(self.client.post(route, headers=terminal | {
+                "Authorization": personal(person)}).status_code, 403)
+        simulated = terminal_audit.register_terminal(self.data, self.exporter.account_id, "simulation")
+        fake = terminal_audit.issue_credential(self.data, simulated, 1)
+        self.assertEqual(self.client.post(route, headers=auth | {
+            "X-VWT-Terminal-Token": fake["token"]}).status_code, 403)
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 404)
+        with open_database(self.data) as db, db:
+            job = db.execute("SELECT job_id FROM export_records WHERE artifact_id=?", (self.artifact,)).fetchone()
+            db.execute("UPDATE export_records SET artifact_expires_at='2099-01-01T00:00:00Z'")
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 404)
+        path = export_path(self.data, job["job_id"])
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"test")
+        response = self.client.post(route, headers=headers)
+        self.assertEqual(response.status_code, 204, response.text)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.query().json()["items"], [])
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_expires_at='2000-01-01T00:00:00Z'")
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 404)
+        self.assertEqual(self.post().status_code, 201)  # A delayed receipt can still be reported.
+        terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+        self.assertEqual(self.client.post(route, headers=headers).status_code, 401)
 
     def test_report_duplicate_query_and_cursor(self):
         self.assertEqual(self.query().json(), {"items": [], "next_cursor": None})

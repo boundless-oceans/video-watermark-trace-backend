@@ -46,13 +46,28 @@ def server_url(address: str) -> str:
     return f"{url.scheme}://{url.netloc}"
 
 
-def _request(base: str, path: str, token: str, data: bytes | None = None):
+def _request(base: str, path: str, token: str, data: bytes | None = None, *, terminal_token: str | None = None):
     headers = {"Authorization": f"Bearer {token}"}
-    if data is not None:
+    if terminal_token is not None:
+        headers["X-VWT-Terminal-Token"] = terminal_token
+    elif data is not None:
         headers["Content-Type"] = "application/json"
     return build_opener(ProxyHandler({}), _NoRedirect()).open(
         Request(base + path, data=data, headers=headers), timeout=TIMEOUT_SECONDS,
     )
+
+
+def _check_write(base: str, artifact_id: str, personal: str, terminal: str) -> None:
+    try:
+        with _request(base, f"/api/v1/artifacts/{artifact_id}/write-check", personal,
+                      b"", terminal_token=terminal) as response:
+            if response.status != 204:
+                raise DestinationError("服务端未确认写盘资格，已停止写入。")
+    except HTTPError as error:
+        error.close()
+        raise DestinationError(f"写盘资格检查失败（HTTP {error.code}），已停止写入。") from None
+    except (OSError, HTTPException):
+        raise DestinationError("无法连接写盘资格检查服务，已停止写入。") from None
 
 
 def _download(base: str, artifact_id: str, token: str, output: BinaryIO) -> None:
@@ -238,8 +253,11 @@ def main(argv: list[str] | None = None) -> int:
             destination, target_id, journal_id = _destination(args.destination, journal)
             if journal.exists():
                 raise FileExistsError
+            personal = _token("VWT_EXPORT_TOKEN")
+            _check_write(base, artifact_id, personal, token)
             with TemporaryFile(dir=journal.parent) as download:
-                _download(base, artifact_id, _token("VWT_EXPORT_TOKEN"), download)
+                _download(base, artifact_id, personal, download)
+                _check_write(base, artifact_id, personal, token)
                 if _destination(args.destination, journal) != (destination, target_id, journal_id):
                     raise DestinationError("下载期间存储卷或目标目录发生变化，请重新选择后再写入。")
                 event = write_with_receipt(download, destination, journal, artifact_id, base, args.device_label)

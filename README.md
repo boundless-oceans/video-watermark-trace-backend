@@ -275,6 +275,10 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+先同步更新 API 和 CLI。写盘命令下载前、下载完成后各调用一次 `POST /api/v1/artifacts/{artifact_id}/write-check`，用个人 Bearer 凭证和 `X-VWT-Terminal-Token` 终端凭证核对权限。仅允许绑定同一导出账号的有效 `terminal` 终端操作本人当前可下载的成品。请勿在代理日志中记录凭证头。模拟终端仍可上报模拟事件。
+
+两次检查均须收到 HTTP 204。旧服务缺少该接口、超时、凭证被撤销或成品过期时，命令退出 1，不创建目标文件、回执或写盘事件。`retry` 只补报既有回执，无需重新下载成品。预检只反映检查时的状态，不能阻止其他应用写盘，也无法撤回最终检查后已写出的数据。
+
 终端组件通过环境变量 `VWT_EXPORT_TOKEN` 获取导出账号的个人凭证，通过 `VWT_TERMINAL_TOKEN` 获取与该账号绑定的终端凭证。选择 Windows 识别为可移动驱动器的目标，指定尚未存在的 MP4 文件名，并在本机磁盘上指定唯一的回执文件。以下示例使用已有导出成品的 `artifact_id`，将路径替换为实际位置。
 
 ```powershell

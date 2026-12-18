@@ -37,7 +37,7 @@ from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
 )
-from .terminal_audit import (TerminalEvent, TerminalEventInput, TerminalEventPage,
+from .terminal_audit import (ArtifactId, TerminalEvent, TerminalEventInput, TerminalEventPage, check_terminal_write,
                              initialize_terminal_audit, list_events, record_event)
 
 
@@ -500,6 +500,32 @@ def create_app() -> FastAPI:
         path = await run_in_threadpool(get_artifact, settings.data_dir, account.account_id, artifact_id)
         return FileResponse(path, media_type="video/mp4", filename="watermarked-video.mp4",
                             headers={"Cache-Control": "private, no-store"})
+
+    @app.post("/api/v1/artifacts/{artifact_id}/write-check", operation_id="checkTerminalWrite",
+              status_code=204, response_class=Response, responses={
+                  **AUTH_FAILURE_RESPONSES, 401: {"model": UnauthorizedError},
+                  403: {"description": "forbidden or local_account_required"},
+                  404: {"description": "artifact_not_found"}, 422: {"description": "invalid_request"},
+              })
+    async def check_write(
+        artifact_id: ArtifactId, account: Annotated[Account, Depends(authenticated_account)],
+        terminal_token: Annotated[str | None, Header(alias="X-VWT-Terminal-Token")] = None,
+    ) -> Response:
+        require_local_account()
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有导出权限。")
+        if not terminal_token:
+            raise Unauthorized
+        try:
+            await run_in_threadpool(check_terminal_write, settings.data_dir, terminal_token,
+                                    account.account_id, artifact_id)
+        except ApiError as error:
+            if error.status == 401:
+                raise Unauthorized from None
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "写盘资格暂时无法核对。") from None
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/traces/{trace_id}", operation_id="getTrace", responses=AUTH_FAILURE_RESPONSES,
              response_model_exclude_none=True)

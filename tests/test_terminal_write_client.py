@@ -91,6 +91,40 @@ class TerminalWriteClientTests(unittest.TestCase):
             with patch.object(client, "_volume_info", side_effect=[(2, "usb"), (3, "local")]):
                 self.assertEqual(client._destination(self.target, journal), (self.target, "usb", "local"))
 
+    def test_denied_preflight_or_revocation_during_download_never_writes(self):
+        token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
+        denied = client.DestinationError("denied")
+        for checks in ([denied], [None, denied]):
+            with (self.subTest(stage=len(checks)), redirect_stderr(io.StringIO()),
+                  patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token, "VWT_EXPORT_TOKEN": "test"}),
+                  patch.object(client, "_destination", return_value=(self.target, "usb", "local")),
+                  patch.object(client, "_check_write", side_effect=checks),
+                  patch.object(client, "_download") as download, patch.object(client, "submit_event") as submit):
+                code = client.main(["--server", self.base, "write", self.artifact,
+                                    "--destination", str(self.target), "--receipt", str(self.journal)])
+                self.assertEqual(code, 1)
+                self.assertEqual(download.call_count, len(checks) - 1)
+                submit.assert_not_called()
+                self.assertFalse(self.journal.exists())
+                self.assertFalse(self.target.exists())
+
+    def test_write_check_requires_explicit_204_and_sends_both_credentials(self):
+        with patch.object(client, "build_opener") as opener:
+            request = opener.return_value.open
+            request.return_value.__enter__.return_value.status = 200
+            with self.assertRaises(client.DestinationError):
+                client._check_write(self.base, self.artifact, "personal", "terminal")
+            sent = request.call_args.args[0]
+            self.assertEqual(sent.get_method(), "POST")
+            self.assertEqual(sent.full_url, f"{self.base}/api/v1/artifacts/{self.artifact}/write-check")
+            self.assertEqual(sent.get_header("Authorization"), "Bearer personal")
+            self.assertEqual(sent.get_header("X-vwt-terminal-token"), "terminal")
+            request.return_value.__enter__.return_value.status = 204
+            client._check_write(self.base, self.artifact, "personal", "terminal")
+            request.side_effect = TimeoutError()
+            with self.assertRaises(client.DestinationError):
+                client._check_write(self.base, self.artifact, "personal", "terminal")
+
     def test_stable_destination_is_rechecked_before_write_and_report(self):
         token = "vwt_terminal_" + "0" * 32 + "." + "A" * 43
 
@@ -100,12 +134,14 @@ class TerminalWriteClientTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token, "VWT_EXPORT_TOKEN": "test"}),
               patch.object(client, "_destination", return_value=(self.target, "usb", "local")) as select,
+              patch.object(client, "_check_write") as check,
               patch.object(client, "_download", side_effect=download),
               patch.object(client, "submit_event", return_value=201) as submit, redirect_stdout(io.StringIO())):
             code = client.main(["--server", self.base, "write", self.artifact,
                                 "--destination", str(self.target), "--receipt", str(self.journal)])
         self.assertEqual(code, 0)
         self.assertEqual(select.call_count, 2)
+        self.assertEqual(check.call_count, 2)
         self.assertEqual(self.target.read_bytes(), b"test video")
         event = client.load_receipt(self.journal, self.base)
         self.assertEqual(event.readback, "matched")
@@ -119,6 +155,7 @@ class TerminalWriteClientTests(unittest.TestCase):
             with (self.subTest(after=after), redirect_stderr(io.StringIO()),
                   patch.dict(os.environ, {"VWT_TERMINAL_TOKEN": token, "VWT_EXPORT_TOKEN": "test"}),
                   patch.object(client, "_destination", side_effect=[before, after]),
+                  patch.object(client, "_check_write"),
                   patch.object(client, "_download") as download, patch.object(client, "submit_event") as submit):
                 code = client.main(["--server", self.base, "write", self.artifact,
                                     "--destination", str(self.target), "--receipt", str(self.journal)])

@@ -117,6 +117,20 @@ class ResearchCliTests(unittest.TestCase):
         self.assertEqual((code,out),(1,''))
         self.assertIn('failed research',err)
 
+    def test_short_recovery_requires_soft_recovery_and_default_gate(self):
+        engine = SimpleNamespace(extract_research=Mock(return_value=fixture()))
+        short = '--experimental-short-recovery'
+        soft = '--experimental-soft-recovery'
+        for args in ([short], [short, soft, '--experimental-recovery-agreement', '75'],
+                     [short, soft, '--experimental-multi-window'], [short, soft, '--experimental-payload64']):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.call(args, engine)
+            self.assertEqual(error.exception.code, 2)
+        engine.extract_research.assert_not_called()
+        code, _, _ = self.call([short, soft, '--json'], engine)
+        self.assertEqual(code, 0)
+        self.assertTrue(engine.extract_research.call_args.kwargs['short_recovery'])
+
     def test_experimental_agreement_option_requires_soft_recovery_and_passes_75(self):
         engine = SimpleNamespace(extract_research=Mock(return_value=fixture()))
         option = ['--experimental-recovery-agreement', '75']

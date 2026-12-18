@@ -148,6 +148,35 @@ class ResearchExtractTests(unittest.TestCase):
         self.assertEqual(result['recovery_attempts'],0)
         self.assertEqual(baseline['decode_status'],'inconclusive')
 
+    def test_short_recovery_shares_budget_across_sizes_and_is_batch_independent(self):
+        from vwt_watermark import extract
+        from vwt_watermark.engine import VideoSealEngine
+        scores = torch.cat([self.window(error=True).repeat(28, 1), self.window().repeat(8, 1)])
+
+        def run(chunk):
+            def detect(batch, video):
+                return torch.cat([torch.zeros(len(batch), 1), batch], dim=1)
+
+            engine = VideoSealEngine(SimpleNamespace(chunk_size=chunk, detect=detect))
+            with (patch.object(extract, 'ffmpeg_process', return_value=nullcontext(SimpleNamespace(stdout=io.BytesIO()))),
+                  patch.object(extract, 'frame_batches', return_value=iter(scores.split(chunk)))):
+                return engine.extract_research(Path(__file__), ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                               video=SimpleNamespace(width=2, height=2, fps=25), short_recovery=True)
+
+        result = run(5)
+        self.assertEqual(result, run(64))
+        self.assertEqual(result['schema_version'], 2)
+        self.assertEqual(result['searched_windows'], 32)
+        self.assertEqual(result['recovery_attempts'], 32 * 697)
+        self.assertTrue(result['budget_exhausted'])
+        windows = result['windows']
+        self.assertEqual({w['window_size'] for w in windows if w['recovery_status'] == 'searched'}, {4, 8, 16})
+        self.assertTrue(any(w['recovery_status'] == 'budget_skipped' for w in windows))
+        self.assertEqual(windows[0]['first_sample_index'], 0)
+        self.assertEqual(windows[0]['window_size'], 4)
+        self.assertEqual(result['recovered_matches'][0]['window_index'], 0)
+        self.assertEqual(result['original_result']['matches'][0]['trace_id'], b'abcd'.hex())
+
     def test_budget_preserves_original_decisions_and_skips_extra_windows(self):
         result=self.execute([self.window(error=True)]*33)
         self.assertEqual(result['total_windows'],33)

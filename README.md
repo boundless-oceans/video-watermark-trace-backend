@@ -562,6 +562,10 @@ JSON 的 `window_hits` 按时间列出每个命中窗口的 `trace_id`、`window
 vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-soft-recovery --json --ffmpeg-threads 4 --ffmpeg-filter-threads 1
 ```
 
+调查短片段时，在这条命令后追加 `--experimental-short-recovery`。此模式仅支持 80% 一致性门槛，不能与 `--experimental-multi-window` 合用。常规窗口大于 8 个采样帧时，额外检查 8 帧和 4 帧窗口。三类窗口复用同一次推理，共享每文件 32 个窗口的纠错额度。前段耗尽额度可能导致后段跳过纠错，直接提取会继续。长视频会产生更多窗口记录。
+
+启用短窗口纠错后，JSON 的 `schema_version` 为 2。通过 `recovered_matches[].window_index` 查找 `windows` 中相应记录，`window_size` 为设计窗口长度，`sampled_frames` 为实际采样数，`first_sample_index` 从 0 开始，表示采样序列中的位置。它不等于原视频帧号或毫秒时间。各窗口直接读出的编号记录在 `original_trace_id`，`original_result` 只汇总常规直接命中。纠错候选可能与其他窗口的直接命中重复，需要人工核对。原有单独使用 `--experimental-soft-recovery` 的输出仍为版本 1。
+
 研究提取默认要求重复码一致性至少达到 80%。人工复核时可显式追加 `--experimental-recovery-agreement 75`，让一致性在 75% 至 80% 之间的窗口也参与实验搜索。该参数仅能与 `--experimental-soft-recovery` 一起使用，可选值为 75 或 80。研究输出中的 `recovery_agreement_percent` 记录实际门槛，`original_result` 仍按常规提取规则计算。原有校验与搜索预算继续适用。
 
 该选项默认关闭，且不能与 `--experimental-payload64` 组合，加水印命令也不接受它。实验提示只写 stderr；`--json` 的 stdout 为单个完整研究结果。文本模式明确区分 `original:` 与 `recovered:`，保留所有恢复候选和窗口/翻位信息，并显示预算状态。默认不加开关时输出原有 `decode_status/matches`，不会增加研究字段。JSON 中 `original_result` 可以仍为不确定，同时 `recovered_matches` 非空，这表示仅研究恢复产生候选。

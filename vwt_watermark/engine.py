@@ -154,6 +154,7 @@ class VideoSealEngine:
         self, source: Path, *, ffmpeg: str, ffprobe: str, probe_timeout_seconds: int = 30,
         video: VideoInfo | None = None, time_span: tuple[float, float] | None = None,
         recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
+        short_recovery: bool = False,
     ) -> ResearchExtractResult:
         if self._experimental_payload64:
             raise ValueError('Experimental recovery supports only the legacy 32-bit identifier format.')
@@ -162,7 +163,7 @@ class VideoSealEngine:
             source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe,
             probe_timeout_seconds=probe_timeout_seconds, video=video, time_span=time_span,
             ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
-            recovery_agreement_percent=recovery_agreement_percent)
+            recovery_agreement_percent=recovery_agreement_percent, short_recovery=short_recovery)
 
 
 def load_videoseal_engine(

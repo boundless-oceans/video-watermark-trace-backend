@@ -60,29 +60,69 @@ class WindowClock:
                 for first, last, identifier, kind in sorted(self.hits)]
 
 
+def _record_recovery(
+    observation: ResearchExtractResult, window: torch.Tensor, trace_id: str | None,
+    review_window: bool, first: int, size: int,
+) -> None:
+    agreement = observation['recovery_agreement_percent']
+    index = observation['total_windows']
+    entry: ResearchWindow = dict(window_index=index, sampled_frames=len(window), original_trace_id=trace_id,
+                 original_review=review_window, recovery_status='not_needed', attempts=0, candidates=[])
+    if observation['schema_version'] == 2:
+        entry.update(window_size=size, first_sample_index=first)
+    if trace_id is None:
+        copies = window.mean(dim=0).reshape(COPIES, WORD_BITS)
+        votes = copies.mean(dim=0)
+        eligible = review_window or (
+            agreement < DEFAULT_RECOVERY_AGREEMENT_PERCENT
+            and repeat_agreement(copies, votes > 0) >= agreement / 100
+        )
+        if not eligible:
+            entry['recovery_status'] = 'not_eligible'
+        elif observation['searched_windows'] >= observation['max_search_windows']:
+            entry['recovery_status'] = 'budget_skipped'
+        else:
+            reading = recover_legacy_scores(votes.tolist())
+            entry.update(recovery_status='searched', attempts=reading['attempts'], candidates=reading['candidates'])
+            observation['searched_windows'] += 1
+            observation['recovery_attempts'] += reading['attempts']
+            for candidate in reading['candidates']:
+                observation['recovered_matches'].append(dict(candidate, window_index=index, recovery_method=RECOVERY_METHOD))
+    observation['windows'].append(entry)
+    observation['total_windows'] += 1
+    observation['budget_exhausted'] = observation['searched_windows'] >= observation['max_search_windows']
+
+
 def _observe_short_windows(batches: Iterator[torch.Tensor], ids: dict[str, None],
-                           clock: WindowClock | None = None) -> Iterator[torch.Tensor]:
-    """Forward scores unchanged, keeping only the overlap for the next eight-sample window."""
-    pending = torch.empty((0, COPIES * WORD_BITS))
-    start = 0
-    for batch in batches:
-        pending = torch.cat((pending, batch))
-        while len(pending) >= 8:
-            identifier, _ = read_window(pending[:8])
-            if identifier:
-                ids[identifier] = None
-                if clock is not None:
-                    clock.hits.append((start, start + 7, identifier, "short"))
-            start += 4
-            pending = pending[4:]
-        yield batch
-    # Four samples after a full window are just overlap, not a new tail.
-    if len(pending) > 4:
-        identifier, _ = read_window(pending)
+                           clock: WindowClock | None = None,
+                           research: ResearchExtractResult | None = None) -> Iterator[torch.Tensor]:
+    """Inspect full four-sample windows and the existing eight-sample scan in one pass."""
+    def observe(window: torch.Tensor, first: int) -> None:
+        identifier, flag = read_window(window)
+        if research is not None:
+            _record_recovery(research, window, identifier, flag, first, 4 if len(window) == 4 else 8)
         if identifier:
             ids[identifier] = None
             if clock is not None:
-                clock.hits.append((start, start + len(pending) - 1, identifier, "short"))
+                clock.hits.append((first, first + len(window) - 1, identifier, "short"))
+
+    pending = torch.empty((0, COPIES * WORD_BITS))
+    start = 0
+    next_four = 0
+    for batch in batches:
+        pending = torch.cat((pending, batch))
+        while next_four + 4 <= start + len(pending):
+            offset = next_four - start
+            observe(pending[offset:offset + 4], next_four)
+            next_four += 2
+            if offset == 4:
+                observe(pending[:8], start)
+                start += 4
+                pending = pending[4:]
+        yield batch
+    # Four samples after a full window are just overlap, not a new tail.
+    if len(pending) > 4:
+        observe(pending, start)
 
 
 def repeat_agreement(copies: torch.Tensor, bits: torch.Tensor) -> float:
@@ -126,14 +166,17 @@ def extract_video_research_with_model(
     time_span: tuple[float, float] | None = None,
     ffmpeg_threads: int = 0, ffmpeg_filter_threads: int = 0,
     recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
+    short_recovery: bool = False,
 ) -> ResearchExtractResult:
+    if short_recovery and recovery_agreement_percent != 80:
+        raise ValueError("Short recovery requires 80 percent agreement.")
     if type(recovery_agreement_percent) is not int or recovery_agreement_percent not in RECOVERY_AGREEMENT_CHOICES:
         raise ValueError("Experimental recovery agreement must be 75 or 80 percent.")
     return cast(ResearchExtractResult, _extract_video_core(
         source, model, ffmpeg=ffmpeg, ffprobe=ffprobe, probe_timeout_seconds=probe_timeout_seconds,
         video=video, time_span=time_span, ffmpeg_threads=ffmpeg_threads,
         ffmpeg_filter_threads=ffmpeg_filter_threads, research=True,
-        recovery_agreement_percent=recovery_agreement_percent))
+        recovery_agreement_percent=recovery_agreement_percent, short_recovery=short_recovery))
 
 
 def _extract_video_core(
@@ -144,6 +187,7 @@ def _extract_video_core(
     short_ids: dict[str, None] | None = None,
     clock: WindowClock | None = None,
     recovery_agreement_percent: int = DEFAULT_RECOVERY_AGREEMENT_PERCENT,
+    short_recovery: bool = False,
 ) -> ExtractResult | ResearchExtractResult:
     source = source.resolve(strict=True)
     if not source.is_file():
@@ -169,7 +213,7 @@ def _extract_video_core(
     saw_frames = False
     observation: ResearchExtractResult | None = None
     if research:
-        observation = dict(schema_version=1, research_only=True, recovery_method=RECOVERY_METHOD,
+        observation = dict(schema_version=2 if short_recovery else 1, research_only=True, recovery_method=RECOVERY_METHOD,
             recovery_agreement_percent=recovery_agreement_percent,
             original_result={'decode_status': 'not_detected', 'matches': []},
             recovered_matches=[], windows=[], total_windows=0, searched_windows=0,
@@ -181,7 +225,11 @@ def _extract_video_core(
         predictions = (model.detect(batch, True).reshape(len(batch), 1 + COPIES * WORD_BITS, -1)
                        for batch in frames)
         scores = (pred[:, 1:].mean(dim=2) for pred in predictions)
-        if short_ids is not None and window_size > 8:
+        if short_recovery and window_size > 8:
+            # Consume predictions in sample order so batch boundaries never decide who gets the budget.
+            samples = (row for batch in scores for row in batch.split(1))
+            scores = _observe_short_windows(samples, {}, research=observation)
+        elif short_ids is not None and window_size > 8:
             scores = _observe_short_windows(scores, short_ids, clock)
         for ordinal, window in enumerate(detection_windows(scores, window_size)):
             saw_frames = True
@@ -199,30 +247,8 @@ def _extract_video_core(
                 matches[identifier] = {"trace_id": identifier, "start_ms": None, "end_ms": None}
             needs_review |= review_window
             if observation is not None:
-                index = observation['total_windows']
-                entry: ResearchWindow = dict(window_index=index, sampled_frames=len(window), original_trace_id=trace_id,
-                             original_review=review_window, recovery_status='not_needed', attempts=0, candidates=[])
-                if trace_id is None:
-                    copies = window.mean(dim=0).reshape(COPIES, WORD_BITS)
-                    votes = copies.mean(dim=0)
-                    eligible = review_window or (
-                        recovery_agreement_percent < DEFAULT_RECOVERY_AGREEMENT_PERCENT
-                        and repeat_agreement(copies, votes > 0) >= recovery_agreement_percent / 100
-                    )
-                    if not eligible:
-                        entry['recovery_status'] = 'not_eligible'
-                    elif observation['searched_windows'] >= 32:
-                        entry['recovery_status'] = 'budget_skipped'
-                    else:
-                        reading = recover_legacy_scores(votes.tolist())
-                        entry.update(recovery_status='searched', attempts=reading['attempts'], candidates=reading['candidates'])
-                        observation['searched_windows'] += 1
-                        observation['recovery_attempts'] += reading['attempts']
-                        for candidate in reading['candidates']:
-                            observation['recovered_matches'].append(dict(candidate, window_index=index, recovery_method=RECOVERY_METHOD))
-                observation['windows'].append(entry)
-                observation['total_windows'] += 1
-                observation['budget_exhausted'] = observation['searched_windows'] >= 32
+                _record_recovery(observation, window, trace_id, review_window,
+                                 ordinal * max(1, window_size // 2), window_size)
 
     if not saw_frames:
         raise ValueError("The input produced no video frames.")

@@ -100,12 +100,18 @@ def extract_main() -> int:
     parser.add_argument('--experimental-window-times', action='store_true',
                         help='include first and last sample timestamps for each matching window')
     parser.add_argument('--experimental-multi-window', action='store_true',
-                        help='report additional legacy IDs from eight-sample windows for manual review')
+                        help='report additional legacy IDs from eight- and four-sample windows for manual review')
+    parser.add_argument('--experimental-short-recovery', action='store_true',
+                        help='include short windows in the shared soft recovery budget (80 percent only)')
     parser.add_argument('--experimental-soft-recovery', action='store_true',
                         help='legacy-only research recovery; keep original and recovered evidence separate')
     parser.add_argument('--experimental-recovery-agreement', type=int, choices=RECOVERY_AGREEMENT_CHOICES,
                         help='agreement percent for experimental soft recovery (default: 80)')
     args = parse_args(parser)
+    if args.experimental_short_recovery and (
+        not args.experimental_soft_recovery or args.experimental_recovery_agreement not in (None, 80)
+    ):
+        parser.error('--experimental-short-recovery requires --experimental-soft-recovery at 80 percent')
     if args.experimental_recovery_agreement is not None and not args.experimental_soft_recovery:
         parser.error('--experimental-recovery-agreement requires --experimental-soft-recovery')
     if args.experimental_window_times and not args.experimental_multi_window:
@@ -129,6 +135,7 @@ def extract_main() -> int:
             result = engine.extract_research(
                 args.input, ffmpeg=ffmpeg, ffprobe=ffprobe,
                 recovery_agreement_percent=args.experimental_recovery_agreement or DEFAULT_RECOVERY_AGREEMENT_PERCENT,
+                short_recovery=args.experimental_short_recovery,
             )
         else:
             result = engine.extract(args.input, ffmpeg=ffmpeg, ffprobe=ffprobe)
@@ -155,8 +162,17 @@ def extract_main() -> int:
         print(f"original_result: {result['original_result']['decode_status']}")
         for match in result['original_result']['matches']:
             print(f"original: {match['trace_id']}")
+        if args.experimental_short_recovery:
+            for window in result['windows']:
+                if window['original_trace_id']:
+                    print(f"direct: {window['original_trace_id']} window={window['window_index']} "
+                          f"size={window['window_size']} first={window['first_sample_index']}")
         for match in result['recovered_matches']:
-            print(f"recovered: {match['trace_id']} window={match['window_index']} flips={match['flipped_positions']}")
+            detail = ''
+            if args.experimental_short_recovery:
+                window = result['windows'][match['window_index']]
+                detail = f" size={window['window_size']} first={window['first_sample_index']}"
+            print(f"recovered: {match['trace_id']} window={match['window_index']}{detail} flips={match['flipped_positions']}")
         print(f"searched_windows={result['searched_windows']} recovery_attempts={result['recovery_attempts']} "
               f"budget_exhausted={result['budget_exhausted']}")
     else:

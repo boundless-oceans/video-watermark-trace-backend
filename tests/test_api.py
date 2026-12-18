@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -14,6 +14,9 @@ from vwt_api.app import create_app, request_logger
 from vwt_api.cleanup import clean_expired_media
 from vwt_api.exports import export_path
 from vwt_api.storage import open_database
+from vwt_api.config import Settings
+from vwt_api.jobs import claim_job
+from vwt_api.worker import run_worker
 
 ARTIFACT_ID = "0123456789abcdef0123456789abcdef"
 TRACE_ID = "3b83de6b"
@@ -28,6 +31,87 @@ def media_probe_result(command, container, codec="h264", brand=""):
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
+    async def submit_sample(self, key, **options):
+        path = self.data_dir / "assets" / "sample.mp4"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"fixture")
+        with open_database(self.data_dir) as db, db:
+            db.execute("""INSERT OR IGNORE INTO assets VALUES
+                          ('sample','sample','dev-investigator','sample.mp4',7,'h264','2099-01-01T00:00:00Z')""")
+        return await self.client.post("/api/v1/jobs", headers={**self.investigator, "Idempotency-Key": key},
+                                      json={"type": "extract", "asset_id": "sample", **options})
+
+    def process_sample(self, engine):
+        engine.profile_id = "videoseal-repeat32-v1"
+        engine.embedding_device = "cpu"
+        with (patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
+              patch("vwt_api.worker.shutil.which", side_effect=lambda path: path),
+              patch("vwt_api.worker.log_event")):
+            run_worker(Settings(data_dir=self.data_dir, videoseal_model=Path("unused"),
+                                probe_timeout_seconds=17), once=True)
+
+    async def test_review_is_strict_opt_in_and_part_of_retry_identity(self):
+        for invalid in (None, 1, "true"):
+            self.assertEqual((await self.submit_sample("invalid", experimental_review=invalid)).status_code, 422)
+        headers = {**self.exporter, "Idempotency-Key": "invalid"}
+        for kind, status in (("embed", 422), ("extract", 403)):
+            response = await self.client.post("/api/v1/jobs", headers=headers,
+                                              json={"type": kind, "asset_id": "sample", "experimental_review": True})
+            self.assertEqual(response.status_code, status)
+        plain = await self.submit_sample("plain")
+        self.assertEqual(plain.status_code, 202, plain.text)
+        self.assertEqual((await self.submit_sample("plain", experimental_review=False)).json(), plain.json())
+        conflict = await self.submit_sample("plain", experimental_review=True)
+        self.assertEqual(conflict.status_code, 409)
+        engine = Mock()
+        engine.extract.return_value = {"decode_status": "not_detected", "matches": []}
+        self.process_sample(engine)
+        response = await self.client.get(plain.headers["Location"], headers=self.investigator)
+        self.assertEqual(response.json()["result"], engine.extract.return_value)
+        engine.extract_multi_window.assert_not_called()
+
+    async def test_review_survives_restart_and_keeps_short_candidates_separate(self):
+        accepted = await self.submit_sample("review", experimental_review=True)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        url = accepted.headers["Location"]
+        self.assertTrue(claim_job(self.data_dir).experimental_review)
+        self.assertEqual((await self.client.get(url, headers=self.exporter)).status_code, 404)
+        original = {"decode_status": "inconclusive", "matches": []}
+        review = {"research_only": True, "additional_trace_ids": [TRACE_ID], "review_intervals": [
+            {"trace_id": TRACE_ID, "first_sample_ms": 80, "last_sample_ms": 320, "regular_hits": 0, "short_hits": 1}]}
+        engine = Mock()
+        engine.extract_multi_window.return_value = {**review, "original_result": original, "window_hits": []}
+        self.process_sample(engine)
+        engine.extract.assert_not_called()
+        options = engine.extract_multi_window.call_args.kwargs
+        self.assertTrue(options["window_times"])
+        self.assertEqual(options["probe_timeout_seconds"], 17)
+        response = await self.client.get(url, headers=self.investigator)
+        self.assertEqual(response.json()["result"], {**original, "review": review})
+        retry = await self.submit_sample("review", experimental_review=True)
+        self.assertEqual(retry.headers["Location"], url)
+        self.assertEqual(retry.json()["status"], "succeeded")
+
+    async def test_review_distinguishes_empty_from_missing_timing(self):
+        for index, intervals in enumerate(([], None)):
+            accepted = await self.submit_sample(str(index), experimental_review=True)
+            engine = Mock()
+            report = {"research_only": True, "additional_trace_ids": [],
+                      "original_result": {"decode_status": "not_detected", "matches": []}}
+            if intervals is not None:
+                report["review_intervals"] = intervals
+            engine.extract_multi_window.return_value = report
+            self.process_sample(engine)
+            response = await self.client.get(accepted.headers["Location"], headers=self.investigator)
+            job = response.json()
+            if intervals is None:
+                self.assertEqual(job["status"], "failed")
+                self.assertIsNone(job["result"])
+                self.assertEqual(job["error"]["code"], "processing_failed")
+            else:
+                self.assertEqual(job["result"]["review"], {"research_only": True, "additional_trace_ids": [],
+                                                           "review_intervals": []})
+
     async def test_cache_policy_switch_freezes_new_jobs_and_preserves_retries(self):
         for asset_id, purpose, owner in [('source', 'source', 'dev-exporter'),
                                           ('sample', 'sample', 'dev-investigator')]:

@@ -346,7 +346,7 @@
       "post": {
         "operationId": "createJob",
         "summary": "提交水印任务",
-        "description": "embed 需要 watermark:embed 并使用 source，extract 需要 watermark:extract 并使用 sample。先校验账号权限。同账号、同键、同参数重试时，在任务记录保留期内返回原任务当前状态，包括终态。比较参数时，省略 visible_watermark 等同 false。",
+        "description": "embed 需要 watermark:embed 并使用 source，extract 需要 watermark:extract 并使用 sample。先校验账号权限。同账号、同键、同参数重试时，在任务记录保留期内返回原任务当前状态，包括终态。比较参数时，省略 visible_watermark 或 experimental_review 等同 false。切换复核选项需换键，否则返回 409。",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -2169,6 +2169,11 @@
           },
           "asset_id": {
             "$ref": "#/components/schemas/ResourceId"
+          },
+          "experimental_review": {
+            "type": "boolean",
+            "default": false,
+            "description": "启用实验性多窗口复核。成功时 result 必含 review。无法获取采样时间时任务失败，返回 processing_failed 和空值 result。"
           }
         }
       },
@@ -2441,7 +2446,48 @@
             "items": {
               "$ref": "#/components/schemas/Match"
             }
+          },
+          "review": {
+            "$ref": "#/components/schemas/InvestigationReview"
           }
+        }
+      },
+      "InvestigationReview": {
+        "type": "object",
+        "description": "仅启用实验复核时返回。保留常规 decode_status 和 matches，常规未命中时也可能有新增候选。仅供人工复核，不自动归责。无命中时两个数组均为空。",
+        "required": ["research_only", "additional_trace_ids", "review_intervals"],
+        "properties": {
+          "research_only": {
+            "type": "boolean",
+            "const": true
+          },
+          "additional_trace_ids": {
+            "type": "array",
+            "description": "仅短窗口命中且常规 matches 中没有的编号，按首次发现排序。",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/TraceId"
+            }
+          },
+          "review_intervals": {
+            "type": "array",
+            "description": "所有常规和新增编号的合并区间，按起点升序，同一编号可有多段。",
+            "items": {
+              "$ref": "#/components/schemas/ReviewInterval"
+            }
+          }
+        }
+      },
+      "ReviewInterval": {
+        "type": "object",
+        "description": "待查视频内首末采样点的相对毫秒值，包含两端，允许相等。命中次数不代表置信度，采样点不能确定剪辑边界。",
+        "required": ["trace_id", "first_sample_ms", "last_sample_ms", "regular_hits", "short_hits"],
+        "properties": {
+          "trace_id": {"$ref": "#/components/schemas/TraceId"},
+          "first_sample_ms": {"type": "integer", "minimum": 0},
+          "last_sample_ms": {"type": "integer", "minimum": 0},
+          "regular_hits": {"type": "integer", "minimum": 0},
+          "short_hits": {"type": "integer", "minimum": 0}
         }
       },
       "TraceRequester": {

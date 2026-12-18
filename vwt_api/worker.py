@@ -26,6 +26,7 @@ from .exports import export_path
 from .jobs import (
     ClaimedJob,
     JobError,
+    JobExtractResult,
     claim_job,
     finish_export,
     finish_job,
@@ -169,8 +170,11 @@ def verify_export_watermark(
             for offset in sample_positions(duration, window_seconds):
                 sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
                                         time_span=(offset, window_seconds))
-                if not matches_only_expected(sample):
+                if not sample["matches"]:
                     break
+                if not matches_only_expected(sample):
+                    # Full-scan windows can miss an ID already decoded by a targeted seek.
+                    return False, "sample_conflict"
             else:
                 return True, "sampled"
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
@@ -287,6 +291,24 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                         outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                 elif job.source is None:
                     raise FileNotFoundError
+                elif job.experimental_review:
+                    if engine is not default_engine:
+                        raise ValueError("Unsupported review profile.")
+                    report = default_engine.extract_multi_window(
+                        job.source, ffmpeg=ffmpeg, ffprobe=ffprobe, window_times=True,
+                        probe_timeout_seconds=settings.probe_timeout_seconds,
+                    )
+                    original = report["original_result"]
+                    intervals = report.get("review_intervals")
+                    expected = {match["trace_id"] for match in original["matches"]}
+                    expected.update(report["additional_trace_ids"])
+                    if intervals is None or {span["trace_id"] for span in intervals} != expected:
+                        raise ValueError("Incomplete review timestamps.")
+                    outcome = JobExtractResult(
+                        decode_status=original["decode_status"], matches=original["matches"],
+                        review={"research_only": True, "additional_trace_ids": report["additional_trace_ids"],
+                                "review_intervals": intervals},
+                    )
                 else:
                     outcome = engine.extract(
                         job.source, ffmpeg=ffmpeg, ffprobe=ffprobe,

@@ -54,17 +54,36 @@ class ResearchExtractTests(unittest.TestCase):
 
     def test_short_windows_match_offline_scan_across_batches_and_tail(self):
         from vwt_watermark import extract
-        for length in (8, 9, 12, 15, 16, 25):
+        for length in range(1, 26):
             with self.subTest(length=length):
                 scores = self.window().repeat(13, 1)[:length]
                 chunks = scores.split(3)
-                expected = list(extract.detection_windows(iter(chunks), 8))
+                expected = [(i, i + 3) for i in range(0, length - 3, 2)]
+                expected.extend((i, min(i + 7, length - 1)) for i in range(0, length - 4, 4))
                 ids = {}
-                with patch.object(extract, 'read_window', wraps=extract.read_window) as read:
-                    forwarded = list(extract._observe_short_windows(iter(chunks), ids))
+                clock = extract.WindowClock(Path("unused"))
+                forwarded = list(extract._observe_short_windows(iter(chunks), ids, clock))
                 self.assertTrue(torch.equal(torch.cat(forwarded), scores))
-                self.assertEqual([len(c.args[0]) for c in read.call_args_list], list(map(len, expected)))
-                self.assertEqual(list(ids), [b'abcd'.hex()])
+                self.assertCountEqual(clock.hits, [(i, j, b'abcd'.hex(), 'short') for i, j in expected])
+                self.assertEqual(list(ids), [b'abcd'.hex()] if expected else [])
+
+    def test_four_samples_find_insert_missed_by_eight_without_repeating_hits(self):
+        from vwt_watermark import extract
+        from vwt_watermark.payload import checked_word
+        main = self.window().repeat(4, 1) * 3
+        bits = [1. if byte & (1 << bit) else -1. for byte in checked_word(b'efgh') * 4
+                for bit in range(7, -1, -1)]
+        scores = torch.cat([main, torch.tensor([bits] * 4), main])
+        for size in (8, 16):
+            for window in extract.detection_windows(iter([scores]), size):
+                self.assertEqual(extract.read_window(window)[0], b'abcd'.hex())
+        for chunk in (1, 3, 8, 20):
+            clock = extract.WindowClock(Path("unused"))
+            ids = {}
+            list(extract._observe_short_windows(iter(scores.split(chunk)), ids, clock))
+            self.assertEqual(list(ids), [b'abcd'.hex(), b'efgh'.hex()])
+            self.assertEqual([hit for hit in clock.hits if hit[2] == b'efgh'.hex()],
+                             [(8, 11, b'efgh'.hex(), 'short')])
 
     def test_multi_window_uses_one_detection_pass_and_preserves_original(self):
         from vwt_watermark.engine import VideoSealEngine
@@ -128,6 +147,35 @@ class ResearchExtractTests(unittest.TestCase):
         self.assertEqual(result['windows'][0]['recovery_status'],'not_eligible')
         self.assertEqual(result['recovery_attempts'],0)
         self.assertEqual(baseline['decode_status'],'inconclusive')
+
+    def test_short_recovery_shares_budget_across_sizes_and_is_batch_independent(self):
+        from vwt_watermark import extract
+        from vwt_watermark.engine import VideoSealEngine
+        scores = torch.cat([self.window(error=True).repeat(28, 1), self.window().repeat(8, 1)])
+
+        def run(chunk):
+            def detect(batch, video):
+                return torch.cat([torch.zeros(len(batch), 1), batch], dim=1)
+
+            engine = VideoSealEngine(SimpleNamespace(chunk_size=chunk, detect=detect))
+            with (patch.object(extract, 'ffmpeg_process', return_value=nullcontext(SimpleNamespace(stdout=io.BytesIO()))),
+                  patch.object(extract, 'frame_batches', return_value=iter(scores.split(chunk)))):
+                return engine.extract_research(Path(__file__), ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                               video=SimpleNamespace(width=2, height=2, fps=25), short_recovery=True)
+
+        result = run(5)
+        self.assertEqual(result, run(64))
+        self.assertEqual(result['schema_version'], 2)
+        self.assertEqual(result['searched_windows'], 32)
+        self.assertEqual(result['recovery_attempts'], 32 * 697)
+        self.assertTrue(result['budget_exhausted'])
+        windows = result['windows']
+        self.assertEqual({w['window_size'] for w in windows if w['recovery_status'] == 'searched'}, {4, 8, 16})
+        self.assertTrue(any(w['recovery_status'] == 'budget_skipped' for w in windows))
+        self.assertEqual(windows[0]['first_sample_index'], 0)
+        self.assertEqual(windows[0]['window_size'], 4)
+        self.assertEqual(result['recovered_matches'][0]['window_index'], 0)
+        self.assertEqual(result['original_result']['matches'][0]['trace_id'], b'abcd'.hex())
 
     def test_budget_preserves_original_decisions_and_skips_extra_windows(self):
         result=self.execute([self.window(error=True)]*33)

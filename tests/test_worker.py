@@ -55,8 +55,8 @@ class WorkerReadbackTests(unittest.TestCase):
         self.assertTrue(kept)
         self.assertEqual(windows, [(0, 2), (24, 2), (48, 2)])
 
-    def test_unreadable_or_conflicting_sample_falls_back_to_full_scan(self):
-        for failed_sample in (readback(), readback(TRACE_ID, OTHER_ID), RuntimeError("seek failed")):
+    def test_unreadable_sample_falls_back_to_full_scan(self):
+        for failed_sample in (readback(), RuntimeError("seek failed")):
             with self.subTest(failed_sample=failed_sample):
                 outcome, kept, windows = self.prepare(
                     50, [readback(TRACE_ID), failed_sample, readback(TRACE_ID)],
@@ -64,6 +64,19 @@ class WorkerReadbackTests(unittest.TestCase):
                 self.assertIsNone(outcome)
                 self.assertTrue(kept)
                 self.assertEqual(windows, [(0, 2), (24, 2), None])
+
+    def test_conflicting_sample_cannot_be_overridden_by_clean_full_scan(self):
+        positions = [(0, 2), (24, 2), (48, 2)]
+        for index in range(3):
+            for ids in ((OTHER_ID,), (TRACE_ID, OTHER_ID), (OTHER_ID, TRACE_ID)):
+                with self.subTest(index=index, ids=ids):
+                    readings = [readback(TRACE_ID)] * index + [readback(*ids), readback(TRACE_ID)]
+                    with patch("vwt_api.worker.log_event") as log:
+                        outcome, kept, windows = self.prepare(50, readings)
+                    self.assertFalse(kept)
+                    self.assertEqual(outcome.code, "watermark_verification_failed")
+                    self.assertEqual(windows, positions[:index + 1])
+                    self.assertEqual(log.call_args.kwargs["method"], "sample_conflict")
 
     def test_failed_full_scan_never_keeps_export(self):
         outcome, kept, windows = self.prepare(50, [readback(), readback(OTHER_ID)])

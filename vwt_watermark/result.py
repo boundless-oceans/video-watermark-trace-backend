@@ -72,6 +72,8 @@ class RecoveredMatch(RecoveryCandidate):
 
 
 class ResearchWindow(TypedDict):
+    window_size: NotRequired[int]
+    first_sample_index: NotRequired[int]
     window_index: int
     sampled_frames: int
     original_trace_id: str | None
@@ -82,7 +84,7 @@ class ResearchWindow(TypedDict):
 
 
 class ResearchExtractResult(TypedDict):
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     research_only: Literal[True]
     recovery_method: str
     recovery_agreement_percent: int

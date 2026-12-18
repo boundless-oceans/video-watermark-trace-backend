@@ -192,7 +192,8 @@ Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。�
 默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示默认执行器的设备；每次 `embedding_started` 记录本次实际设备及任务版本。旧模式 CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次；后续旧模式任务也使用 CPU，直到重启执行器。缓存模式失败不切换为旧传播方式。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
-- 导出成品达到抽检时长时，执行器在片头、中间和片尾分别回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次导出的编号才直接通过，任一处未确认或读取失败就回退全片。短片和时长未知的成品直接全片回读。全片回读必须读到本次编号且没有其他编号，否则拒绝发布并清理成品。调阅副本沿用同一规则，调查提取仍保留多个候选编号。通过任务编号关联 Worker 日志，`embedding_finished` 的 `duration_ms` 记录嵌入和编码耗时，`export_watermark_readback` 记录回读方式与耗时。回退时回读耗时包含抽检尝试和整段回读。
+- 导出成品达到抽检时长时，执行器依次在片头、中间和片尾回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次编号才直接通过。任一已检查窗口读到其他编号，立即拒绝发布并清理成品，日志记录 `method=sample_conflict`。若未读出编号或读取失败，则停止抽检并回退全片。短片和时长未知的成品直接全片回读。全片回读必须读到本次编号且没有其他编号，否则拒绝发布并清理成品。调阅副本沿用同一规则，调查提取仍保留多个候选编号。
+- 抽检可能漏掉其他时段的异常。即使设置 `export_sample_min_seconds: 0` 使用全片回读，也只能核对可解出的编号，无法证明每一帧均含水印。通过任务编号关联 Worker 日志，`embedding_finished` 的 `duration_ms` 记录嵌入和编码耗时，`export_watermark_readback` 记录回读方式与耗时。回退时回读耗时包含抽检尝试和整段回读。
 - 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
 
 ## 本机账号管理命令
@@ -514,15 +515,27 @@ print(result['sample_count'], result['repeat_agreement'])  # 1, 1.0
 
 ## 多窗口提取实验
 
+调查员上传待查样本后，可向 `POST /api/v1/jobs` 提交以下请求，沿用原有鉴权和 `Idempotency-Key`。切换选项时需更换重试键。
+
+```json
+{"type":"extract","asset_id":"sample-01","experimental_review":true}
+```
+
+按响应的 `Location` 轮询。成功后先看常规 `result.decode_status` 和 `matches`，再看 `result.review.additional_trace_ids` 中的短窗口新增候选。即使常规未命中，也可能有候选。复核区间 `review_intervals` 覆盖两类编号，首末采样点以待查视频的相对毫秒表示。命中次数不能当作置信度，查档仍需 `trace:read` 和人工核对。
+
+未启用时省略 `review`。启用后没有命中时两个数组均为空。采样时间不可用时任务失败，可换键另行提交普通提取。部署时同步更新 API 和 Worker，避免旧 Worker 忽略复核选项。
+
 调查疑似拼接的视频时，可用独立命令检查常规窗口可能漏掉的短片段。
 
 ```powershell
 vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-multi-window --json --ffmpeg-threads 2 --ffmpeg-filter-threads 1
 ```
 
-命令复用同一次模型推理的分数。当常规窗口大于 8 个采样帧时，增加 8 帧窗口，每次移动 4 帧。采样帧数不对应固定秒数。JSON 中 `research_only` 为真，`original_result` 保留常规提取结果，`additional_trace_ids` 按首次发现顺序列出短窗口新增的去重编号。列表为空也不能排除拼接，尤其是强压缩的短片段。
+命令和 HTTP 实验复核复用同一次模型推理的分数。当常规窗口大于 8 个采样帧时，同时检查 8 帧窗口（步长 4）和 4 帧窗口（步长 2）。4 帧窗口只检查完整窗口。两种窗口的命中都计入 `short_hits`，重叠窗口可能覆盖同一批采样点，次数不能视为独立证据。采样帧数不对应固定秒数。
 
-新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。HTTP 接口和发布回读均沿用常规提取。
+命令行 JSON 中 `research_only` 为真，`original_result` 保留常规提取结果，`additional_trace_ids` 按首次发现顺序列出短窗口新增的去重编号。列表为空也不能排除拼接，尤其是强压缩的短片段。
+
+新增编号只供人工核查，不能单独用于身份认定。该选项限 32 位编号，不能与 `--experimental-payload64` 或 `--experimental-soft-recovery` 同用。未启用复核的 HTTP 任务和发布回读均沿用常规提取。
 
 在上述命令末尾追加 `--experimental-window-times` 可定位需要回看的片段。该选项需要 FFmpeg 支持 `-stats_mux_pre`，从解码输出记录采样帧的显示时间戳，时间戳缺失、乱序或与帧数不符时命令失败。未开启时沿用原有输出。
 
@@ -549,6 +562,10 @@ JSON 的 `window_hits` 按时间列出每个命中窗口的 `trace_id`、`window
 ```powershell
 vwt-extract 'sample.mp4' --model 'test-media/videoseal-smoke/y_256b_img.jit' --experimental-soft-recovery --json --ffmpeg-threads 4 --ffmpeg-filter-threads 1
 ```
+
+调查短片段时，在这条命令后追加 `--experimental-short-recovery`。此模式仅支持 80% 一致性门槛，不能与 `--experimental-multi-window` 合用。常规窗口大于 8 个采样帧时，额外检查 8 帧和 4 帧窗口。三类窗口复用同一次推理，共享每文件 32 个窗口的纠错额度。前段耗尽额度可能导致后段跳过纠错，直接提取会继续。长视频会产生更多窗口记录。
+
+启用短窗口纠错后，JSON 的 `schema_version` 为 2。通过 `recovered_matches[].window_index` 查找 `windows` 中相应记录，`window_size` 为设计窗口长度，`sampled_frames` 为实际采样数，`first_sample_index` 从 0 开始，表示采样序列中的位置。它不等于原视频帧号或毫秒时间。各窗口直接读出的编号记录在 `original_trace_id`，`original_result` 只汇总常规直接命中。纠错候选可能与其他窗口的直接命中重复，需要人工核对。原有单独使用 `--experimental-soft-recovery` 的输出仍为版本 1。
 
 研究提取默认要求重复码一致性至少达到 80%。人工复核时可显式追加 `--experimental-recovery-agreement 75`，让一致性在 75% 至 80% 之间的窗口也参与实验搜索。该参数仅能与 `--experimental-soft-recovery` 一起使用，可选值为 75 或 80。研究输出中的 `recovery_agreement_percent` 记录实际门槛，`original_result` 仍按常规提取规则计算。原有校验与搜索预算继续适用。
 

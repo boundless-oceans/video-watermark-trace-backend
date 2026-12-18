@@ -77,6 +77,8 @@ class JobTests(unittest.TestCase):
                     status TEXT NOT NULL, submitted_at TEXT NOT NULL, UNIQUE (account_id, idempotency_key));
                 INSERT INTO jobs VALUES ('old-job', 'owner', 'old-key', 'embed', 'old-asset', 0, 'queued',
                                          '2020-01-01T00:00:00Z');
+                INSERT INTO jobs VALUES ('old-sample', 'owner', 'sample-key', 'extract', 'sample', 0,
+                                         'queued', '2020-01-01T00:00:00Z');
             """)
 
         initialize_jobs(legacy)
@@ -86,6 +88,8 @@ class JobTests(unittest.TestCase):
         with open_database(legacy) as db:
             self.assertEqual(db.execute("SELECT trace_id FROM trace_reservations").fetchall()[0][0], first)
         self.assertEqual(get_job(legacy, "owner", "old-job").status, "queued")
+        retry = submit_job(legacy, "owner", "sample-key", ExtractInput(type="extract", asset_id="sample"))
+        self.assertEqual(retry.job_id, "old-sample")
 
     def test_profile_survives_retry_restart_and_verified_export_registration(self):
         self.add_asset("source", "source")

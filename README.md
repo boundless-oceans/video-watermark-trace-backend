@@ -275,6 +275,12 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+在实际操作员的普通终端运行 `python -m vwt_api.windows_preflight`，可离线查看 Windows 版本、当前进程管理员权限、可移动盘符，以及计算机和当前用户的两项[可移动存储策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-removablestorage)。该命令不需要凭证，不写盘或修改策略。盘符只列出 Windows 识别为可移动的设备，部分 USB 硬盘会被识别为固定盘。
+
+`deny_all` 表示所有可移动存储类拒绝访问，`deny_disk_write` 表示可移动磁盘禁写。`not_configured` 仅表示未找到对应值，`unknown` 表示无法可靠读取。计算机级限制可能同时影响服务账号。家庭版暂不承诺系统级禁写。
+
+只读预检的 `isolation_verified` 始终为 `false`，不能作为写盘授权。后续需在隔离测试机用同一只测试盘验证普通用户直接复制被拒、独立服务身份经授权可写并回读、撤销后受控写入被拒。不要在日常电脑上为测试启用全局禁写。
+
 先同步更新 API 和 CLI。写盘命令下载前、下载完成后各调用一次 `POST /api/v1/artifacts/{artifact_id}/write-check`，用个人 Bearer 凭证和 `X-VWT-Terminal-Token` 终端凭证核对权限。仅允许绑定同一导出账号的有效 `terminal` 终端操作本人当前可下载的成品。请勿在代理日志中记录凭证头。模拟终端仍可上报模拟事件。
 
 **升级后需先登记目标卷。** 重启新版 API，更新终端 CLI。每个终端的白名单初始为空。管理员在实际写盘的 Windows 终端确认盘符并只读查询卷摘要，无需提供凭证。

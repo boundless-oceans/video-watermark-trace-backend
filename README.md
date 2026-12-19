@@ -275,6 +275,10 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+**目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。命令仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
+
+Windows [目录变化通知](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)会产生 `created`、`modified`、`renamed_from`、`renamed_to`、`deleted`。同名条目在一次运行中共用 `name_id`，改名后代号会变，重启后无法关联。`mp4` 仅按扩展名判断。一次复制可能产生多条通知，无法据此确认写入完成、来源、操作人或是否违规。出现 `notification_gap` 表示记录可能缺失，须另行核对目录。出现 `watch_failed` 后检查设备和权限再启动。
+
 用 `python -m vwt_api.volume_watch --once` 查看当前可移动卷，去掉 `--once` 后每隔两秒扫描一次，按 Ctrl+C 停止。首次输出快照，随后输出插入、移除、同盘符换卷、卷标识或登记状态变化。扫描失败会保留上一次快照。短于扫描间隔的插拔可能漏报，卷摘要只能标识本机识别的卷，不能证明物理设备身份。
 
 在使用本地账号模式的后端主机上可加 `--terminal-id $terminalId`，只读查询该终端的卷白名单。输出仅显示摘要前 12 位。登记状态包括已登记 `registered`、未登记 `unregistered` 和已撤销 `revoked`。未指定终端为 `not_checked`，终端无效或查询失败为 `unknown`，无法识别卷为 `unavailable`。移除事件显示最后一次观测到的状态。监测结果仅供诊断，实际写盘仍须通过服务端两次预检。

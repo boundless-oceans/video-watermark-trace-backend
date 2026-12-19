@@ -1,0 +1,87 @@
+import json
+import struct
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from vwt_api.file_watch import decode
+
+
+def record(name, action, more=False):
+    raw = name.encode("utf-16-le")
+    step = (12 + len(raw) + 3) & ~3 if more else 0
+    return (struct.pack("<III", step, action, len(raw)) + raw).ljust(step, b"\0")
+
+
+class FileWatchTests(unittest.TestCase):
+    def test_rename_and_session_privacy(self):
+        data = record("测试.tmp", 4, True) + record("画面.MP4", 5)
+        old, new = decode(data, b"one")
+        self.assertEqual([old["event"], new["event"]], ["renamed_from", "renamed_to"])
+        self.assertFalse(old["mp4"])
+        self.assertTrue(new["mp4"])
+        self.assertNotIn("画面", str(new))
+        self.assertNotEqual(new["name_id"], decode(data, b"two")[1]["name_id"])
+        self.assertEqual(new["name_id"], decode(record("画面.MP4", 3), b"one")[0]["name_id"])
+
+    def test_overflow_or_truncation(self):
+        for data in (b"", b"short", record("a", 1, True), record("b", 2)[:-1], record("c", 6)):
+            self.assertEqual(decode(data, b"key"), [{"event": "notification_gap"}])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 notifications")
+    def test_interrupt_idle_request(self):
+        script = """
+import _thread, sys, threading
+from pathlib import Path
+from vwt_api.file_watch import watch
+def interrupt(**item):
+    threading.Timer(0.1, _thread.interrupt_main).start()
+try:
+    watch(Path(sys.argv[1]), interrupt)
+except KeyboardInterrupt:
+    pass
+"""
+        with TemporaryDirectory() as folder:
+            subprocess.run([sys.executable, "-c", script, folder], timeout=10, check=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 notifications")
+    def test_windows_copy_append_rename_delete(self):
+        # A subprocess bounds the wait even if Windows delivers no notifications.
+        script = """
+from vwt_api.file_watch import watch
+from pathlib import Path
+import shutil, json, sys
+folder = Path(sys.argv[1])
+def report(**item):
+    print(json.dumps(item), flush=True)
+    if item['event'] == 'watching':
+        target = folder / 'copy.tmp'
+        shutil.copyfile(folder.parent / 'source', target)
+        with target.open('ab') as output:
+            output.write(b'more')
+        target.rename(folder / 'clip.mp4')
+        (folder / 'clip.mp4').unlink()
+    if item['event'] == 'deleted':
+        raise KeyboardInterrupt
+try:
+    watch(folder, report)
+except KeyboardInterrupt:
+    pass
+"""
+        with TemporaryDirectory() as temp:
+            folder = Path(temp) / "watch"
+            folder.mkdir()
+            (folder.parent / "source").write_bytes(b"synthetic")
+            proc = subprocess.run([sys.executable, "-c", script, str(folder)], timeout=15,
+                                  capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(events[0]["event"], "watching")
+        self.assertIn("modified", [item["event"] for item in events])
+        self.assertEqual([item["event"] for item in events if item["event"] != "modified"],
+                         ["watching", "created", "renamed_from", "renamed_to", "deleted"])
+        self.assertEqual(events[-1]["name_id"], events[-2]["name_id"])
+        self.assertTrue(events[-1]["mp4"])
+        self.assertNotIn("clip", proc.stdout)

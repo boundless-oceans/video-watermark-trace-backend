@@ -1,7 +1,9 @@
 import ctypes as c
 import io
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from vwt_api import etw_write_probe as probe
@@ -11,6 +13,59 @@ from vwt_api.etw_preflight import PROVIDER
 
 
 class WriteProbeTests(unittest.TestCase):
+    def simulate_paths(self, *, mix=False, lost=0, omit=False):
+        records = []
+        def decode(event_id, version, payload, **header):
+            task, fields = records[payload[0]]
+            return Event(task=task, fields=fields, **header)
+
+        def session(consumer, *, enable, action):
+            self.assertEqual(enable(17), 0)
+            state = action(17)
+            self.assertEqual((directory / "target.bin").stat().st_size, 14323)
+            self.assertEqual((directory / "control.bin").stat().st_size, 7172)
+            for obj, label, pattern in [(1, "target", probe.PATTERN), (2, "control", probe.CONTROL)]:
+                name = str(directory / (label + ".bin"))
+                if obj == 2:
+                    name = "device" + name[len(directory.drive):]
+                if not omit or obj != 2:
+                    records.append(("Create", dict(FileObject=obj, FileName=name)))
+                for offset, size in pattern:
+                    records.append(("Write", dict(FileObject=obj, ByteOffset=offset, IOSize=size)))
+            if mix:
+                records.append(("Write", dict(FileObject=1, ByteOffset=4093, IOSize=3079)))
+            for i, (task, _) in enumerate(records):
+                data = c.c_ubyte(i)
+                record = _Record(Id=12 if task == "Create" else 16, ProcessId=os.getpid(),
+                                 TimeStamp=i, UserDataLength=1, UserData=c.addressof(data))
+                record.ProviderId[:] = PROVIDER.bytes_le
+                consumer.log.EventRecordCallback(c.pointer(record))
+            return dict(state, status="session_stopped", consumer_ok=not consumer.failed,
+                        events_lost=lost, buffers_lost=0, thread_exited=True)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(probe.audit_reader, "_mapping", return_value="device"),
+              patch.object(probe.etw_session, "probe", session),
+              patch.object(probe, "_enable", return_value=0) as enable,
+              patch.object(probe.time, "sleep")):
+            directory = Path(tmp)
+            result = probe._path_probe(decode, directory)
+            enable.assert_called_once_with(17, paths=True)
+            self.assertNotIn(str(directory), str(result))
+            return result
+
+    def test_path_probe_separates_overlapping_writes(self):
+        result = self.simulate_paths()
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual((result["target_matches"], result["control_matches"]), (3, 2))
+        self.assertEqual(result["unexpected_ranges"], 0)
+
+    def test_path_probe_rejects_crossed_missing_or_lost_events(self):
+        mixed = self.simulate_paths(mix=True)
+        self.assertEqual(mixed["unexpected_ranges"], 1)
+        for result in [mixed, self.simulate_paths(omit=True), self.simulate_paths(lost=1)]:
+            self.assertFalse(result["capture_verified"])
+
     def test_pid_descriptor_and_no_unfiltered_retry(self):
         dll = Mock()
         def enable(handle, guid, command, level, keyword, all_keywords, timeout, params):

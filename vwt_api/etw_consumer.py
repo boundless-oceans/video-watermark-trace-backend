@@ -55,9 +55,10 @@ def _api():
 class Consumer:
     """One session, one callback thread. Only the file provider reaches the sink."""
 
-    def __init__(self, sink, *, write_pid=None):
+    def __init__(self, sink, *, write_pid=None, include_create=False):
         self.sink = sink
         self.write_pid = write_pid
+        self.event_ids = (12, 16) if include_create else (16,)
         self.received = 0
         self.failed = False
         self.handle = None
@@ -74,7 +75,7 @@ class Consumer:
             record = pointer.contents
             if bytes(record.ProviderId) != PROVIDER.bytes_le:
                 return
-            if self.write_pid is not None and (record.ProcessId != self.write_pid or record.Id != 16):
+            if self.write_pid is not None and (record.ProcessId != self.write_pid or record.Id not in self.event_ids):
                 return
             if record.UserDataLength and not record.UserData:
                 raise ValueError("Missing ETW payload")

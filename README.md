@@ -275,6 +275,16 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+**离线解析单条 4663 事件**　在后端根目录用 PowerShell 验证合成样本，无需管理员权限或启动服务。
+
+```powershell
+Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audit
+```
+
+命令只从标准输入接收一条 UTF-8 Windows 事件 XML（最多 64 KiB）。示例仅含 ASCII 字符，处理中文时请确保管道使用 UTF-8。输出 `write_candidate` 表示文件对象使用过写入或追加相关权限，`ignored` 表示不在筛选范围内，`invalid_event` 表示输入无效。合成样本中的操作进程编号为 4660，来自 `EventData/ProcessId`。账号、SID、文件和进程路径只在解析结果对象内保留，不在命令行摘要中显示。
+
+目录创建文件或子目录也会用到这两种权限。解析器不验证 XML 来源，不判断目标是不是 U 盘，不确认复制完成或违规。命令不读取系统日志，不写入业务数据库。
+
 **文件操作审计预检**　在准备运行监测程序的 Windows 身份下执行 `python -m vwt_api.audit_preflight`。命令分别查询可移动存储和文件系统的系统级审计策略，再尝试打开安全日志的 [4663 事件](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4663)查询。无需启动服务，不更改策略，不提取日志条目。
 
 - `queried` 表示已读取策略，`success` 和 `failure` 分别表示是否配置成功和失败审计。4663 只记录已使用的访问权限。文件系统审计还要结合目标对象的审计设置判断。

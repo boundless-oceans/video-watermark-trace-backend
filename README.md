@@ -275,6 +275,14 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+**可移动存储审计实验**　先运行 `python -m vwt_api.audit_experiment prepare`。默认只读，检查审计策略、日志查询权限和当前用户的待恢复记录。预检未通过时不要开始实验。
+
+仅在获授权的隔离测试机上，确认没有其他管理员或组策略同时调整审计后，再用管理员终端执行 `python -m vwt_api.audit_experiment run --confirm-policy-change`。工具通过 [auditpol](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/auditpol-set) 临时启用**全机所有可移动存储**的成功审计，无法只限定某个盘符或文件夹。它不改失败审计或文件系统策略，不读取或清理事件记录。实验期间 Windows 可能记录其他可移动设备上的账号、路径等敏感信息。请断开无关设备，仅使用合成样本。
+
+- 已开启时返回 `already_enabled_no_change`，退出且不修改配置。否则先独占保存原始状态，回读确认临时设置后输出 `active`。此时才开始测试，60 秒后或按 Ctrl+C 将尝试恢复，回读一致才输出 `original_policy_verified`。
+- 强制结束进程、断电或权限变化可能导致未恢复。用同一电脑、同一管理员账号检查 `%LOCALAPPDATA%\video-watermark-trace\audit-pending.json` 的来源、时间和初始状态。确认仍为本次实验且期间无其他变更后，才可执行 `python -m vwt_api.audit_experiment restore --confirm-policy-change`。工具不能识别其他人对同一开关的同值修改。状态冲突时保留记录并由管理员核对，不要强制覆盖。
+- 当前只完成模拟策略测试，真实切换与恢复尚待验证。恢复策略不会删除实验期间生成的 Windows 安全日志。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

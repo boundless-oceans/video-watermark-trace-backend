@@ -275,6 +275,12 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+**离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
+
+每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。
+
+单条候选为 `candidate`，多条不同记录为 `ambiguous`，无匹配为 `unmatched`，其他通知为 `ignored`。摘要只列状态和候选事件记录号。此步骤不确认操作人或授权状态，尚未接入实时日志采集。
+
 **离线解析单条 4663 事件**　在后端根目录用 PowerShell 验证合成样本，无需管理员权限或启动服务。
 
 ```powershell

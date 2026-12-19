@@ -20,6 +20,10 @@ FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILTER = 0x01 | 0x08 | 0x10
 
 
+def name_id(raw: bytes, key: bytes) -> str:
+    return hashlib.blake2s(raw, key=key, digest_size=8).hexdigest()
+
+
 def decode(data, key):
     """Discard incomplete batches and never print the original names."""
     records = []
@@ -33,7 +37,7 @@ def decode(data, key):
         name = raw.decode("utf-16-le", errors="surrogatepass")
         records.append({
             "event": ACTIONS[action],
-            "name_id": hashlib.blake2s(raw, key=key, digest_size=8).hexdigest(),
+            "name_id": name_id(raw, key),
             "mp4": PureWindowsPath(name).suffix.lower() == ".mp4",
         })
         if step == 0:
@@ -67,9 +71,11 @@ def _kernel():
     return kernel
 
 
-def watch(directory, report=emit, *, recursive=False, should_stop=None):
+def watch(directory, report=emit, *, recursive=False, should_stop=None, session_key=None):
     kernel = _kernel()
-    key = secrets.token_bytes(16)
+    key = secrets.token_bytes(16) if session_key is None else session_key
+    if not isinstance(key, bytes) or len(key) != 16:
+        raise ValueError("Expected a 16-byte session key")
     buffer = (c.c_uint32 * 8192)()
     count = c.c_uint32()
     # Share read, write and delete. OPEN_EXISTING never creates the directory.

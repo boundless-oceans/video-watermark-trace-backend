@@ -275,6 +275,10 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+测试副本已删除时，复查命令仍使用原目标路径，并追加 `--created-at '2026-12-19T20:13:58+08:00'`，替换为当时记录的目标文件创建时间和时区。此时不访问文件，仍只查询该时间前后各 30 秒。不要使用桌面源文件的创建时间。
+
+**实验后只读复查**　若实验返回空列表，保留测试文件，在有安全日志读取权限的终端运行 `python -m vwt_api.audit_reader --diagnose 'F:\VWT-Test\sample.mp4'`，替换为实际测试路径。无需再次切换审计策略。以文件创建时间为中心，分别按盘符路径和当前设备路径查询前后各 30 秒内的 4663 事件，每种路径最多分析 64 条。输出仅含时间范围、事件数、写入候选数和截断状态。当前映射可能与历史映射不同，创建时间也可能偏离复制时间。两种计数均为零不能证明没有复制。
+
 **可移动存储审计实验**　先运行 `python -m vwt_api.audit_experiment prepare`。默认只读，检查审计策略、日志查询权限和当前用户的待恢复记录。预检未通过时不要开始实验。
 
 仅在获授权的隔离测试机上，确认没有其他管理员或组策略同时调整审计后，再用管理员终端执行 `python -m vwt_api.audit_experiment run --confirm-policy-change`。工具通过 [auditpol](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/auditpol-set) 临时启用**全机所有可移动存储**的成功审计，无法只限定某个盘符或文件夹。它不改失败审计或文件系统策略，不读取或清理事件记录。实验期间 Windows 可能记录其他可移动设备上的账号、路径等敏感信息。请断开无关设备，仅使用合成样本。

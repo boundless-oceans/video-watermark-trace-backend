@@ -1,5 +1,7 @@
 import ctypes as c
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -15,6 +17,24 @@ END = START + timedelta(seconds=60)
 
 
 class AuditReaderTests(TestCase):
+    @patch.object(reader.sys, "platform", "win32")
+    @patch.object(reader, "_mapping", return_value=None)
+    @patch.object(reader, "Path", side_effect=AssertionError("Must not access deleted file"))
+    def test_deleted_target_uses_explicit_time(self, path, mapping):
+        self.feed([])
+        with redirect_stdout(StringIO()):
+            code = reader.main(["--diagnose", TARGET, "--created-at", "2026-12-19T20:13:58+08:00"])
+        self.assertEqual(code, 0)
+        query = self.api.EvtQuery.call_args.args[2]
+        self.assertIn(TARGET, query)
+        self.assertIn("2026-12-19T12:13:28.000000Z", query)
+        self.assertIn("2026-12-19T12:14:28.000000Z", query)
+
+    def test_explicit_time_requires_timezone(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            reader.main(["--diagnose", TARGET, "--created-at", "2026-12-19T20:13:58"])
+        self.api.EvtQuery.assert_not_called()
+
     def setUp(self):
         self.api = Mock()
         self.api.EvtQuery.return_value = 99
@@ -60,6 +80,32 @@ class AuditReaderTests(TestCase):
             with self.assertRaises(ValueError):
                 reader.read_candidates(TARGET, START, end)
         self.api.EvtQuery.assert_not_called()
+
+    def test_recheck_counts_before_filtering_and_device_alias(self):
+        device = r"\Device\HarddiskVolume42"
+        rows = [[XML.replace("0x6", "0x1")], [XML.replace("F:", device)]]
+        def query(*args):
+            self.feed(rows.pop(0))
+            return 99
+
+        self.api.EvtQuery.side_effect = query
+        with patch.object(reader, "_mapping", return_value=device):
+            result = reader.diagnose(TARGET, START + timedelta(seconds=30))
+        self.assertEqual(result["drive"], {"events_4663": 1, "write_candidates": 0, "truncated": False})
+        self.assertEqual(result["current_device"]["write_candidates"], 1)
+        self.assertIn(device + TARGET[2:], self.api.EvtQuery.call_args.args[2])
+        self.assertNotIn("sample.mp4", str(result))
+        self.assertNotIn("synthetic-user", str(result))
+
+    def test_recheck_missing_or_invalid_mapping(self):
+        self.feed([])
+        with patch.object(reader, "_mapping", return_value=None):
+            result = reader.diagnose(TARGET, START)
+        self.assertEqual(result["drive"]["events_4663"], 0)
+        self.assertEqual(result["current_device"]["status"], "mapping_unavailable")
+        with self.assertRaises(ValueError):
+            reader._read(TARGET, START, END, "bad' or *")
+        self.api.EvtQuery.assert_called_once()
 
     def test_limit_and_cleanup(self):
         self.feed([XML] * (reader.LIMIT + 1))

@@ -57,7 +57,7 @@ def _api():
     return start, control
 
 
-def probe(consumer=None):
+def probe(consumer=None, *, enable=None, action=None):
     result = {"session": SESSION, "capture_verified": False, "stop_requested": False}
     if sys.platform != "win32":
         return dict(result, status="unsupported_platform")
@@ -75,13 +75,21 @@ def probe(consumer=None):
         reason = {5: "access_denied", 183: "session_exists"}.get(code, "start_failed")
         return dict(result, status=reason, winerror=code)
     try:
-        try:
-            if consumer is not None:
-                consumer.start()
-        except (OSError, AttributeError, RuntimeError) as error:
-            result.update(consumer_ok=False, consumer_error=getattr(error, "errno", None))
+        # Do not race ProcessTrace against immediate teardown on an enable failure.
+        error_code = enable(handle.value) if enable is not None else 0
+        if error_code:
+            result.update(provider_error=error_code)
         else:
-            time.sleep(1)
+            try:
+                if consumer is not None:
+                    consumer.start()
+            except (OSError, AttributeError, RuntimeError) as error:
+                result.update(consumer_ok=False, consumer_error=getattr(error, "errno", None))
+            else:
+                if action is None:
+                    time.sleep(1)
+                else:
+                    result.update(action(handle.value))
     except KeyboardInterrupt:
         result["interrupted"] = True
     finally:

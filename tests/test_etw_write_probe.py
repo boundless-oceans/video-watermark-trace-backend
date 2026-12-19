@@ -1,0 +1,98 @@
+import ctypes as c
+import io
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+from vwt_api import etw_write_probe as probe
+from vwt_api.etw_consumer import _Record
+from vwt_api.etw_match import Event
+from vwt_api.etw_preflight import PROVIDER
+
+
+class WriteProbeTests(unittest.TestCase):
+    def test_pid_descriptor_and_no_unfiltered_retry(self):
+        dll = Mock()
+        def enable(handle, guid, command, level, keyword, all_keywords, timeout, params):
+            self.assertEqual((handle, guid.raw, command), (17, PROVIDER.bytes_le, 1))
+            self.assertEqual((keyword, all_keywords), (0x200, 0))
+            self.assertGreater(timeout, 0)
+            self.assertEqual((params.contents.Version, params.contents.FilterDescCount), (2, 1))
+            desc = params.contents.EnableFilterDesc.contents
+            self.assertEqual((desc.Type, desc.Size), (0x80000004, 4))
+            self.assertEqual(c.c_uint32.from_address(desc.Ptr).value, os.getpid())
+            return 87
+
+        dll.EnableTraceEx2.side_effect = enable
+        with patch.object(c, "WinDLL", return_value=dll, create=True):
+            self.assertEqual(probe._enable(17), 87)
+        dll.EnableTraceEx2.assert_called_once()
+
+    def test_denied_provider_stops_session_without_starting_reader(self):
+        stream = io.BytesIO()
+        stop = Mock(return_value=0)
+        with (patch.object(probe.sys, "platform", "win32"),
+              patch.object(probe.etw_session, "_api", return_value=(Mock(return_value=0), stop)),
+              patch.object(probe, "_enable", return_value=5),
+              patch.object(probe.Consumer, "start") as start):
+            result = probe._run(Mock(), stream)
+        start.assert_not_called()
+        stop.assert_called_once()
+        self.assertEqual(result["write_probe"], "enable_failed")
+        self.assertEqual(result["winerror"], 5)
+        self.assertNotIn("process_code", result)
+        self.assertFalse(result["capture_verified"])
+        self.assertFalse(stream.getvalue())
+
+    def test_elevation_hint_distinguishes_denial_from_non_elevation(self):
+        for elevated, hint in [(True, "despite elevation"), (False, "not elevated"),
+                               (None, "Unable to determine")]:
+            with (patch.object(probe.sys, "platform", "win32"),
+                  patch.object(probe, "snapshot", return_value={"keywords": {"WRITE": "0x200"}}),
+                  patch.object(probe.etw_schema, "_read_manifest"),
+                  patch.object(probe.etw_schema, "payload_decoder"),
+                  patch.object(probe, "_run", return_value={"winerror": 5}),
+                  patch.object(probe, "_peak_bytes"),
+                  patch.object(probe, "_elevated", return_value=elevated)):
+                result = probe.run()
+            self.assertIs(result["process_elevated"], elevated)
+            self.assertIn(hint, result["hint"])
+
+    def simulate(self, indices, lost=0):
+        def decode(event_id, version, payload, **header):
+            offset, size = probe.PATTERN[payload[0]]
+            return Event(task="Write", fields={"ByteOffset": offset, "IOSize": size}, **header)
+
+        def session(consumer, *, enable, action):
+            self.assertEqual(enable(17), 0)
+            result = action(17)
+            for index in indices:
+                data = c.c_ubyte(index)
+                record = _Record(Id=16, ProcessId=os.getpid(), UserDataLength=1, UserData=c.addressof(data))
+                record.ProviderId[:] = PROVIDER.bytes_le
+                consumer.log.EventRecordCallback(c.pointer(record))
+            return dict(result, status="session_stopped", consumer_ok=not consumer.failed,
+                        events_lost=lost, buffers_lost=0)
+
+        with (patch.object(probe.etw_session, "probe", session),
+              patch.object(probe, "_enable", return_value=0),
+              patch.object(probe.threading.Event, "wait", return_value=False)):
+            stream = io.BytesIO()
+            result = probe._run(decode, stream)
+            self.assertEqual(len(stream.getvalue()), 14323)
+            return result
+
+    def test_distinct_ranges_required_without_loss(self):
+        self.assertTrue(self.simulate([2, 1, 0])["capture_verified"])
+        for result in [self.simulate([0, 0, 1]), self.simulate([0, 1, 2], lost=1),
+                       self.simulate([0, 1, 2, 99])]:
+            self.assertFalse(result["capture_verified"])
+
+    def test_filter_before_payload_copy(self):
+        consumer = probe.Consumer(Mock(), write_pid=123)
+        for pid, event_id in [(124, 16), (123, 12)]:
+            record = _Record(Id=event_id, ProcessId=pid, UserDataLength=128)
+            record.ProviderId[:] = PROVIDER.bytes_le
+            consumer.log.EventRecordCallback(c.pointer(record))
+        consumer.sink.assert_not_called()
+        self.assertFalse(consumer.failed)

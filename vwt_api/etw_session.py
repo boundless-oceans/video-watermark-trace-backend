@@ -57,7 +57,7 @@ def _api():
     return start, control
 
 
-def probe():
+def probe(consumer=None):
     result = {"session": SESSION, "capture_verified": False, "stop_requested": False}
     if sys.platform != "win32":
         return dict(result, status="unsupported_platform")
@@ -75,13 +75,23 @@ def probe():
         reason = {5: "access_denied", 183: "session_exists"}.get(code, "start_failed")
         return dict(result, status=reason, winerror=code)
     try:
-        time.sleep(1)
+        try:
+            if consumer is not None:
+                consumer.start()
+        except (OSError, AttributeError, RuntimeError) as error:
+            result.update(consumer_ok=False, consumer_error=getattr(error, "errno", None))
+        else:
+            time.sleep(1)
     except KeyboardInterrupt:
         result["interrupted"] = True
     finally:
         # Never look up by name: a different owner may have started a replacement.
         result["stop_requested"] = True
-        code = control(handle.value, None, c.pointer(stopped), CONTROL_STOP)
+        try:
+            code = control(handle.value, None, c.pointer(stopped), CONTROL_STOP)
+        finally:
+            if consumer is not None:
+                result.update(consumer.finish())
         if code:
             raise OSError(code, "ETW stop not confirmed")
     return dict(result, status="session_stopped", events_lost=stopped.EventsLost,
@@ -90,16 +100,23 @@ def probe():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", required=True, action="store_true",
-                        help="Start an empty real-time session for one second and stop it.")
-    parser.parse_args(argv)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--probe", action="store_true", help="Run an empty one-second session.")
+    mode.add_argument("--probe-consumer", action="store_true",
+                      help="Attach a real-time consumer to an empty one-second session.")
+    args = parser.parse_args(argv)
+    consumer = None
+    if args.probe_consumer:
+        from .etw_consumer import Consumer
+        consumer = Consumer(lambda *args, **kwargs: None)
     try:
-        result = probe()
+        result = probe(consumer)
     except OSError as error:
         result = {"session": SESSION, "capture_verified": False, "status": "stop_unconfirmed",
                   "winerror": error.errno}
     print(json.dumps(result, indent=2))
-    return 0 if result["status"] == "session_stopped" else 1
+    ok = result["status"] == "session_stopped" and result.get("consumer_ok", True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

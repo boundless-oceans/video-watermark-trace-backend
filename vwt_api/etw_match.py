@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field, replace
 from typing import Iterable
 
+from .audit_reader import target_path
+
 
 @dataclass(frozen=True)
 class Event:
@@ -26,6 +28,7 @@ class Write:
     path_state: str
     completion: str = "missing"
     status: int | None = None
+    segment: int = 0
 
 
 def _ordered(events):
@@ -71,13 +74,19 @@ def _uint(value, bits):
 
 def correlate(events: Iterable[Event]) -> list[Write]:
     """Return one row per Write. Gap denotes lost events or a discontinuity."""
+    return _correlate_ordered(_ordered(events))
+
+
+def _correlate_ordered(events):
+    segment = 0
     keys, objects = {}, {}
     pending = {}  # IRP -> (outstanding count, unambiguous write index or None)
     writes = []
-    for event in _ordered(events):
+    for event in events:
         data = event.fields
         task = event.task
         if task == "Gap":
+            segment += 1
             keys.clear()
             objects.clear()
             pending.clear()
@@ -115,5 +124,47 @@ def correlate(events: Iterable[Event]) -> list[Write]:
                 write = replace(write, completion="ambiguous")
             elif irp:
                 pending[irp] = (1, len(writes))
-            writes.append(write)
+            writes.append(replace(write, segment=segment) if segment else write)
     return writes
+
+
+def _coverage(rows):
+    """Union of half-open requested ranges. Never allocate a buffer per byte."""
+    covered = right = 0
+    for start, end in sorted((r.offset, r.offset + r.requested) for r in rows):
+        covered += max(0, end - max(start, right))
+        right = max(right, end)
+    return covered
+
+
+def summarize_target(events: Iterable[Event], target: str, *, device: str | None = None) -> dict:
+    """Summarize requests for one synthetic path, not bytes persisted or a completed copy.
+
+    Supply only a device mapping verified for the capture window. A PID is a
+    grouping key within a segment, not proof of process or user identity.
+    """
+    paths = {target_path(target).lower(), target_path(target, device).lower()}
+    ordered = _ordered(events)
+    groups = {}
+    for row in _correlate_ordered(ordered):
+        if row.path_state == "candidate" and row.path.lower() in paths:
+            groups.setdefault((row.segment, row.process_id), []).append(row)
+
+    summaries = []
+    for (segment, pid), rows in groups.items():
+        # Exclude sentinel offsets and ranges outside signed 64-bit file positions.
+        located = [r for r in rows if r.offset < 1 << 63 and r.offset + r.requested <= 1 << 63]
+        summaries.append({
+            "segment": segment,
+            "process_id": pid,
+            "requests": len(rows),
+            "requested_bytes": sum(r.requested for r in rows),
+            "unlocated_requests": len(rows) - len(located),
+            "unique_requested_bytes": _coverage(located),
+            "zero_status_unique_requested_bytes": _coverage(r for r in located if r.status == 0),
+            "zero_status": sum(r.status == 0 for r in rows),
+            "nonzero_status": sum(r.status not in (None, 0) for r in rows),
+            "missing": sum(r.completion == "missing" for r in rows),
+            "ambiguous": sum(r.completion == "ambiguous" for r in rows),
+        })
+    return {"gaps": sum(event.task == "Gap" for event in ordered), "groups": summaries}

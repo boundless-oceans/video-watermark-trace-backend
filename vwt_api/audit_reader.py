@@ -29,12 +29,17 @@ def _utc(value):
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _query(target: str, start: datetime, end: datetime, device=None):
+def target_path(target: str, device: str | None = None) -> str:
     test_path(target)
     if device is not None:
         if not re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+", device):
             raise ValueError("Invalid device mapping")
-        target = device + target[2:]
+        return device + target[2:]
+    return target
+
+
+def _query(target: str, start: datetime, end: datetime, device=None):
+    target = target_path(target, device)
     if not timedelta(0) < end - start <= timedelta(seconds=60):
         raise ValueError("Invalid audit window")
     return ("*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=4663 "
@@ -63,7 +68,7 @@ def read_candidates(target: str, start: datetime, end: datetime):
 
 def _read(target, start, end, device=None):
     xpath = _query(target, start, end, device)
-    expected = device + target[2:] if device else target
+    expected = target_path(target, device)
     api = _api()
     query = api.EvtQuery(None, "Security", xpath, EVT_QUERY_CHANNEL_PATH)
     if not query:

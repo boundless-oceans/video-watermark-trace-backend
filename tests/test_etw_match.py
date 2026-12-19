@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 
-from vwt_api.etw_match import Event, correlate
+from vwt_api.etw_match import Event, correlate, summarize_target
 
 
 PATH = r"F:\VWT-Test\synthetic.mp4"
@@ -13,6 +13,50 @@ END = Event(4, 4, "OperationEnd", {"Irp": 99, "Status": 0})
 
 
 class EtwMatchTests(unittest.TestCase):
+    def test_target_range_union_and_completion_are_separate(self):
+        events = [NAME]
+        for i, (offset, size, status) in enumerate([
+            (512, 1024, 0), (0, 1024, 0), (0, 1024, 0), (128, 20, 0),
+            (1536, 512, 1), (4096, 10, None), (2**64-1, 8, 0), (5000, 0, 0),
+        ]):
+            n = 2*i + 2
+            events.append(replace(WRITE, ticks=n, sequence=n,
+                                  fields=WRITE.fields | {"ByteOffset": offset, "IOSize": size, "Irp": n}))
+            if status is not None:
+                events.append(Event(n+1, n+1, "OperationEnd", {"Irp": n, "Status": status}))
+        group, = summarize_target(reversed(events + events), PATH)["groups"]
+        self.assertEqual(group, {
+            "segment": 0, "process_id": 17, "requests": 8, "requested_bytes": 3622,
+            "unlocated_requests": 1, "unique_requested_bytes": 2058,
+            "zero_status_unique_requested_bytes": 1536, "zero_status": 6,
+            "nonzero_status": 1, "missing": 1, "ambiguous": 0,
+        })
+
+    def test_exact_target_and_explicit_volume_only(self):
+        device = r"\Device\HarddiskVolume11"
+        path = device + PATH[2:]
+        for name in [path, PATH.upper(), PATH+".bak", PATH.replace("F:", "G:")]:
+            event = replace(NAME, fields=NAME.fields | {"FileName": name})
+            summary = summarize_target([event, WRITE], PATH, device=device)
+            self.assertEqual(bool(summary["groups"]), name in (path, PATH.upper()))
+            self.assertNotIn("synthetic", repr(summary))
+            if name == path:
+                self.assertEqual(summarize_target([event, WRITE], PATH)["groups"], [])
+        for target, mapping in [(r"F:\other\synthetic.mp4", None), (PATH, device+"x")]:
+            with self.assertRaises(ValueError):
+                summarize_target([], target, device=mapping)
+
+    def test_separate_pids_and_gaps_and_ignore_uncertain_paths(self):
+        events = [NAME, WRITE, replace(WRITE, sequence=4, process_id=20),
+                  Event(4, 5, "Gap"), replace(WRITE, ticks=5, sequence=6),
+                  replace(NAME, ticks=6, sequence=7), replace(WRITE, ticks=7, sequence=8),
+                  Event(8, 9, "Create", {"FileObject": 20, "FileName": "other.mp4"}),
+                  replace(WRITE, ticks=9, sequence=10), Event(10, 11, "Gap")]
+        summary = summarize_target(events, PATH)
+        self.assertEqual(summary["gaps"], 2)
+        self.assertEqual([(g["segment"], g["process_id"], g["requests"], g["ambiguous"])
+                          for g in summary["groups"]], [(0, 17, 1, 1), (0, 20, 1, 1), (1, 17, 1, 1)])
+
     def test_unordered_replay_and_header_pid(self):
         row, = correlate([END, WRITE, NAME, OPEN, WRITE])
         self.assertEqual((row.path, row.path_state), (PATH, "candidate"))

@@ -41,6 +41,22 @@ def _assessment(edition, machine, user):
     return "requires_two_identity_test"
 
 
+def removable_drives():
+    kernel = ctypes.windll.kernel32
+    mask = kernel.GetLogicalDrives()
+    if not mask:
+        return None
+    drives = []
+    for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if mask & (1 << i):
+            kind = kernel.GetDriveTypeW(letter + ":\\")
+            if kind in (0, 1):
+                return None
+            if kind == 2:
+                drives.append(letter + ":")
+    return drives
+
+
 def snapshot():
     if sys.platform != "win32":
         return {"platform": sys.platform, "assessment": "unsupported_platform", "isolation_verified": False}
@@ -57,16 +73,10 @@ def snapshot():
         family = "Windows 11" if int(build) >= 22000 else "Windows 10"
     machine = _policies(reg, reg.HKEY_LOCAL_MACHINE)
     user = _policies(reg, reg.HKEY_CURRENT_USER)
-    kernel = ctypes.windll.kernel32
-    mask = kernel.GetLogicalDrives()
-    removable = None if not mask else [
-        letter + ":" for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        if mask & (1 << i) and kernel.GetDriveTypeW(letter + ":\\") == 2
-    ]
     return {
         "platform": family, "build": build, "release": version("DisplayVersion"), "edition": edition,
         "process_admin": bool(ctypes.windll.shell32.IsUserAnAdmin()),
-        "removable_drives": removable, "machine": machine, "current_user": user,
+        "removable_drives": removable_drives(), "machine": machine, "current_user": user,
         "assessment": _assessment(edition, machine, user), "isolation_verified": False,
     }
 

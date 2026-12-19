@@ -275,6 +275,10 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+用 `python -m vwt_api.volume_watch --once` 查看当前可移动卷，去掉 `--once` 后每隔两秒扫描一次，按 Ctrl+C 停止。首次输出快照，随后输出插入、移除、同盘符换卷、卷标识或登记状态变化。扫描失败会保留上一次快照。短于扫描间隔的插拔可能漏报，卷摘要只能标识本机识别的卷，不能证明物理设备身份。
+
+在使用本地账号模式的后端主机上可加 `--terminal-id $terminalId`，只读查询该终端的卷白名单。输出仅显示摘要前 12 位。登记状态包括已登记 `registered`、未登记 `unregistered` 和已撤销 `revoked`。未指定终端为 `not_checked`，终端无效或查询失败为 `unknown`，无法识别卷为 `unavailable`。移除事件显示最后一次观测到的状态。监测结果仅供诊断，实际写盘仍须通过服务端两次预检。
+
 在实际操作员的普通终端运行 `python -m vwt_api.windows_preflight`，可离线查看 Windows 版本、当前进程管理员权限、可移动盘符，以及计算机和当前用户的两项[可移动存储策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-removablestorage)。该命令不需要凭证，不写盘或修改策略。盘符只列出 Windows 识别为可移动的设备，部分 USB 硬盘会被识别为固定盘。
 
 `deny_all` 表示所有可移动存储类拒绝访问，`deny_disk_write` 表示可移动磁盘禁写。`not_configured` 仅表示未找到对应值，`unknown` 表示无法可靠读取。计算机级限制可能同时影响服务账号。家庭版暂不承诺系统级禁写。

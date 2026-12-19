@@ -2,11 +2,13 @@
 
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 from .etw_preflight import PROVIDER
+from .etw_match import Event
 
 
 # ListProvider reads the installed manifest only. No event log records are queried.
@@ -15,8 +17,11 @@ $ErrorActionPreference = 'Stop'
 $provider = Get-WinEvent -ListProvider Microsoft-Windows-Kernel-File
 $events = foreach ($event in $provider.Events) {
     if ($event.Id -notin 10,11,12,14,16,24,30) { continue }
-    $fields = @{}
+    $fields = [ordered]@{}
     foreach ($field in ([xml]$event.Template).template.data) {
+        if ($field.HasAttribute('count') -or $field.HasAttribute('length')) {
+            throw 'Unsupported variable layout'
+        }
         $fields[$field.name] = $field.inType
     }
     @{id=$event.Id; version=$event.Version; task=$event.Task.Name; fields=$fields}
@@ -32,10 +37,57 @@ def _read_manifest():
     return json.loads(result.stdout)
 
 
-def analyze(manifest):
+def _events(manifest):
     if manifest["provider"].lower() != str(PROVIDER):
         raise ValueError("Unexpected provider")
-    events = manifest["events"]
+    return manifest["events"]
+
+
+def payload_decoder(manifest, pointer_bytes):
+    """Compile ordered local templates once per trace. Caller checks the record provider."""
+    if pointer_bytes not in (4, 8):
+        raise ValueError("Unknown ETW pointer width")
+    types = {"win:Pointer": "Q" if pointer_bytes == 8 else "I", "win:UInt32": "I", "win:UInt64": "Q"}
+    tasks = {10: "NameCreate", 11: "NameDelete", 12: "Create", 14: "Close",
+             16: "Write", 24: "OperationEnd", 30: "CreateNewFile"}
+    layouts = {}
+    for template in _events(manifest):
+        key = template["id"], template["version"]
+        task = template["task"]
+        if key in layouts or task != tasks.get(key[0]):
+            raise ValueError("Unexpected ETW template")
+        fields = list(template["fields"].items())
+        named = task in ("NameCreate", "NameDelete", "Create", "CreateNewFile")
+        if named and (not fields or fields.pop() != ("FileName", "win:UnicodeString")):
+            raise ValueError("Expected trailing file name")
+        if not fields or any(kind not in types for _, kind in fields):
+            raise ValueError("Unsupported ETW field")
+        layout = struct.Struct("<" + "".join(types[kind] for _, kind in fields))
+        layouts[key] = task, tuple(name for name, _ in fields), layout, named
+
+    def decode(event_id, version, payload, *, ticks, sequence, process_id):
+        """On a decode error stop or insert a Gap before correlating further records."""
+        if (event_id, version) not in layouts:
+            raise ValueError("Unknown ETW event version")
+        task, keys, layout, named = layouts[event_id, version]
+        if len(payload) < layout.size or (not named and len(payload) != layout.size):
+            raise ValueError("Invalid ETW payload size")
+        data = dict(zip(keys, layout.unpack_from(payload)))
+        if named:
+            raw = payload[layout.size:]
+            if len(raw) % 2 or not raw.endswith(b"\x00\x00"):
+                raise ValueError("Invalid ETW name length")
+            name = raw[:-2].decode("utf-16-le")
+            if "\x00" in name:
+                raise ValueError("Unexpected ETW name terminator")
+            data["FileName"] = name
+        return Event(ticks, sequence, task, data, process_id, version)
+
+    return decode
+
+
+def analyze(manifest):
+    events = _events(manifest)
 
     def supports(task, fields):
         return any(e["task"] == task and fields.items() <= e["fields"].items() for e in events)

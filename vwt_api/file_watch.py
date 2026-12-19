@@ -67,7 +67,7 @@ def _kernel():
     return kernel
 
 
-def watch(directory, report=emit):
+def watch(directory, report=emit, *, recursive=False, should_stop=None):
     kernel = _kernel()
     key = secrets.token_bytes(16)
     buffer = (c.c_uint32 * 8192)()
@@ -87,7 +87,7 @@ def watch(directory, report=emit):
             operation = _Overlapped(event=signal)
             request = c.byref(operation)
             try:
-                if not kernel.ReadDirectoryChangesW(handle, buffer, c.sizeof(buffer), False,
+                if not kernel.ReadDirectoryChangesW(handle, buffer, c.sizeof(buffer), recursive,
                                                     FILTER, None, request, None):
                     raise c.WinError(c.get_last_error())
                 if first:
@@ -95,6 +95,10 @@ def watch(directory, report=emit):
                     first = False
                 while True:
                     result = kernel.WaitForSingleObject(signal, 250)
+                    if should_stop is not None and should_stop():
+                        kernel.CancelIoEx(handle, request)
+                        kernel.GetOverlappedResult(handle, request, c.byref(count), True)
+                        return
                     if result == 0:
                         break
                     if result != 258:  # WAIT_TIMEOUT lets Python process Ctrl+C.

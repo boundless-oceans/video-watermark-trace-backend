@@ -275,6 +275,12 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 #### Windows 受控写盘
 
+**文件操作审计预检**　在准备运行监测程序的 Windows 身份下执行 `python -m vwt_api.audit_preflight`。命令分别查询可移动存储和文件系统的系统级审计策略，再尝试打开安全日志的 [4663 事件](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4663)查询。无需启动服务，不更改策略，不提取日志条目。
+
+- `queried` 表示已读取策略，`success` 和 `failure` 分别表示是否配置成功和失败审计。4663 只记录已使用的访问权限。文件系统审计还要结合目标对象的审计设置判断。
+- `access_denied` 表示当前进程权限不足，`unknown` 表示结果无法判定。两者都不能据此认定审计已关闭。
+- `security_query.status=opened` 仅表示成功打开查询句柄。预检的 `attribution_verified` 始终为 `false`。后续需用授权合成样本核对事件中的 Windows 账号、进程、对象和访问权限，再与受控写盘回执比对。单条事件无法证明复制完成或业务账号归属。
+
 **随插拔监听指定盘符**　在 Windows 后端终端运行 `python -m vwt_api.removable_watch F:`，将 F: 换成要测试的盘符。可以先启动再插盘。只要 Windows 将该盘符识别为可移动盘，程序就会监听其根目录及子目录，包括之后接管该盘符的其他可移动卷。只想观察单个目录时请使用下方的 `file_watch`。
 
 看到 `monitoring` 表示等待设备，`watching` 才表示文件监听已启动。每两秒复核卷身份，发现移除、换卷或无法确认身份时关闭原监听。设备断开也可能先触发 `watch_failed`，程序会重试。切换、启动和重试期间可能漏报。按 Ctrl+C 停止并释放句柄，再安全弹出 U 盘。此命令只向终端输出事件，不读取文件内容，不判断写入权限，不拦截复制。

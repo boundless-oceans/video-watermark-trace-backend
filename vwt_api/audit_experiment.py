@@ -8,10 +8,11 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .audit_preflight import SUBCATEGORIES, snapshot
+from .audit_reader import read_candidates, test_path
 
 
 CATEGORY = str(SUBCATEGORIES["removable_storage"])
@@ -78,7 +79,9 @@ def restore(journal):
     print('{"status":"original_policy_verified"}', flush=True)
 
 
-def run(journal):
+def run(journal, read_target=None):
+    if read_target is not None:
+        test_path(read_target)
     if journal.exists():
         raise ExperimentError("Unresolved recovery record. Check before starting another experiment.")
     before = _current(require_log=True)
@@ -99,17 +102,31 @@ def run(journal):
         _set_success(True)
         if _current() != dict(before, success=True):
             raise ExperimentError("Could not verify temporary success auditing.")
+        start = datetime.now(timezone.utc)
         print(json.dumps({"status": "active", "seconds": DURATION}), flush=True)
         time.sleep(DURATION)
     finally:
         restore(journal)
+    if read_target is not None:
+        try:
+            events, truncated = read_candidates(read_target, start, start + timedelta(seconds=DURATION))
+        except (OSError, ValueError, AttributeError) as error:
+            print(json.dumps({"status": "query_failed", "winerror": getattr(error, "winerror", None)}),
+                  file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "query_complete", "truncated": truncated,
+                          "candidates": [event.summary() for event in events]}))
+    return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "run", "restore"), nargs="?", default="prepare")
     parser.add_argument("--confirm-policy-change", action="store_true")
+    parser.add_argument("--read-target", type=test_path, help="Query one exact test MP4 after recovery")
     args = parser.parse_args(argv)
+    if args.read_target and args.action != "run":
+        parser.error("--read-target requires run")
     if sys.platform != "win32":
         parser.error("Windows required")
     if args.action != "prepare" and not args.confirm_policy_change:
@@ -123,7 +140,7 @@ def main(argv=None):
             print(json.dumps({"scope": "system_removable_storage", "seconds": DURATION,
                               "pending_recovery": journal.exists(), "preflight": snapshot()}, indent=2))
         elif args.action == "run":
-            run(journal)
+            return run(journal, args.read_target) or 0
         else:
             restore(journal)
     except KeyboardInterrupt:

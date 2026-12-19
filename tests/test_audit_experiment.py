@@ -42,6 +42,30 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(self.policy, self.before)
         self.assertFalse(self.journal.exists())
 
+    @patch.object(lab, "read_candidates")
+    def test_query_only_after_verified_restore(self, read):
+        def check(target, start, end):
+            self.assertEqual(self.policy, self.before)
+            self.assertFalse(self.journal.exists())
+            self.assertEqual((end - start).total_seconds(), 60)
+            return [], False
+
+        read.side_effect = check
+        with redirect_stdout(StringIO()):
+            lab.run(self.journal)
+            read.assert_not_called()
+            lab.run(self.journal, r"F:\VWT-Test\demo.mp4")
+        read.assert_called_once()
+
+    @patch.object(lab, "read_candidates")
+    def test_no_query_after_interrupt_or_conflict(self, read):
+        for action, error in [(KeyboardInterrupt, KeyboardInterrupt),
+                              (lambda _: self.policy.update(failure=False), lab.ExperimentError)]:
+            lab.time.sleep.side_effect = action
+            with redirect_stdout(StringIO()), self.assertRaises(error):
+                lab.run(self.journal, r"F:\VWT-Test\demo.mp4")
+        read.assert_not_called()
+
     def test_interrupt_restores(self):
         lab.time.sleep.side_effect = KeyboardInterrupt
         with redirect_stdout(StringIO()), self.assertRaises(KeyboardInterrupt):

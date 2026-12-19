@@ -283,6 +283,12 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 - 强制结束进程、断电或权限变化可能导致未恢复。用同一电脑、同一管理员账号检查 `%LOCALAPPDATA%\video-watermark-trace\audit-pending.json` 的来源、时间和初始状态。确认仍为本次实验且期间无其他变更后，才可执行 `python -m vwt_api.audit_experiment restore --confirm-policy-change`。工具不能识别其他人对同一开关的同值修改。状态冲突时保留记录并由管理员核对，不要强制覆盖。
 - 当前只完成模拟策略测试，真实切换与恢复尚待验证。恢复策略不会删除实验期间生成的 Windows 安全日志。
 
+**可选的定向读取**　默认实验不读取日志。仅在另行授权读取测试记录后，才给 `run` 追加 `--read-target 'F:\VWT-Test\sample.mp4'`。盘符使用大写字母，文件名主体限 1 至 64 个英文字母、数字、下划线或连字符，扩展名固定为小写 .mp4。请使用本次实验专属的合成文件名。工具不会创建或复制文件。
+
+只有实验正常结束且恢复校验通过，才使用 Windows 事件查询接口筛选 Security 日志中本次 60 秒内指定路径的 4663 事件。策略原已开启、实验中断或恢复失败时不查询。最多解析 64 条匹配原始事件，超限标记 truncated。摘要仅保留写入候选的记录号、时间、权限、进程编号和字段存在标志，不输出原始 XML、账号或路径。
+
+query_failed 表示读取失败。query_complete 且候选为空只表示本次查询未匹配到写入线索，路径格式、大小写差异或日志延迟都可能造成漏检。查询范围限制不改变 Windows 对全机可移动存储的审计范围。可用 `python -m unittest discover -s tests -p 'test_audit_reader.py' -v` 离线验证过滤逻辑。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

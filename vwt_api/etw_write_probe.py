@@ -310,7 +310,22 @@ def _shell_pid():
     return None
 
 
-def _explorer_probe(decode, source):
+def _volume(path):
+    from .terminal_write_client import DestinationError, _volume_info
+    try:
+        return _volume_info(path)
+    except (DestinationError, OSError):
+        return None
+
+
+def _usb_root(letter):
+    letter = letter.strip().rstrip(":").upper()
+    if len(letter) != 1 or letter not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        return None
+    return Path(letter + ":/")
+
+
+def _explorer_probe(decode, source, *, usb=False):
     pid = _shell_pid()
     if not pid:
         return {"status": "shell_unavailable", "capture_verified": False}
@@ -320,6 +335,19 @@ def _explorer_probe(decode, source):
         data = stream.read(MAX_COPY + 1)
     if not 0 < len(data) <= MAX_COPY:
         return {"status": "invalid_mp4_input", "capture_verified": False}
+    if usb:
+        local = _volume(source.resolve().parent)
+        drive = _usb_root(input("输入 U 盘盘符字母，例如 F，直接回车取消："))
+        if drive is None:
+            return {"status": "no_drive_selected", "capture_verified": False}
+        selected = _volume(drive)
+        if not selected or selected[0] != 2 or not local or local[0] != 3 or local[1] == selected[1]:
+            return {"status": "expected_fixed_source_and_removable_target", "capture_verified": False}
+        confirm = input(f"将在 {drive} 新建空测试目录，手动复制后保留副本。输入 Y 确认：")
+        if confirm.strip().lower() != "y":
+            return {"status": "cancelled", "capture_verified": False}
+        if _volume(drive) != selected:
+            return {"status": "volume_changed", "capture_verified": False}
     # Leave the user-facing directories intact. Other files might have been pasted there.
     # mkdtemp uses mode 0700. An elevated owner can exclude the desktop shell.
     # Use normal directory inheritance only for this interactive synthetic sample.
@@ -327,7 +355,13 @@ def _explorer_probe(decode, source):
     root.mkdir()
     origin, dest = root / "1-source", root / "2-target"
     origin.mkdir()
+    if usb:
+        dest = drive / (root.name + "-2-target")
+        if _volume(drive) != selected:
+            return {"status": "volume_changed", "capture_verified": False}
     dest.mkdir()
+    if usb:
+        print("U 盘目标目录", dest)
     target = dest / "sample.mp4"
     sample = origin / target.name
     with sample.open("xb") as stream:
@@ -340,6 +374,8 @@ def _explorer_probe(decode, source):
         except OSError as error:
             print("请手动打开", folder, "，打开窗口失败", getattr(error, "winerror", None))
     input("请先按回车开始，再复制或拖动 1-source 中的 sample.mp4。")
+    if usb and _volume(dest) != selected:
+        return {"status": "volume_changed", "capture_verified": False}
     if target.exists() or _shell_pid() != pid:
         return {"status": "target_exists_or_shell_changed", "capture_verified": False}
 
@@ -347,6 +383,8 @@ def _explorer_probe(decode, source):
         print("请在 30 秒内复制或拖动到 2-target。按住 Ctrl 拖动可复制。", flush=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
+            if usb and _volume(dest) != selected:
+                return {"write_probe": "volume_changed"}
             try:
                 if target.is_file() and target.stat().st_size == len(data):
                     return {"write_probe": "issued"}
@@ -357,21 +395,25 @@ def _explorer_probe(decode, source):
 
     result, rows = _capture_paths(decode, {"target": target}, wait_for_copy,
                                   worker_pid=pid, target_only=True)
-    result.update(shell_pid=pid, observer_pid=os.getpid())
+    result.update(shell_pid=pid, observer_pid=os.getpid(), cross_volume=usb)
     if result.get("write_probe") != "issued":
         return result
+    if usb and _volume(dest) != selected:
+        return dict(result, capture_verified=False, write_probe="volume_changed")
     if _shell_pid() != pid or target.resolve() != target:
         return dict(result, capture_verified=False, write_probe="shell_or_target_changed")
     after = target.stat()
-    same_id = bool(before.st_ino and os.path.samestat(before, after))
+    same_id = None if usb else bool(before.st_ino and os.path.samestat(before, after))
     try:
         original = sample.stat()
     except FileNotFoundError:
         original = None
     result = _verify_copy(result, rows, target, len(data), hashlib.sha256(data).digest())
+    if usb and _volume(dest) != selected:
+        return dict(result, capture_verified=False, copy_verified=False, write_probe="volume_changed")
     result.update(source_present=original is not None, same_file_id=same_id)
     observation = "inconclusive"
-    if result["sha256_matched"] and before.st_ino and after.st_ino:
+    if result["sha256_matched"] and before.st_ino and (after.st_ino or usb):
         if original is None and same_id:
             observation = "move_candidate"
         elif original and os.path.samestat(before, original) and not same_id:
@@ -400,7 +442,7 @@ def _explorer_probe(decode, source):
     return result
 
 
-def run(*, paths=False, copy=None, child=False, explorer=None):
+def run(*, paths=False, copy=None, child=False, explorer=None, usb=False):
     if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
         return {"status": "unsupported_platform", "capture_verified": False}
     metadata = snapshot()
@@ -416,7 +458,7 @@ def run(*, paths=False, copy=None, child=False, explorer=None):
     if explorer is not None:
         if elevated is False:
             return {"status": "elevation_required", "process_elevated": False, "capture_verified": False}
-        result = _explorer_probe(decode, explorer)
+        result = _explorer_probe(decode, explorer, usb=usb)
     elif paths or copy is not None:
         with tempfile.TemporaryDirectory(prefix="vwt-etw-") as directory:
             root = Path(directory).resolve()
@@ -447,10 +489,13 @@ def main(argv=None):
                       help="Observe only a separate worker copying a synthetic MP4 (up to 16 MiB).")
     mode.add_argument("--explorer-test", type=Path, metavar="MP4",
                       help="Open two local folders for a manual shell copy of a synthetic MP4. Both folders remain.")
+    mode.add_argument("--usb-test", type=Path, metavar="MP4",
+                      help="Select a removable drive and manually copy a synthetic MP4 in Explorer.")
     args = parser.parse_args(argv)
     try:
         result = run(paths=args.path_test, copy=args.copy_test or args.child_copy_test,
-                     child=args.child_copy_test is not None, explorer=args.explorer_test)
+                     child=args.child_copy_test is not None, explorer=args.explorer_test or args.usb_test,
+                     usb=args.usb_test is not None)
     except (EOFError, KeyboardInterrupt):
         result = {"status": "cancelled", "capture_verified": False}
     except OSError as error:

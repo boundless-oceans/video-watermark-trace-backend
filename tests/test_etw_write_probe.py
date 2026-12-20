@@ -29,7 +29,7 @@ class WriteProbeTests(unittest.TestCase):
             self.assertEqual(list(dest.iterdir()), [])
 
     def explorer_copy(self, *, early=False, other=False, timeout=False, changed=False, records=None,
-                      move=False, edit_source=False, lost=0):
+                      move=False, edit_source=False, lost=0, usb=False, unplug=False):
         folders = []
         data = b"synthetic sample"
 
@@ -81,11 +81,62 @@ class WriteProbeTests(unittest.TestCase):
               patch.object(probe.time, "sleep")):
             source = Path(tmp) / "original.mp4"
             source.write_bytes(data)
-            result = probe._explorer_probe(decode, source)
+            if usb:
+                drive = Path(tmp) / "usb"
+                drive.mkdir()
+
+                def volume(path):
+                    if path == source.parent:
+                        return 3, "fixed"
+                    if unplug and folders and (folders[1] / "sample.mp4").exists():
+                        return None
+                    return 2, "removable"
+
+                with (patch.object(probe, "_usb_root", return_value=drive),
+                      patch.object(probe, "_volume", side_effect=volume),
+                      patch("builtins.input", side_effect=["F", "Y", ""])):
+                    result = probe._explorer_probe(decode, source, usb=True)
+                self.assertEqual(folders[1].parent, drive)
+            else:
+                result = probe._explorer_probe(decode, source)
             if early:
                 controller.assert_not_called()
             self.assertNotIn(tmp, str(result))
             return result
+
+    def test_usb_copy_and_missing_writes(self):
+        result = self.explorer_copy(usb=True)
+        self.assertTrue(result["cross_volume"])
+        self.assertIsNone(result["same_file_id"])
+        self.assertTrue(result["copy_verified"])
+        self.assertTrue(result["capture_verified"])
+        omitted = self.explorer_copy(usb=True, records=[(30, 1)])
+        self.assertTrue(omitted["copy_verified"])
+        self.assertFalse(omitted["capture_verified"])
+
+    def test_usb_unplug_during_transfer(self):
+        result = self.explorer_copy(usb=True, unplug=True)
+        self.assertEqual(result["write_probe"], "volume_changed")
+        self.assertFalse(result["capture_verified"])
+
+    def test_usb_refuses_invalid_target_swap_and_cancellation(self):
+        fixed, removable = (3, "local"), (2, "stick")
+        for volumes, answers, status in [
+            ([fixed], ["F:/folder"], "no_drive_selected"),
+            ([fixed, fixed], ["C"], "expected_fixed_source_and_removable_target"),
+            ([fixed, removable], ["F", "n"], "cancelled"),
+            ([fixed, removable, (2, "another")], ["F", "y"], "volume_changed"),
+        ]:
+            with (tempfile.TemporaryDirectory() as tmp,
+                  patch.object(probe, "_shell_pid", return_value=321),
+                  patch.object(probe, "_volume", side_effect=volumes),
+                  patch("builtins.input", side_effect=answers),
+                  patch.object(probe.etw_session, "probe") as session):
+                source = Path(tmp) / "sample.mp4"
+                source.write_bytes(b"sample")
+                self.assertEqual(probe._explorer_probe(None, source, usb=True)["status"], status)
+                self.assertEqual(list(Path(tmp).iterdir()), [source])
+                session.assert_not_called()
 
     def test_explorer_scopes_pid_and_drops_unrelated_creates(self):
         result = self.explorer_copy()

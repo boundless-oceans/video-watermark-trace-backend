@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes as c
+import hashlib
 import json
 import os
 import subprocess
@@ -24,6 +25,8 @@ WRITE_KEYWORD = 0x200
 CREATE_KEYWORD = 0x80
 PATTERN = ((0, 4093), (4093, 8191), (12284, 2039))
 CONTROL = (PATTERN[0], (4093, 3079))
+COPY_BLOCK = 128 * 1024
+MAX_COPY = 16 * 1024 * 1024
 
 
 class _Filter(c.Structure):
@@ -118,11 +121,9 @@ def _run(decode, stream):
     return result
 
 
-def _path_probe(decode, directory):
-    # Only these two newly created files are in scope. Keep both handles open until
-    # after the session stops, so their file objects cannot be recycled mid-probe.
-    paths = {label: directory / (label + ".bin") for label in ("target", "control")}
-    device = audit_reader._mapping(directory.drive)
+def _capture_paths(decode, paths, write):
+    # Keep handles open through session stop to prevent file object reuse.
+    device = audit_reader._mapping(paths["target"].drive)
     aliases = {}
     for label, path in paths.items():
         aliases[str(path).lower()] = label
@@ -142,12 +143,10 @@ def _path_probe(decode, directory):
 
     def issue(_handle):
         streams = {key: stack.enter_context(path.open("xb", buffering=0)) for key, path in paths.items()}
-        for key, pattern in (("control", CONTROL), ("target", PATTERN)):
-            state = _exercise(streams[key], pattern)
-            if state["write_probe"] != "issued":
-                return state
-        time.sleep(2)
-        return {"write_probe": "issued"}
+        state = write(streams)
+        if state["write_probe"] == "issued":
+            time.sleep(2)
+        return state
 
     consumer = Consumer(receive, write_pid=os.getpid(), include_create=True)
     start, cpu = time.monotonic(), time.process_time()
@@ -157,41 +156,96 @@ def _path_probe(decode, directory):
         result.update(write_probe="enable_failed", winerror=result.pop("provider_error"))
     result.update(elapsed_ms=round((time.monotonic() - start) * 1000),
                   process_cpu_ms=round((time.process_time() - cpu) * 1000))
-    if not result.get("thread_exited"):
-        return result
-    rows = etw_match.correlate(events)
-    ranges = {label: {(r.offset, r.requested) for r in rows if r.path == label} for label in paths}
+    rows = etw_match.correlate(events) if result.get("thread_exited") else []
     result.update(create_records=sum(e.task == "Create" for e in events),
-                  write_records=len(rows), unresolved_writes=sum(r.path is None for r in rows),
-                  target_matches=len(ranges["target"].intersection(PATTERN)),
-                  control_matches=len(ranges["control"].intersection(CONTROL)),
-                  unexpected_ranges=sum(len(ranges[k].difference(pattern))
-                                        for k, pattern in (("target", PATTERN), ("control", CONTROL))))
-    result["capture_verified"] = (
+                  write_records=len(rows), unresolved_writes=sum(r.path is None for r in rows))
+    result["capture_clean"] = (
         result["status"] == "session_stopped" and result.get("consumer_ok") is True
         and result.get("write_probe") == "issued" and not result.get("interrupted")
         and result["events_lost"] == result["buffers_lost"] == 0
-        and ranges["target"] == set(PATTERN) and ranges["control"] == set(CONTROL)
     )
+    return result, rows
+
+
+def _path_probe(decode, directory):
+    paths = {label: directory / (label + ".bin") for label in ("target", "control")}
+
+    def write(streams):
+        state = _exercise(streams["control"], CONTROL)
+        return _exercise(streams["target"]) if state["write_probe"] == "issued" else state
+
+    result, rows = _capture_paths(decode, paths, write)
+    ranges = {label: {(r.offset, r.requested) for r in rows if r.path == label} for label in paths}
+    result.update(target_matches=len(ranges["target"].intersection(PATTERN)),
+                  control_matches=len(ranges["control"].intersection(CONTROL)),
+                  unexpected_ranges=sum(len(ranges[k].difference(pattern))
+                                        for k, pattern in (("target", PATTERN), ("control", CONTROL))))
+    result["capture_verified"] = (result["capture_clean"] and ranges["target"] == set(PATTERN)
+                                  and ranges["control"] == set(CONTROL))
     return result
 
 
-def run(*, paths=False):
+def _copy_probe(decode, directory, source):
+    if (source.suffix.lower() != ".mp4" or not source.is_file()
+            or not 0 < source.stat().st_size <= MAX_COPY):
+        return {"status": "invalid_mp4_input", "max_bytes": MAX_COPY, "capture_verified": False}
+    target = directory / "copy.mp4"
+    digest = hashlib.sha256()
+    with source.open("rb") as original:
+        size = os.fstat(original.fileno()).st_size
+        if not 0 < size <= MAX_COPY:
+            return {"status": "source_size_changed", "capture_verified": False}
+
+        def write(streams):
+            remaining = size
+            while remaining:
+                block = original.read(min(remaining, COPY_BLOCK))
+                if not block or streams["target"].write(block) != len(block):
+                    return {"write_probe": "short_copy"}
+                digest.update(block)
+                remaining -= len(block)
+            if original.read(1):
+                return {"write_probe": "source_grew"}
+            os.fsync(streams["target"].fileno())
+            return {"write_probe": "issued"}
+
+        result, rows = _capture_paths(decode, {"target": target}, write)
+    if result.get("write_probe") != "issued":
+        return result
+
+    readback = hashlib.sha256()
+    with target.open("rb") as copied:
+        while block := copied.read(COPY_BLOCK):
+            readback.update(block)
+    writes = [r for r in rows if r.path == "target" and r.requested]
+    covered = etw_match._coverage(writes)
+    # A hole and an equally large overshoot must not cancel each other out.
+    exact = covered == size and all(r.offset + r.requested <= size for r in writes)
+    matched = digest.digest() == readback.digest()
+    result.update(source_bytes=size, target_requests=len(writes),
+                  requested_bytes=sum(r.requested for r in writes), unique_requested_bytes=covered,
+                  coverage_exact=exact, sha256_matched=matched,
+                  capture_verified=result["capture_clean"] and exact and matched)
+    return result
+
+
+def run(*, paths=False, copy=None):
     if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
         return {"status": "unsupported_platform", "capture_verified": False}
     metadata = snapshot()
     if metadata.get("keywords", {}).get("WRITE") != hex(WRITE_KEYWORD):
         return {"status": "write_keyword_unavailable", "capture_verified": False}
-    if paths and metadata["keywords"].get("CREATE") != hex(CREATE_KEYWORD):
+    if (paths or copy is not None) and metadata["keywords"].get("CREATE") != hex(CREATE_KEYWORD):
         return {"status": "create_keyword_unavailable", "capture_verified": False}
     try:
         decode = etw_schema.payload_decoder(etw_schema._read_manifest(), 8)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "schema_unavailable", "capture_verified": False}
     elevated = _elevated()
-    if paths:
+    if paths or copy is not None:
         with tempfile.TemporaryDirectory(prefix="vwt-etw-") as directory:
-            result = _path_probe(decode, Path(directory).resolve())
+            root = Path(directory).resolve()
+            result = _path_probe(decode, root) if copy is None else _copy_probe(decode, root, copy)
     else:
         with tempfile.TemporaryFile(buffering=0) as stream:
             result = _run(decode, stream)
@@ -212,9 +266,11 @@ def main(argv=None):
     mode.add_argument("--self-test", action="store_true", help="Check this PID's synthetic writes.")
     mode.add_argument("--path-test", action="store_true",
                       help="Correlate this PID's Create and Write events for two temporary files.")
+    mode.add_argument("--copy-test", type=Path, metavar="MP4",
+                      help="Copy a synthetic MP4 (up to 16 MiB) to temporary storage and check coverage and SHA-256.")
     args = parser.parse_args(argv)
     try:
-        result = run(paths=args.path_test)
+        result = run(paths=args.path_test, copy=args.copy_test)
     except OSError as error:
         result = {"status": "probe_error", "capture_verified": False,
                   "winerror": getattr(error, "winerror", None) or error.errno,

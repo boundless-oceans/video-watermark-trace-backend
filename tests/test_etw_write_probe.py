@@ -13,6 +13,52 @@ from vwt_api.etw_preflight import PROVIDER
 
 
 class WriteProbeTests(unittest.TestCase):
+    def copy_sample(self, *, shifted=False, corrupt=False, clean=True):
+        def capture(decode, paths, write):
+            with paths["target"].open("xb", buffering=0) as stream:
+                state = write({"target": stream})
+            self.assertEqual(paths["target"].read_bytes(), payload)
+            if corrupt:
+                with paths["target"].open("r+b") as stream:
+                    stream.write(b"!")
+            events = [Event(0, 0, "Create", {"FileObject": 1, "FileName": "target"})]
+            for i, (offset, size) in enumerate([(0, probe.COPY_BLOCK), (0, 8),
+                                                 (probe.COPY_BLOCK + int(shifted), 9)], 1):
+                events.append(Event(i, i, "Write", {"FileObject": 1, "ByteOffset": offset, "IOSize": size}))
+            return dict(state, capture_clean=clean), probe.etw_match.correlate(events)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe, "_capture_paths", capture):
+            source = Path(tmp) / "source.mp4"
+            payload = bytes(probe.COPY_BLOCK) + b"tail-data"
+            source.write_bytes(payload)
+            result = probe._copy_probe(None, Path(tmp), source)
+            self.assertEqual(source.read_bytes(), payload)
+            self.assertNotIn(tmp, str(result))
+            return result
+
+    def test_copy_deduplicates_overlapping_requests(self):
+        result = self.copy_sample()
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual(result["requested_bytes"], result["source_bytes"] + 8)
+        self.assertEqual(result["unique_requested_bytes"], result["source_bytes"])
+
+    def test_copy_requires_coverage_and_readback_and_clean_trace(self):
+        for options, exact, matched in [({"shifted": True}, False, True),
+                                        ({"corrupt": True}, True, False),
+                                        ({"clean": False}, True, True)]:
+            result = self.copy_sample(**options)
+            self.assertEqual((result["coverage_exact"], result["sha256_matched"]), (exact, matched))
+            self.assertFalse(result["capture_verified"])
+
+    def test_bad_copy_source_never_starts_trace(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(probe, "MAX_COPY", 8),
+              patch.object(probe, "_capture_paths") as capture):
+            for name, size in [("empty.mp4", 0), ("large.mp4", 9), ("other.txt", 4)]:
+                source = Path(tmp) / name
+                source.write_bytes(bytes(size))
+                self.assertEqual(probe._copy_probe(None, Path(tmp), source)["status"], "invalid_mp4_input")
+            capture.assert_not_called()
+
     def simulate_paths(self, *, mix=False, lost=0, omit=False):
         records = []
         def decode(event_id, version, payload, **header):

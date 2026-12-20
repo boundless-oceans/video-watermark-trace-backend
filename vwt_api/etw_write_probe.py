@@ -1,4 +1,4 @@
-"""Opt-in Kernel-File probe for this process or its copy worker. No path or ETL output."""
+"""Opt-in single-process Kernel-File probes. No ETL output."""
 
 import argparse
 import ctypes as c
@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,8 @@ from .etw_session import U32, U64
 PID_FILTER = 0x80000004
 WRITE_KEYWORD = 0x200
 CREATE_KEYWORD = 0x80
+CREATE_NEW_FILE_KEYWORD = 0x1000
+FILENAME_KEYWORD = 0x10
 PATTERN = ((0, 4093), (4093, 8191), (12284, 2039))
 CONTROL = (PATTERN[0], (4093, 3079))
 COPY_BLOCK = 128 * 1024
@@ -39,7 +42,7 @@ class _Parameters(c.Structure):
                 ("FilterDescCount", U32)]
 
 
-def _enable(handle, *, paths=False, worker_pid=None):
+def _enable(handle, *, paths=False, worker_pid=None, new_file=False):
     enable = c.WinDLL("advapi32").EnableTraceEx2
     enable.argtypes = [U64, c.c_void_p, U32, c.c_ubyte, U64, U64, U32, c.POINTER(_Parameters)]
     enable.restype = U32
@@ -48,6 +51,8 @@ def _enable(handle, *, paths=False, worker_pid=None):
     params = _Parameters(Version=2, EnableFilterDesc=c.pointer(descriptor), FilterDescCount=1)
     guid = c.create_string_buffer(PROVIDER.bytes_le, 16)
     mask = WRITE_KEYWORD | CREATE_KEYWORD if paths else WRITE_KEYWORD
+    if new_file:
+        mask |= CREATE_NEW_FILE_KEYWORD | FILENAME_KEYWORD
     return enable(handle, guid, 1, 5, mask, 0, 2000, c.pointer(params))
 
 
@@ -121,7 +126,7 @@ def _run(decode, stream):
     return result
 
 
-def _capture_paths(decode, paths, write, *, worker_pid=None):
+def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
     # Keep handles open through session stop to prevent file object reuse.
     device = audit_reader._mapping(paths["target"].drive)
     aliases = {}
@@ -130,15 +135,23 @@ def _capture_paths(decode, paths, write, *, worker_pid=None):
         if device:
             aliases[(device + str(path)[2:]).lower()] = label
     events = []
+    counts = {"Create": 0, "CreateNewFile": 0, "Write": 0, "NameCreate": 0, "NameDelete": 0}
 
     def receive(*args, **kwargs):
-        if len(events) >= 512:
-            raise ValueError("Probe record limit reached")
         event = decode(*args, **kwargs)
-        if event.task == "Create":
-            # Discard unrelated names while preserving conflicts on reused IDs.
+        counts[event.task] += 1
+        if event.task in ("Create", "CreateNewFile", "NameCreate"):
+            key = "FileKey" if event.task == "NameCreate" else "FileObject"
             label = aliases.get(event.fields["FileName"].lower())
-            event = replace(event, fields={"FileObject": event.fields["FileObject"], "FileName": label})
+            event = replace(event, fields={key: event.fields[key], "FileName": label or "other"})
+        elif event.task == "NameDelete":
+            event = replace(event, fields={"FileKey": event.fields["FileKey"]})
+        elif target_only:
+            fields = {k: event.fields[k] for k in ("FileObject", "ByteOffset", "IOSize")}
+            fields["FileKey"] = event.fields.get("FileKey")
+            event = replace(event, fields=fields)
+        if len(events) >= (16384 if target_only else 512):
+            raise ValueError("Probe record limit reached")
         events.append(event)
 
     def issue(_handle):
@@ -153,15 +166,30 @@ def _capture_paths(decode, paths, write, *, worker_pid=None):
     consumer = Consumer(receive, write_pid=os.getpid() if worker_pid is None else worker_pid, include_create=True)
     start, cpu = time.monotonic(), time.process_time()
     with ExitStack() as stack:
-        result = etw_session.probe(consumer, enable=lambda h: _enable(h, paths=True, worker_pid=worker_pid),
+        result = etw_session.probe(consumer, enable=lambda h: _enable(h, paths=True, worker_pid=worker_pid,
+                                                                     new_file=target_only),
                                    action=issue)
     if "provider_error" in result:
         result.update(write_probe="enable_failed", winerror=result.pop("provider_error"))
     result.update(elapsed_ms=round((time.monotonic() - start) * 1000),
                   process_cpu_ms=round((time.process_time() - cpu) * 1000))
-    rows = etw_match.correlate(events) if result.get("thread_exited") else []
+    if not result.get("thread_exited"):
+        events = []
+    # Correlate before filtering so a conflicting binding cannot disappear.
+    rows = etw_match.correlate(events)
+    if target_only:
+        result.update(shell_unknown_writes=sum(r.path_state == "unknown" for r in rows),
+                      shell_ambiguous_writes=sum(r.path_state == "ambiguous" for r in rows))
+        rows = [r for r in rows if r.path == "target"]
+        events = [e for e in events if e.fields.get("FileName") == "target"]
     result.update(create_records=sum(e.task == "Create" for e in events),
                   write_records=len(rows), unresolved_writes=sum(r.path is None for r in rows))
+    if target_only:
+        result.update(shell_events=dict(counts),
+                      target_new_files=sum(e.task == "CreateNewFile" and e.fields["FileName"] == "target"
+                                           for e in events),
+                      target_name_bindings=sum(e.task == "NameCreate" for e in events),
+                      filtered_writes=counts["Write"] - len(rows))
     result["capture_clean"] = (
         result["status"] == "session_stopped" and result.get("consumer_ok") is True
         and result.get("write_probe") == "issued" and not result.get("interrupted")
@@ -248,15 +276,21 @@ def _copy_probe(decode, directory, source, *, child=False):
     if result.get("write_probe") != "issued":
         return result
 
+    return _verify_copy(result, rows, target, size, digest.digest())
+
+
+def _verify_copy(result, rows, target, size, expected):
     readback = hashlib.sha256()
     with target.open("rb") as copied:
+        if os.fstat(copied.fileno()).st_size != size:
+            return dict(result, sha256_matched=False, capture_verified=False)
         while block := copied.read(COPY_BLOCK):
             readback.update(block)
     writes = [r for r in rows if r.path == "target" and r.requested]
     covered = etw_match._coverage(writes)
     # A hole and an equally large overshoot must not cancel each other out.
     exact = covered == size and all(r.offset + r.requested <= size for r in writes)
-    matched = digest.digest() == readback.digest()
+    matched = expected == readback.digest()
     result.update(source_bytes=size, target_requests=len(writes),
                   requested_bytes=sum(r.requested for r in writes), unique_requested_bytes=covered,
                   coverage_exact=exact, sha256_matched=matched,
@@ -264,20 +298,126 @@ def _copy_probe(decode, directory, source, *, child=False):
     return result
 
 
-def run(*, paths=False, copy=None, child=False):
+def _shell_pid():
+    user = c.WinDLL("user32")
+    window = user.GetShellWindow
+    window.argtypes, window.restype = [], c.c_void_p
+    lookup = user.GetWindowThreadProcessId
+    lookup.argtypes, lookup.restype = [c.c_void_p, c.POINTER(U32)], U32
+    hwnd, pid = window(), U32()
+    if hwnd and lookup(hwnd, c.pointer(pid)):
+        return pid.value
+    return None
+
+
+def _explorer_probe(decode, source):
+    pid = _shell_pid()
+    if not pid:
+        return {"status": "shell_unavailable", "capture_verified": False}
+    if source.suffix.lower() != ".mp4" or not source.is_file():
+        return {"status": "invalid_mp4_input", "capture_verified": False}
+    with source.open("rb") as stream:
+        data = stream.read(MAX_COPY + 1)
+    if not 0 < len(data) <= MAX_COPY:
+        return {"status": "invalid_mp4_input", "capture_verified": False}
+    # Leave the user-facing directories intact. Other files might have been pasted there.
+    # mkdtemp uses mode 0700. An elevated owner can exclude the desktop shell.
+    # Use normal directory inheritance only for this interactive synthetic sample.
+    root = source.resolve().parent / ("vwt-explorer-" + uuid.uuid4().hex[:12])
+    root.mkdir()
+    origin, dest = root / "1-source", root / "2-target"
+    origin.mkdir()
+    dest.mkdir()
+    target = dest / "sample.mp4"
+    sample = origin / target.name
+    with sample.open("xb") as stream:
+        stream.write(data)
+    before = sample.stat()
+    print("本轮目录", root, "，测试后保留。仅监测桌面外壳进程的创建和写入事件。")
+    for folder in (origin, dest):
+        try:
+            os.startfile(str(folder))
+        except OSError as error:
+            print("请手动打开", folder, "，打开窗口失败", getattr(error, "winerror", None))
+    input("请先按回车开始，再复制或拖动 1-source 中的 sample.mp4。")
+    if target.exists() or _shell_pid() != pid:
+        return {"status": "target_exists_or_shell_changed", "capture_verified": False}
+
+    def wait_for_copy(_streams):
+        print("请在 30 秒内复制或拖动到 2-target。按住 Ctrl 拖动可复制。", flush=True)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                if target.is_file() and target.stat().st_size == len(data):
+                    return {"write_probe": "issued"}
+            except OSError:
+                pass
+            time.sleep(0.2)
+        return {"write_probe": "copy_timeout"}
+
+    result, rows = _capture_paths(decode, {"target": target}, wait_for_copy,
+                                  worker_pid=pid, target_only=True)
+    result.update(shell_pid=pid, observer_pid=os.getpid())
+    if result.get("write_probe") != "issued":
+        return result
+    if _shell_pid() != pid or target.resolve() != target:
+        return dict(result, capture_verified=False, write_probe="shell_or_target_changed")
+    after = target.stat()
+    same_id = bool(before.st_ino and os.path.samestat(before, after))
+    try:
+        original = sample.stat()
+    except FileNotFoundError:
+        original = None
+    result = _verify_copy(result, rows, target, len(data), hashlib.sha256(data).digest())
+    result.update(source_present=original is not None, same_file_id=same_id)
+    observation = "inconclusive"
+    if result["sha256_matched"] and before.st_ino and after.st_ino:
+        if original is None and same_id:
+            observation = "move_candidate"
+        elif original and os.path.samestat(before, original) and not same_id:
+            observation = "copy_candidate"
+    # Independent file evidence: verify that the original still has the expected
+    # contents. A matching file ID alone does not exclude an in-place edit.
+    copy_verified = False
+    if observation == "copy_candidate":
+        with sample.open("rb") as current:
+            copy_verified = (os.path.samestat(before, os.fstat(current.fileno()))
+                             and current.read(len(data) + 1) == data
+                             and os.path.samestat(after, target.stat()))
+        if not copy_verified:
+            observation = "inconclusive"
+    result.update(file_observation=observation, copy_verified=copy_verified)
+    # A matching file ID does not attribute a move to the observed process.
+    result["capture_verified"] = result["capture_verified"] and copy_verified
+    if not result["capture_clean"]:
+        result["write_evidence"] = "incomplete_trace"
+    elif not result.get("target_requests"):
+        result["write_evidence"] = "no_target_writes"
+    elif result["coverage_exact"]:
+        result["write_evidence"] = "exact_coverage"
+    else:
+        result["write_evidence"] = "range_mismatch"
+    return result
+
+
+def run(*, paths=False, copy=None, child=False, explorer=None):
     if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
         return {"status": "unsupported_platform", "capture_verified": False}
     metadata = snapshot()
     if metadata.get("keywords", {}).get("WRITE") != hex(WRITE_KEYWORD):
         return {"status": "write_keyword_unavailable", "capture_verified": False}
-    if (paths or copy is not None) and metadata["keywords"].get("CREATE") != hex(CREATE_KEYWORD):
+    if (paths or copy or explorer) and metadata["keywords"].get("CREATE") != hex(CREATE_KEYWORD):
         return {"status": "create_keyword_unavailable", "capture_verified": False}
     try:
         decode = etw_schema.payload_decoder(etw_schema._read_manifest(), 8)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "schema_unavailable", "capture_verified": False}
     elevated = _elevated()
-    if paths or copy is not None:
+    if explorer is not None:
+        if elevated is False:
+            return {"status": "elevation_required", "process_elevated": False, "capture_verified": False}
+        result = _explorer_probe(decode, explorer)
+    elif paths or copy is not None:
         with tempfile.TemporaryDirectory(prefix="vwt-etw-") as directory:
             root = Path(directory).resolve()
             result = _path_probe(decode, root) if copy is None else _copy_probe(decode, root, copy, child=child)
@@ -305,10 +445,14 @@ def main(argv=None):
                       help="Copy a synthetic MP4 (up to 16 MiB) to temporary storage and check coverage and SHA-256.")
     mode.add_argument("--child-copy-test", type=Path, metavar="MP4",
                       help="Observe only a separate worker copying a synthetic MP4 (up to 16 MiB).")
+    mode.add_argument("--explorer-test", type=Path, metavar="MP4",
+                      help="Open two local folders for a manual shell copy of a synthetic MP4. Both folders remain.")
     args = parser.parse_args(argv)
     try:
         result = run(paths=args.path_test, copy=args.copy_test or args.child_copy_test,
-                     child=args.child_copy_test is not None)
+                     child=args.child_copy_test is not None, explorer=args.explorer_test)
+    except (EOFError, KeyboardInterrupt):
+        result = {"status": "cancelled", "capture_verified": False}
     except OSError as error:
         result = {"status": "probe_error", "capture_verified": False,
                   "winerror": getattr(error, "winerror", None) or error.errno,

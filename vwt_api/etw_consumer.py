@@ -58,7 +58,7 @@ class Consumer:
     def __init__(self, sink, *, write_pid=None, include_create=False):
         self.sink = sink
         self.write_pid = write_pid
-        self.event_ids = (12, 16) if include_create else (16,)
+        self.event_ids = (10, 11, 12, 16, 30) if include_create else (16,)
         self.received = 0
         self.failed = False
         self.handle = None

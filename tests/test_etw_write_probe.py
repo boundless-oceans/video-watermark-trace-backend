@@ -13,6 +13,156 @@ from vwt_api.etw_preflight import PROVIDER
 
 
 class WriteProbeTests(unittest.TestCase):
+    def test_explorer_uses_inherited_directory_even_if_window_launch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "original.mp4"
+            source.write_bytes(b"sample")
+            with (patch.object(probe, "_shell_pid", return_value=321),
+                  patch.object(probe.tempfile, "mkdtemp", side_effect=AssertionError),
+                  patch.object(probe.os, "startfile", side_effect=PermissionError, create=True) as launch,
+                  patch("builtins.print"), patch("builtins.input", side_effect=EOFError),
+                  self.assertRaises(EOFError)):
+                probe._explorer_probe(None, source)
+            self.assertEqual(launch.call_count, 2)
+            origin, dest = (Path(call.args[0]) for call in launch.call_args_list)
+            self.assertEqual((origin / "sample.mp4").read_bytes(), b"sample")
+            self.assertEqual(list(dest.iterdir()), [])
+
+    def explorer_copy(self, *, early=False, other=False, timeout=False, changed=False, records=None,
+                      move=False, edit_source=False, lost=0):
+        folders = []
+        data = b"synthetic sample"
+
+        def paste():
+            target = folders[1] / "sample.mp4"
+            if move:
+                (folders[0] / "sample.mp4").rename(target)
+            else:
+                target.write_bytes(data)
+                if edit_source:
+                    (folders[0] / "sample.mp4").write_bytes(b"x" * len(data))
+
+        def decode(event_id, version, payload, **header):
+            if event_id in (10, 11):
+                name = str(folders[1] / "sample.mp4")
+                return Event(task="NameCreate" if event_id == 10 else "NameDelete",
+                             fields={"FileKey": 91, "FileName": name}, **header)
+            if event_id in (12, 30):
+                name = str(folders[1] / "sample.mp4") if payload[0] == 1 else "unrelated"
+                task = "Create" if event_id == 12 else "CreateNewFile"
+                return Event(task=task, fields={"FileObject": payload[0], "FileName": name}, **header)
+            return Event(task="Write", fields={"FileObject": payload[0], "FileKey": 92 if payload[0] == 3 else 91,
+                                               "ByteOffset": 0, "IOSize": len(data)}, **header)
+
+        def session(consumer, *, enable, action):
+            self.assertEqual(consumer.write_pid, 321)
+            self.assertEqual(enable(17), 0)
+            native.assert_called_once_with(17, paths=True, worker_pid=321, new_file=True)
+            if not timeout:
+                paste()
+            state = action(17)
+            for event_id, obj in [(12, 0)] * 520 + (records or [(12, 1), (16, 1)]):
+                value = c.c_ubyte(obj)
+                record = _Record(Id=event_id, ProcessId=322 if other else 321,
+                                 UserDataLength=1, UserData=c.addressof(value))
+                record.ProviderId[:] = PROVIDER.bytes_le
+                consumer.log.EventRecordCallback(c.pointer(record))
+            return dict(state, status="session_stopped", consumer_ok=not consumer.failed,
+                        thread_exited=True, events_lost=lost, buffers_lost=0, capture_verified=False)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(probe.os, "startfile", lambda p: folders.append(Path(p)), create=True),
+              patch.object(probe, "_shell_pid", side_effect=[321, 321, 322 if changed else 321]),
+              patch.object(probe.audit_reader, "_mapping", return_value=None),
+              patch.object(probe.etw_session, "probe", side_effect=session) as controller,
+              patch.object(probe, "_enable", return_value=0) as native,
+              patch("builtins.print"), patch("builtins.input", side_effect=lambda _: paste() if early else ""),
+              patch.object(probe.time, "monotonic", side_effect=[0, 0, 31 if timeout else 1, 32]),
+              patch.object(probe.time, "sleep")):
+            source = Path(tmp) / "original.mp4"
+            source.write_bytes(data)
+            result = probe._explorer_probe(decode, source)
+            if early:
+                controller.assert_not_called()
+            self.assertNotIn(tmp, str(result))
+            return result
+
+    def test_explorer_scopes_pid_and_drops_unrelated_creates(self):
+        result = self.explorer_copy()
+        self.assertTrue(result["copy_verified"])
+        self.assertEqual(result["write_evidence"], "exact_coverage")
+        self.assertEqual(result["file_observation"], "copy_candidate")
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual(result["create_records"], 1)
+        other = self.explorer_copy(other=True)
+        self.assertTrue(other["sha256_matched"])
+        self.assertFalse(other["capture_verified"])
+
+    def test_verified_copy_without_target_write_events(self):
+        records = [(30, 1), (10, 1), (12, 3)] + [(16, 3)] * 276
+        result = self.explorer_copy(records=records)
+        self.assertEqual(result["shell_ambiguous_writes"], 0)
+        self.assertEqual(result["shell_unknown_writes"], 0)
+        self.assertEqual(result["filtered_writes"], 276)
+        self.assertTrue(result["copy_verified"])
+        self.assertEqual(result["write_evidence"], "no_target_writes")
+        self.assertFalse(result["capture_verified"])
+
+    def test_in_place_source_change_or_trace_loss_prevents_full_verification(self):
+        changed = self.explorer_copy(edit_source=True)
+        self.assertFalse(changed["copy_verified"])
+        self.assertFalse(changed["capture_verified"])
+        lost = self.explorer_copy(lost=1)
+        self.assertTrue(lost["copy_verified"])
+        self.assertEqual(lost["write_evidence"], "incomplete_trace")
+        self.assertFalse(lost["capture_verified"])
+
+    def test_move_preserves_identity_without_proving_a_write(self):
+        result = self.explorer_copy(move=True, records=[(12, 1)])
+        self.assertFalse(result["copy_verified"])
+        self.assertEqual(result["file_observation"], "move_candidate")
+        self.assertTrue(result["same_file_id"])
+        self.assertFalse(result["source_present"])
+        self.assertTrue(result["sha256_matched"])
+        self.assertFalse(result["capture_verified"])
+
+    def test_explorer_key_binding_can_match_another_file_object(self):
+        result = self.explorer_copy(records=[(12, 1), (10, 1), (16, 2)])
+        self.assertEqual(result["target_name_bindings"], 1)
+        self.assertTrue(result["capture_verified"])
+
+    def test_explorer_never_uses_a_retired_or_future_binding(self):
+        for records in [[(10, 1), (11, 1), (16, 2)], [(16, 2), (10, 1)]]:
+            result = self.explorer_copy(records=records)
+            self.assertEqual(result["shell_unknown_writes"], 1)
+            self.assertFalse(result["capture_verified"])
+
+    def test_explorer_rejects_conflicting_key_and_object(self):
+        result = self.explorer_copy(records=[(12, 2), (10, 1), (16, 2)])
+        self.assertEqual(result["shell_ambiguous_writes"], 1)
+        self.assertFalse(result["capture_verified"])
+
+    def test_explorer_distinguishes_filtered_writes_from_absent_writes(self):
+        for records, expected in [([(12, 1)], 0), ([(12, 1), (16, 2)], 1)]:
+            result = self.explorer_copy(records=records)
+            self.assertEqual(result["shell_events"]["Write"], expected)
+            self.assertEqual(result["filtered_writes"], expected)
+            self.assertEqual(result["write_records"], 0)
+            self.assertTrue(result["sha256_matched"])
+            self.assertFalse(result["capture_verified"])
+
+    def test_explorer_binds_new_file_to_its_own_writes(self):
+        result = self.explorer_copy(records=[(30, 1), (16, 2), (16, 1)])
+        self.assertEqual(result["target_new_files"], 1)
+        self.assertEqual(result["filtered_writes"], 1)
+        self.assertEqual(result["target_requests"], 1)
+        self.assertTrue(result["capture_verified"])
+
+    def test_explorer_rejects_early_paste_timeout_and_shell_change(self):
+        self.assertFalse(self.explorer_copy(early=True)["capture_verified"])
+        self.assertEqual(self.explorer_copy(timeout=True)["write_probe"], "copy_timeout")
+        self.assertFalse(self.explorer_copy(changed=True)["capture_verified"])
+
     def child_copy(self, *, denied=False, wrong_pid=False):
         def decode(event_id, version, payload, **header):
             if event_id == 12:
@@ -23,7 +173,7 @@ class WriteProbeTests(unittest.TestCase):
             self.assertNotEqual(consumer.write_pid, os.getpid())
             self.assertFalse(target.exists())
             code = enable(17)
-            native.assert_called_once_with(17, paths=True, worker_pid=consumer.write_pid)
+            native.assert_called_once_with(17, paths=True, worker_pid=consumer.write_pid, new_file=False)
             if code:
                 return dict(status="session_stopped", provider_error=code, capture_verified=False)
             result = action(17)
@@ -146,7 +296,7 @@ class WriteProbeTests(unittest.TestCase):
               patch.object(probe.time, "sleep")):
             directory = Path(tmp)
             result = probe._path_probe(decode, directory)
-            enable.assert_called_once_with(17, paths=True, worker_pid=None)
+            enable.assert_called_once_with(17, paths=True, worker_pid=None, new_file=False)
             self.assertNotIn(str(directory), str(result))
             return result
 

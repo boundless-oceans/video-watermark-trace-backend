@@ -13,6 +13,56 @@ from vwt_api.etw_preflight import PROVIDER
 
 
 class WriteProbeTests(unittest.TestCase):
+    def child_copy(self, *, denied=False, wrong_pid=False):
+        def decode(event_id, version, payload, **header):
+            if event_id == 12:
+                return Event(task="Create", fields={"FileObject": 7, "FileName": str(target)}, **header)
+            return Event(task="Write", fields={"FileObject": 7, "ByteOffset": 0, "IOSize": len(data)}, **header)
+
+        def session(consumer, *, enable, action):
+            self.assertNotEqual(consumer.write_pid, os.getpid())
+            self.assertFalse(target.exists())
+            code = enable(17)
+            native.assert_called_once_with(17, paths=True, worker_pid=consumer.write_pid)
+            if code:
+                return dict(status="session_stopped", provider_error=code, capture_verified=False)
+            result = action(17)
+            self.assertEqual(target.read_bytes(), data)
+            for i in (12, 16):
+                record = _Record(Id=i, ProcessId=os.getpid() if wrong_pid else consumer.write_pid)
+                record.ProviderId[:] = PROVIDER.bytes_le
+                consumer.log.EventRecordCallback(c.pointer(record))
+            return dict(result, status="session_stopped", consumer_ok=not consumer.failed,
+                        thread_exited=True, events_lost=0, buffers_lost=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(probe.audit_reader, "_mapping", return_value=None),
+              patch.object(probe.etw_session, "probe", session),
+              patch.object(probe, "_enable", return_value=5 if denied else 0) as native,
+              patch.object(probe.time, "sleep")):
+            source = Path(tmp) / "合成 sample.mp4"
+            target = Path(tmp) / "copy.mp4"
+            data = bytes(probe.COPY_BLOCK) + b"tail"
+            source.write_bytes(data)
+            result = probe._copy_probe(decode, Path(tmp), source, child=True)
+            self.assertIsNotNone(result["worker_exit"])
+            self.assertEqual(target.exists(), not denied)
+            self.assertNotIn(tmp, str(result))
+            return result
+
+    def test_real_worker_only_counts_its_own_events(self):
+        result = self.child_copy()
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual(result["worker_exit"], 0)
+        other = self.child_copy(wrong_pid=True)
+        self.assertTrue(other["sha256_matched"])
+        self.assertFalse(other["capture_verified"])
+
+    def test_worker_cannot_copy_before_enable(self):
+        result = self.child_copy(denied=True)
+        self.assertEqual(result["write_probe"], "enable_failed")
+        self.assertFalse(result["capture_verified"])
+
     def copy_sample(self, *, shifted=False, corrupt=False, clean=True):
         def capture(decode, paths, write):
             with paths["target"].open("xb", buffering=0) as stream:
@@ -96,7 +146,7 @@ class WriteProbeTests(unittest.TestCase):
               patch.object(probe.time, "sleep")):
             directory = Path(tmp)
             result = probe._path_probe(decode, directory)
-            enable.assert_called_once_with(17, paths=True)
+            enable.assert_called_once_with(17, paths=True, worker_pid=None)
             self.assertNotIn(str(directory), str(result))
             return result
 

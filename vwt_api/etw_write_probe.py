@@ -1,4 +1,4 @@
-"""Opt-in Kernel-File Write probe restricted to this process. No path or ETL output."""
+"""Opt-in Kernel-File probe for this process or its copy worker. No path or ETL output."""
 
 import argparse
 import ctypes as c
@@ -39,11 +39,11 @@ class _Parameters(c.Structure):
                 ("FilterDescCount", U32)]
 
 
-def _enable(handle, *, paths=False):
+def _enable(handle, *, paths=False, worker_pid=None):
     enable = c.WinDLL("advapi32").EnableTraceEx2
     enable.argtypes = [U64, c.c_void_p, U32, c.c_ubyte, U64, U64, U32, c.POINTER(_Parameters)]
     enable.restype = U32
-    pid = U32(os.getpid())
+    pid = U32(os.getpid() if worker_pid is None else worker_pid)
     descriptor = _Filter(c.addressof(pid), c.sizeof(pid), PID_FILTER)
     params = _Parameters(Version=2, EnableFilterDesc=c.pointer(descriptor), FilterDescCount=1)
     guid = c.create_string_buffer(PROVIDER.bytes_le, 16)
@@ -121,7 +121,7 @@ def _run(decode, stream):
     return result
 
 
-def _capture_paths(decode, paths, write):
+def _capture_paths(decode, paths, write, *, worker_pid=None):
     # Keep handles open through session stop to prevent file object reuse.
     device = audit_reader._mapping(paths["target"].drive)
     aliases = {}
@@ -142,16 +142,19 @@ def _capture_paths(decode, paths, write):
         events.append(event)
 
     def issue(_handle):
-        streams = {key: stack.enter_context(path.open("xb", buffering=0)) for key, path in paths.items()}
+        streams = {}
+        if worker_pid is None:
+            streams = {key: stack.enter_context(path.open("xb", buffering=0)) for key, path in paths.items()}
         state = write(streams)
         if state["write_probe"] == "issued":
             time.sleep(2)
         return state
 
-    consumer = Consumer(receive, write_pid=os.getpid(), include_create=True)
+    consumer = Consumer(receive, write_pid=os.getpid() if worker_pid is None else worker_pid, include_create=True)
     start, cpu = time.monotonic(), time.process_time()
     with ExitStack() as stack:
-        result = etw_session.probe(consumer, enable=lambda h: _enable(h, paths=True), action=issue)
+        result = etw_session.probe(consumer, enable=lambda h: _enable(h, paths=True, worker_pid=worker_pid),
+                                   action=issue)
     if "provider_error" in result:
         result.update(write_probe="enable_failed", winerror=result.pop("provider_error"))
     result.update(elapsed_ms=round((time.monotonic() - start) * 1000),
@@ -185,7 +188,29 @@ def _path_probe(decode, directory):
     return result
 
 
-def _copy_probe(decode, directory, source):
+def _child_capture(decode, source, target, size):
+    script = Path(__file__).with_name("etw_copy_child.py")
+    with subprocess.Popen([sys.executable, "-I", "-S", str(script)], stdin=subprocess.PIPE,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        def issue(_streams):
+            request = json.dumps([str(source), str(target), size]).encode("ascii") + b"\n"
+            try:
+                child.communicate(request, timeout=10)
+            except subprocess.TimeoutExpired:
+                return {"write_probe": "child_timeout"}
+            return {"write_probe": "issued" if child.returncode == 0 else "child_failed"}
+
+        try:
+            result, rows = _capture_paths(decode, {"target": target}, issue, worker_pid=child.pid)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        result.update(observer_pid=os.getpid(), worker_pid=child.pid, worker_exit=child.returncode)
+        return result, [r for r in rows if r.process_id == child.pid]
+
+
+def _copy_probe(decode, directory, source, *, child=False):
     if (source.suffix.lower() != ".mp4" or not source.is_file()
             or not 0 < source.stat().st_size <= MAX_COPY):
         return {"status": "invalid_mp4_input", "max_bytes": MAX_COPY, "capture_verified": False}
@@ -209,7 +234,17 @@ def _copy_probe(decode, directory, source):
             os.fsync(streams["target"].fileno())
             return {"write_probe": "issued"}
 
-        result, rows = _capture_paths(decode, {"target": target}, write)
+        if child:
+            remaining = size
+            while remaining:
+                block = original.read(min(remaining, COPY_BLOCK))
+                if not block:
+                    return {"status": "source_size_changed", "capture_verified": False}
+                digest.update(block)
+                remaining -= len(block)
+            result, rows = _child_capture(decode, source, target, size)
+        else:
+            result, rows = _capture_paths(decode, {"target": target}, write)
     if result.get("write_probe") != "issued":
         return result
 
@@ -229,7 +264,7 @@ def _copy_probe(decode, directory, source):
     return result
 
 
-def run(*, paths=False, copy=None):
+def run(*, paths=False, copy=None, child=False):
     if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
         return {"status": "unsupported_platform", "capture_verified": False}
     metadata = snapshot()
@@ -245,7 +280,7 @@ def run(*, paths=False, copy=None):
     if paths or copy is not None:
         with tempfile.TemporaryDirectory(prefix="vwt-etw-") as directory:
             root = Path(directory).resolve()
-            result = _path_probe(decode, root) if copy is None else _copy_probe(decode, root, copy)
+            result = _path_probe(decode, root) if copy is None else _copy_probe(decode, root, copy, child=child)
     else:
         with tempfile.TemporaryFile(buffering=0) as stream:
             result = _run(decode, stream)
@@ -268,9 +303,12 @@ def main(argv=None):
                       help="Correlate this PID's Create and Write events for two temporary files.")
     mode.add_argument("--copy-test", type=Path, metavar="MP4",
                       help="Copy a synthetic MP4 (up to 16 MiB) to temporary storage and check coverage and SHA-256.")
+    mode.add_argument("--child-copy-test", type=Path, metavar="MP4",
+                      help="Observe only a separate worker copying a synthetic MP4 (up to 16 MiB).")
     args = parser.parse_args(argv)
     try:
-        result = run(paths=args.path_test, copy=args.copy_test)
+        result = run(paths=args.path_test, copy=args.copy_test or args.child_copy_test,
+                     child=args.child_copy_test is not None)
     except OSError as error:
         result = {"status": "probe_error", "capture_verified": False,
                   "winerror": getattr(error, "winerror", None) or error.errno,

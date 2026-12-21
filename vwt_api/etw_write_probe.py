@@ -26,6 +26,7 @@ WRITE_KEYWORD = 0x200
 CREATE_KEYWORD = 0x80
 CREATE_NEW_FILE_KEYWORD = 0x1000
 FILENAME_KEYWORD = 0x10
+FILEIO_KEYWORD = 0x20
 PATTERN = ((0, 4093), (4093, 8191), (12284, 2039))
 CONTROL = (PATTERN[0], (4093, 3079))
 COPY_BLOCK = 128 * 1024
@@ -52,7 +53,8 @@ def _enable(handle, *, paths=False, worker_pid=None, new_file=False):
     guid = c.create_string_buffer(PROVIDER.bytes_le, 16)
     mask = WRITE_KEYWORD | CREATE_KEYWORD if paths else WRITE_KEYWORD
     if new_file:
-        mask |= CREATE_NEW_FILE_KEYWORD | FILENAME_KEYWORD
+        # Close (14) retires FileObject. Limit the broader FILEIO stream to shell probes.
+        mask |= CREATE_NEW_FILE_KEYWORD | FILENAME_KEYWORD | FILEIO_KEYWORD
     return enable(handle, guid, 1, 5, mask, 0, 2000, c.pointer(params))
 
 
@@ -135,7 +137,7 @@ def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
         if device:
             aliases[(device + str(path)[2:]).lower()] = label
     events = []
-    counts = {"Create": 0, "CreateNewFile": 0, "Write": 0, "NameCreate": 0, "NameDelete": 0}
+    counts = {"Create": 0, "CreateNewFile": 0, "Close": 0, "Write": 0, "NameCreate": 0, "NameDelete": 0}
 
     def receive(*args, **kwargs):
         event = decode(*args, **kwargs)
@@ -146,6 +148,8 @@ def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
             event = replace(event, fields={key: event.fields[key], "FileName": label or "other"})
         elif event.task == "NameDelete":
             event = replace(event, fields={"FileKey": event.fields["FileKey"]})
+        elif event.task == "Close":
+            event = replace(event, fields={"FileObject": event.fields["FileObject"]})
         elif target_only:
             fields = {k: event.fields[k] for k in ("FileObject", "ByteOffset", "IOSize")}
             fields["FileKey"] = event.fields.get("FileKey")
@@ -178,7 +182,8 @@ def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
     # Correlate before filtering so a conflicting binding cannot disappear.
     rows = etw_match.correlate(events)
     if target_only:
-        result.update(shell_unknown_writes=sum(r.path_state == "unknown" for r in rows),
+        result.update(shell_other_writes=sum(r.path == "other" for r in rows),
+                      shell_unknown_writes=sum(r.path_state == "unknown" for r in rows),
                       shell_ambiguous_writes=sum(r.path_state == "ambiguous" for r in rows))
         rows = [r for r in rows if r.path == "target"]
         events = [e for e in events if e.fields.get("FileName") == "target"]
@@ -504,6 +509,8 @@ def run(*, paths=False, copy=None, child=False, explorer=None, usb=False):
         decode = etw_schema.payload_decoder(etw_schema._read_manifest(), 8)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "schema_unavailable", "capture_verified": False}
+    if explorer is not None and metadata["keywords"].get("FILEIO") != hex(FILEIO_KEYWORD):
+        return {"status": "fileio_keyword_unavailable", "capture_verified": False}
     elevated = _elevated()
     if explorer is not None:
         if elevated is False:

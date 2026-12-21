@@ -43,6 +43,8 @@ class WriteProbeTests(unittest.TestCase):
                     (folders[0] / "sample.mp4").write_bytes(b"x" * len(data))
 
         def decode(event_id, version, payload, **header):
+            if event_id == 14:
+                return Event(task="Close", fields={"FileObject": payload[0]}, **header)
             if event_id in (10, 11):
                 name = str(folders[1] / "sample.mp4")
                 return Event(task="NameCreate" if event_id == 10 else "NameDelete",
@@ -217,6 +219,27 @@ class WriteProbeTests(unittest.TestCase):
             result = self.explorer_copy(records=records)
             self.assertEqual(result["shell_unknown_writes"], 1)
             self.assertFalse(result["capture_verified"])
+
+    def test_close_retires_target_and_allows_object_reuse(self):
+        retired = self.explorer_copy(records=[(12, 1), (14, 1), (16, 1)])
+        self.assertEqual(retired["shell_events"]["Close"], 1)
+        self.assertEqual(retired["shell_unknown_writes"], 1)
+        self.assertFalse(retired["capture_verified"])
+        reused = self.explorer_copy(records=[(12, 1), (14, 1), (12, 1), (16, 1)])
+        self.assertTrue(reused["capture_verified"])
+
+    def test_close_does_not_retire_independent_file_key(self):
+        result = self.explorer_copy(records=[(10, 1), (12, 1), (14, 1), (16, 1)])
+        self.assertEqual(result["shell_events"]["Close"], 1)
+        self.assertTrue(result["capture_verified"])
+
+    def test_filter_totals_separate_other_unknown_and_conflict(self):
+        result = self.explorer_copy(records=[(16, 3), (12, 2), (16, 2), (10, 1), (16, 2), (16, 1)])
+        self.assertEqual(result["shell_other_writes"], 1)
+        self.assertEqual(result["shell_unknown_writes"], 1)
+        self.assertEqual(result["shell_ambiguous_writes"], 1)
+        self.assertEqual(result["filtered_writes"], 3)
+        self.assertEqual(result["write_records"], 1)
 
     def test_explorer_rejects_conflicting_key_and_object(self):
         result = self.explorer_copy(records=[(12, 2), (10, 1), (16, 2)])
@@ -415,6 +438,24 @@ class WriteProbeTests(unittest.TestCase):
         self.assertEqual(mixed["unexpected_ranges"], 1)
         for result in [mixed, self.simulate_paths(omit=True), self.simulate_paths(lost=1)]:
             self.assertFalse(result["capture_verified"])
+
+    def test_fileio_only_enabled_for_shell_probes(self):
+        dll = Mock()
+        with patch.object(c, "WinDLL", return_value=dll, create=True):
+            for shell in (False, True):
+                probe._enable(17, paths=True, worker_pid=321, new_file=shell)
+                mask = dll.EnableTraceEx2.call_args.args[4]
+                self.assertEqual(bool(mask & 0x20), shell)
+
+    def test_shell_requires_compatible_fileio_keyword(self):
+        metadata = {"keywords": {"WRITE": "0x200", "CREATE": "0x80", "FILEIO": "0x40"}}
+        with (patch.object(probe.sys, "platform", "win32"),
+              patch.object(probe, "snapshot", return_value=metadata),
+              patch.object(probe.etw_schema, "_read_manifest"),
+              patch.object(probe.etw_schema, "payload_decoder"),
+              patch.object(probe, "_explorer_probe") as shell):
+            self.assertEqual(probe.run(explorer=Path("sample.mp4"))["status"], "fileio_keyword_unavailable")
+            shell.assert_not_called()
 
     def test_pid_descriptor_and_no_unfiltered_retry(self):
         dll = Mock()

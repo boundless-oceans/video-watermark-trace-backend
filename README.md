@@ -307,6 +307,8 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 `shell_identity=consistent` 表示两次采样的桌面外壳进程实例和主令牌账号一致。`same_account` 比较外壳和探针的运行账号，无法比较时为 `null`。外壳 PID 改变时返回 `shell_changed`，同一 PID 的进程创建时间改变时返回 `instance_changed`，两者均不通过采集校验。外壳可能将复制委托给其他进程。即便 `copy_verified=true`，若 `write_evidence=no_target_writes`，也只能确认文件副本存在。实验不确认实际操作人，不写入审计库。
 
+资源管理器实验使用 `FILEIO` 关键字接收关闭事件，额外事件量可能增加。先看 `capture_clean` 判断采集是否完整。`shell_events.Close` 统计收到的外壳关闭事件，关闭后旧的文件对象标识失效，独立的文件名关联仍可用。采集完整时，`filtered_writes` 可分为关联到其他路径的 `shell_other_writes`、缺少路径关联的 `shell_unknown_writes` 和关联冲突的 `shell_ambiguous_writes`。这些计数不包含路径或文件内容。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

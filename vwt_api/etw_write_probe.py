@@ -216,6 +216,24 @@ def _path_probe(decode, directory):
     return result
 
 
+def _snapshot_user(pid):
+    try:
+        return process_identity._read(pid)
+    except OSError:
+        return None
+
+
+def _compare_user(before):
+    """Compare primary tokens only when the original process is still identifiable."""
+    if before is None:
+        return "unavailable", None
+    status = process_identity.recheck(before)
+    if status != "consistent":
+        return status, None
+    observer = _snapshot_user(os.getpid())
+    return status, observer.sid == before.sid if observer else None
+
+
 def _child_capture(decode, source, target, size):
     script = Path(__file__).with_name("etw_copy_child.py")
     identity = {"worker_identity": "not_checked", "same_account": None, "attribution_verified": False}
@@ -231,11 +249,7 @@ def _child_capture(decode, source, target, size):
 
         def issue(_streams):
             request = json.dumps([str(source), str(target), size]).encode("ascii") + b"\n"
-            try:
-                before = process_identity._read(child.pid)
-            except OSError:
-                before = None
-                identity["worker_identity"] = "unavailable"
+            before = _snapshot_user(child.pid)
             reader.start()
             try:
                 child.stdin.write(request)
@@ -245,13 +259,7 @@ def _child_capture(decode, source, target, size):
                     return {"write_probe": "child_timeout"}
                 if not ready.is_set():
                     return {"write_probe": "child_failed"}
-                if before is not None:
-                    identity["worker_identity"] = process_identity.recheck(before)
-                    if identity["worker_identity"] == "consistent":
-                        try:
-                            identity["same_account"] = process_identity._read(os.getpid()).sid == before.sid
-                        except OSError:
-                            pass
+                identity["worker_identity"], identity["same_account"] = _compare_user(before)
                 child.stdin.close()
                 child.wait(timeout=5)
             except BrokenPipeError:
@@ -402,7 +410,7 @@ def _explorer_probe(decode, source, *, usb=False):
     with sample.open("xb") as stream:
         stream.write(data)
     before = sample.stat()
-    print("本轮目录", root, "，测试后保留。仅监测桌面外壳进程的创建和写入事件。")
+    print("本轮目录", root, "，测试后保留。监测桌面外壳的文件事件，复查进程账号，不输出账号名或 SID。")
     for folder in (origin, dest):
         try:
             os.startfile(str(folder))
@@ -428,15 +436,21 @@ def _explorer_probe(decode, source, *, usb=False):
             time.sleep(0.2)
         return {"write_probe": "copy_timeout"}
 
+    shell_before = _snapshot_user(pid)
     result, rows = _capture_paths(decode, {"target": target}, wait_for_copy,
                                   worker_pid=pid, target_only=True)
-    result.update(shell_pid=pid, observer_pid=os.getpid(), cross_volume=usb)
+    result.update(shell_pid=pid, observer_pid=os.getpid(), cross_volume=usb,
+                  shell_identity="not_checked", same_account=None, attribution_verified=False)
     if result.get("write_probe") != "issued":
         return result
     if usb and _volume(dest) != selected:
         return dict(result, capture_verified=False, write_probe="volume_changed")
-    if _shell_pid() != pid or target.resolve() != target:
+    if _shell_pid() != pid:
+        return dict(result, capture_verified=False, write_probe="shell_or_target_changed",
+                    shell_identity="shell_changed")
+    if target.resolve() != target:
         return dict(result, capture_verified=False, write_probe="shell_or_target_changed")
+    result["shell_identity"], result["same_account"] = _compare_user(shell_before)
     after = target.stat()
     same_id = None if usb else bool(before.st_ino and os.path.samestat(before, after))
     try:
@@ -465,7 +479,8 @@ def _explorer_probe(decode, source, *, usb=False):
             observation = "inconclusive"
     result.update(file_observation=observation, copy_verified=copy_verified)
     # A matching file ID does not attribute a move to the observed process.
-    result["capture_verified"] = result["capture_verified"] and copy_verified
+    result["capture_verified"] = (result["capture_verified"] and copy_verified
+                                  and result["shell_identity"] != "instance_changed")
     if not result["capture_clean"]:
         result["write_evidence"] = "incomplete_trace"
     elif not result.get("target_requests"):

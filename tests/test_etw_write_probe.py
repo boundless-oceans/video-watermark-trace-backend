@@ -29,7 +29,7 @@ class WriteProbeTests(unittest.TestCase):
             self.assertEqual(list(dest.iterdir()), [])
 
     def explorer_copy(self, *, early=False, other=False, timeout=False, changed=False, records=None,
-                      move=False, edit_source=False, lost=0, usb=False, unplug=False):
+                      move=False, edit_source=False, lost=0, usb=False, unplug=False, identity="consistent"):
         folders = []
         data = b"synthetic sample"
 
@@ -73,6 +73,10 @@ class WriteProbeTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(probe.os, "startfile", lambda p: folders.append(Path(p)), create=True),
               patch.object(probe, "_shell_pid", side_effect=[321, 321, 322 if changed else 321]),
+              patch.object(probe.process_identity, "_read", side_effect=[
+                  probe.process_identity.Snapshot(321, 1, b"private-shell"),
+                  probe.process_identity.Snapshot(os.getpid(), 2, b"private-observer")]),
+              patch.object(probe.process_identity, "recheck", return_value=identity),
               patch.object(probe.audit_reader, "_mapping", return_value=None),
               patch.object(probe.etw_session, "probe", side_effect=session) as controller,
               patch.object(probe, "_enable", return_value=0) as native,
@@ -103,6 +107,32 @@ class WriteProbeTests(unittest.TestCase):
                 controller.assert_not_called()
             self.assertNotIn(tmp, str(result))
             return result
+
+    def test_shell_account_does_not_establish_writer(self):
+        result = self.explorer_copy(usb=True, records=[(30, 1)])
+        self.assertEqual(result["shell_identity"], "consistent")
+        self.assertIs(result["same_account"], False)
+        self.assertNotIn("private", str(result))
+        self.assertTrue(result["copy_verified"])
+        self.assertFalse(result["capture_verified"])
+        self.assertFalse(result["attribution_verified"])
+
+    def test_missing_initial_snapshot_cannot_be_reconstructed(self):
+        with patch.object(probe.process_identity, "recheck") as recheck:
+            self.assertEqual(probe._compare_user(None), ("unavailable", None))
+            recheck.assert_not_called()
+
+    def test_shell_identity_changes_and_unavailable_token(self):
+        for status in ("instance_changed", "account_changed", "unavailable"):
+            result = self.explorer_copy(identity=status)
+            self.assertEqual(result["shell_identity"], status)
+            self.assertIsNone(result["same_account"])
+            self.assertFalse(result["attribution_verified"])
+            self.assertTrue(result["copy_verified"])
+            if status == "instance_changed":
+                self.assertFalse(result["capture_verified"])
+        self.assertEqual(self.explorer_copy(changed=True)["shell_identity"], "shell_changed")
+        self.assertEqual(self.explorer_copy(timeout=True)["shell_identity"], "not_checked")
 
     def test_usb_copy_and_missing_writes(self):
         result = self.explorer_copy(usb=True)

@@ -303,6 +303,10 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 子进程刷盘并关闭目标文件后等待父进程复查。查看 `worker_identity` 判断两次采样时进程实例和账号是否一致。仅在复查一致且能读取父进程账号时，`same_account` 才给出父子进程账号是否相同，否则为 `null`。未完成复查可能显示 `not_checked`，读取失败为 `unavailable`。`capture_verified` 仍只反映文件事件覆盖和回读校验，`attribution_verified` 保持为假。此检查不适用于资源管理器或其他未受控进程。
 
+**资源管理器复制与账号复查**　在管理员 PowerShell 中运行 `python -m vwt_api.etw_write_probe --explorer-test test-media/vwt-test-423db43f.mp4`。请使用合成短片，按提示回车开始后，按住 Ctrl 将 `sample.mp4` 从 `1-source` 拖到 `2-target`。两个目录在实验结束后保留。同盘直接拖动可能只发生移动。使用 `--usb-test` 时也会复查桌面外壳账号，需单独选择并确认测试盘。
+
+`shell_identity=consistent` 表示两次采样的桌面外壳进程实例和主令牌账号一致。`same_account` 比较外壳和探针的运行账号，无法比较时为 `null`。外壳 PID 改变时返回 `shell_changed`，同一 PID 的进程创建时间改变时返回 `instance_changed`，两者均不通过采集校验。外壳可能将复制委托给其他进程。即便 `copy_verified=true`，若 `write_evidence=no_target_writes`，也只能确认文件副本存在。实验不确认实际操作人，不写入审计库。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

@@ -319,7 +319,15 @@ Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audi
 
 看到 `monitoring` 表示等待设备，`watching` 才表示文件监听已启动。每两秒复核卷身份，发现移除、换卷或无法确认身份时关闭原监听。设备断开也可能先触发 `watch_failed`，程序会重试。切换、启动和重试期间可能漏报。按 Ctrl+C 停止并释放句柄，再安全弹出 U 盘。此命令只向终端输出事件，不读取文件内容，不判断写入权限，不拦截复制。
 
-**目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。命令仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
+**目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。默认仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
+
+**识别改名副本**　只在授权的测试子目录中启用以下选项。将样本路径换成已有的合成短片，最大 16 MiB。
+
+```powershell
+python -m vwt_api.file_watch "F:\VWT-Test" --match-sample "test-media\vwt-test-423db43f.mp4"
+```
+
+看到 `watching` 后，复制短片到该目录或其子目录。此模式会读取参考样本，对创建、修改或改名后与样本同大小的普通文件计算 SHA-256，包括其他扩展名。相同名称的通知合并等待约半秒。输出 `sample_match` 表示核对时文件与样本逐字节匹配，不能证明复制来源、操作人或具体写入过程。剪辑和重新编码会改变摘要。启动前的文件、整个目录移入、短暂停留的文件和高频操作可能漏检。`match_queue_full` 表示待查队列已满，`match_unavailable` 表示重试后仍无法核验。按 Ctrl+C 停止。
 
 Windows [目录变化通知](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)会产生 `created`、`modified`、`renamed_from`、`renamed_to`、`deleted`。同名条目在一次运行中共用 `name_id`，改名后代号会变，重启后无法关联。`mp4` 仅按扩展名判断。一次复制可能产生多条通知，无法据此确认写入完成、来源、操作人或是否违规。出现 `notification_gap` 表示记录可能缺失，须另行核对目录。出现 `watch_failed` 后检查设备和权限再启动。
 

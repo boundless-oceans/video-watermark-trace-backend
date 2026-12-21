@@ -3,9 +3,12 @@
 import argparse
 import ctypes as c
 import hashlib
+import os
 import secrets
+import stat
 import struct
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 
 from .volume_watch import emit
@@ -24,9 +27,10 @@ def name_id(raw: bytes, key: bytes) -> str:
     return hashlib.blake2s(raw, key=key, digest_size=8).hexdigest()
 
 
-def decode(data, key):
+def decode(data, key, *, matcher=None):
     """Discard incomplete batches and never print the original names."""
     records = []
+    names = []
     offset = 0
     while len(data) - offset >= 12:
         step, action, size = struct.unpack_from("<III", data, offset)
@@ -35,17 +39,105 @@ def decode(data, key):
             break
         raw = data[offset + 12:end]
         name = raw.decode("utf-16-le", errors="surrogatepass")
+        if matcher is not None:
+            names.append(name)
         records.append({
             "event": ACTIONS[action],
             "name_id": name_id(raw, key),
             "mp4": PureWindowsPath(name).suffix.lower() == ".mp4",
         })
         if step == 0:
+            if matcher is not None:
+                for item, relative in zip(records, names):
+                    matcher.notify(item, relative)
             return records
         if step < 12 + size or step % 4:
             break
         offset += step
     return [{"event": "notification_gap"}]
+
+
+def _digest(path, size):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size != size or not stat.S_ISREG(before.st_mode):
+            return None
+        remaining = size
+        while remaining:
+            block = stream.read(min(remaining, 128 * 1024))
+            if not block:
+                return None
+            digest.update(block)
+            remaining -= len(block)
+        after = path.stat()
+        if (not os.path.samestat(before, after) or after.st_size != size
+                or before.st_mtime_ns != after.st_mtime_ns):
+            return None
+    return digest.digest()
+
+
+class SampleMatcher:
+    """Coalesce notifications before checking one small synthetic reference."""
+
+    def __init__(self, directory, sample):
+        self.directory = directory.resolve(strict=True)
+        self.size = sample.stat().st_size
+        if not sample.is_file() or not 0 < self.size <= 16 * 1024 * 1024:
+            raise ValueError("Expected a nonempty reference file of at most 16 MiB")
+        self.digest = _digest(sample, self.size)
+        if self.digest is None:
+            raise ValueError("Reference changed during read")
+        self.pending = {}
+        self.overflow = False
+
+    def notify(self, item, name):
+        key = item["name_id"]
+        self.pending.pop(key, None)
+        if item["event"] in ("created", "modified", "renamed_to"):
+            if len(self.pending) >= 128:
+                self.overflow = True
+                return
+            self.pending[key] = (name, time.monotonic() + 0.5, 0)
+
+    def _check(self, name):
+        relative = PureWindowsPath(name)
+        if relative.anchor or ".." in relative.parts or ":" in name or "\0" in name:
+            return "ignored"
+        path = self.directory
+        for part in relative.parts:
+            path /= part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return "ignored"
+        if not path.is_file() or path.stat().st_size != self.size:
+            return "ignored"
+        if not path.resolve(strict=True).is_relative_to(self.directory):
+            return "ignored"
+        digest = _digest(path, self.size)
+        if digest is None:
+            return "retry"
+        return "sample_match" if digest == self.digest else "ignored"
+
+    def poll(self, report):
+        if self.overflow:
+            self.overflow = False
+            report(event="match_queue_full")
+        for key, (name, due, attempts) in list(self.pending.items()):
+            if time.monotonic() < due:
+                continue
+            del self.pending[key]
+            try:
+                status = self._check(name)
+            except FileNotFoundError:
+                continue
+            except (OSError, RuntimeError):
+                status = "retry"
+            if status == "retry" and attempts < 3:
+                self.pending[key] = (name, time.monotonic() + 0.5, attempts + 1)
+            elif status != "ignored":
+                report(event="match_unavailable" if status == "retry" else status, name_id=key)
+            break
 
 
 class _Overlapped(c.Structure):
@@ -71,7 +163,7 @@ def _kernel():
     return kernel
 
 
-def watch(directory, report=emit, *, recursive=False, should_stop=None, session_key=None):
+def watch(directory, report=emit, *, recursive=False, should_stop=None, session_key=None, matcher=None):
     kernel = _kernel()
     key = secrets.token_bytes(16) if session_key is None else session_key
     if not isinstance(key, bytes) or len(key) != 16:
@@ -105,6 +197,8 @@ def watch(directory, report=emit, *, recursive=False, should_stop=None, session_
                         kernel.CancelIoEx(handle, request)
                         kernel.GetOverlappedResult(handle, request, c.byref(count), True)
                         return
+                    if matcher is not None and result in (0, 258):
+                        matcher.poll(report)
                     if result == 0:
                         break
                     if result != 258:  # WAIT_TIMEOUT lets Python process Ctrl+C.
@@ -116,7 +210,7 @@ def watch(directory, report=emit, *, recursive=False, should_stop=None, session_
                 kernel.CancelIoEx(handle, request)
                 kernel.GetOverlappedResult(handle, request, c.byref(count), True)
                 raise
-            for item in decode(c.string_at(buffer, count.value), key):
+            for item in decode(c.string_at(buffer, count.value), key, matcher=matcher):
                 report(**item)
     finally:
         if signal:
@@ -127,6 +221,8 @@ def watch(directory, report=emit, *, recursive=False, should_stop=None, session_
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--match-sample", type=Path, metavar="MP4",
+                        help="Recursively compare changed files with a synthetic sample (max 16 MiB).")
     args = parser.parse_args(argv)
     if sys.platform != "win32":
         parser.error("Windows required")
@@ -135,7 +231,10 @@ def main(argv=None):
         if (not directory.is_dir() or directory == directory.parent
                 or _kernel().GetDriveTypeW(directory.anchor) not in (2, 3)):
             parser.error("Select a local subdirectory, not a drive root or network share")
-        watch(directory)
+        matcher = SampleMatcher(directory, args.match_sample) if args.match_sample else None
+        watch(directory, recursive=matcher is not None, matcher=matcher)
+    except ValueError as error:
+        parser.error(str(error))
     except KeyboardInterrupt:
         return 0
     except OSError as error:

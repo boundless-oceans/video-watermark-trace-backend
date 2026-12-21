@@ -84,7 +84,9 @@ class _FileMatcher:
     """Coalesce notifications and restrict reads to regular files in the selected tree."""
 
     def __init__(self, directory):
-        self.directory = directory.resolve(strict=True)
+        self.resolved = directory.resolve(strict=True)
+        # Resolving a Windows volume GUID can turn it back into a reusable drive letter.
+        self.directory = directory
         self.pending = {}
         self.overflow = False
 
@@ -102,6 +104,8 @@ class _FileMatcher:
         if relative.anchor or ".." in relative.parts or ":" in name or "\0" in name:
             return "ignored"
         path = self.directory
+        if getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return "ignored"
         for part in relative.parts:
             path /= part
             info = path.lstat()
@@ -109,7 +113,7 @@ class _FileMatcher:
                 return "ignored"
         if not path.is_file():
             return "ignored"
-        if not path.resolve(strict=True).is_relative_to(self.directory):
+        if not path.resolve(strict=True).is_relative_to(self.resolved):
             return "ignored"
         return self._match(path, path.stat().st_size)
 

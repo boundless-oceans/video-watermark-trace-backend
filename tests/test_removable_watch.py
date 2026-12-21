@@ -1,6 +1,9 @@
+import argparse
+import os
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
@@ -8,6 +11,56 @@ from vwt_api import removable_watch as monitor
 
 
 class RemovableWatchTests(unittest.TestCase):
+    def test_scope_is_one_folder(self):
+        self.assertEqual(monitor._folder("录像测试 (1)"), "录像测试 (1)")
+        for name in ("", ".", "..", "F:", "test.", "NUL", "sub/file", r"..\test", "file:stream"):
+            with self.subTest(name=name), self.assertRaises(argparse.ArgumentTypeError):
+                monitor._folder(name)
+
+    @patch.object(monitor.time, "sleep")
+    @patch.object(monitor, "load_settings")
+    def test_export_scope_reconnect_and_refuse_replacement(self, settings, sleep):
+        from vwt_api.jobs import initialize_jobs
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings.return_value.data_dir = root
+            initialize_jobs(root)
+            folder = root / "VWT-Test"
+            folder.mkdir()
+            volume = tmp + os.sep
+            events = []
+            sessions = []
+
+            def watch(directory, report, *, recursive, should_stop, matcher):
+                self.assertEqual(directory, folder)
+                self.assertEqual(matcher.directory, folder)
+                self.assertTrue(recursive)
+                self.assertFalse(matcher.pending)
+                matcher.notify({"event": "created", "name_id": "id"}, "private.mp4")
+                sessions.append(matcher)
+                report(event="watching")
+
+            states = [None, volume, None, volume, "other-volume"]
+            with patch.object(monitor, "mounted_volume", side_effect=states), patch.object(monitor, "watch", watch):
+                result = monitor.follow("F:", lambda **item: events.append(item), match_exports="VWT-Test")
+            self.assertEqual(result, 1)
+            self.assertEqual(len(sessions), 2)
+            self.assertEqual(events[-1]["event"], "volume_changed")
+            self.assertNotIn(tmp, str(events))
+            self.assertNotIn("private.mp4", str(events))
+
+    @patch.object(monitor, "load_settings")
+    def test_missing_index_does_not_fall_back_to_root(self, settings):
+        with TemporaryDirectory() as tmp:
+            settings.return_value.data_dir = Path(tmp)
+            (Path(tmp) / "VWT-Test").mkdir()
+            report = Mock()
+            with patch.object(monitor, "mounted_volume", return_value=tmp + os.sep), \
+                    patch.object(monitor, "watch") as watch:
+                self.assertEqual(monitor.follow("F:", report, match_exports="VWT-Test"), 1)
+            watch.assert_not_called()
+            self.assertEqual(report.call_args.kwargs["event"], "export_index_unavailable")
+
     @patch.object(monitor, "removable_drives", return_value=["G:"])
     @patch.object(monitor, "_volume_info")
     def test_only_selected_removable_drive(self, info, drives):

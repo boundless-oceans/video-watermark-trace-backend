@@ -2,11 +2,14 @@
 
 import argparse
 import re
+import sqlite3
+import stat
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from .file_watch import ERROR_NOTIFY_ENUM_DIR, watch
+from .config import load_settings
+from .file_watch import ERROR_NOTIFY_ENUM_DIR, ExportMatcher, watch
 from .terminal_write_client import DestinationError, _fingerprint, _volume_info
 from .volume_watch import emit
 from .windows_preflight import removable_drives
@@ -24,7 +27,17 @@ def mounted_volume(drive):
     return volume
 
 
-def follow(drive, report=emit):
+def _folder(name):
+    if (not re.fullmatch(r'[\w .()-]+', name) or name.endswith((" ", "."))
+            or PureWindowsPath(name).is_reserved()):
+        raise argparse.ArgumentTypeError("Select a single subdirectory name, e.g. VWT-Test")
+    return name
+
+
+def follow(drive, report=emit, *, match_exports=None):
+    folder = _folder(match_exports) if match_exports is not None else None
+    data_dir = load_settings().data_dir if folder else None
+    bound = None
     previous = None
     failed = False
     while True:
@@ -48,6 +61,12 @@ def follow(drive, report=emit):
             continue
 
         prefix = _fingerprint(volume)[:12]
+        if folder:
+            if bound is None:
+                bound = volume
+            elif volume != bound:
+                report(event="volume_changed", drive=drive, fingerprint_prefix=prefix)
+                return 1
         next_check = time.monotonic() + 2
 
         def forward(**item):
@@ -66,7 +85,21 @@ def follow(drive, report=emit):
 
         try:
             # Use the GUID root directly. Reusing the letter must not redirect this handle.
-            watch(volume, forward, recursive=True, should_stop=changed)
+            if folder:
+                # Path(volume) can drop the trailing slash on Python 3.10.
+                directory = Path(volume + folder)
+                info = directory.lstat()
+                if (not stat.S_ISDIR(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    forward(event="invalid_directory")
+                    return 1
+                matcher = ExportMatcher(directory, data_dir)
+                watch(directory, forward, recursive=True, should_stop=changed, matcher=matcher)
+            else:
+                watch(volume, forward, recursive=True, should_stop=changed)
+        except sqlite3.Error:
+            forward(event="export_index_unavailable")
+            return 1
         except OSError as error:
             code = getattr(error, "winerror", None)
             forward(event="notification_gap" if code == ERROR_NOTIFY_ENUM_DIR else "watch_failed", code=code)
@@ -78,13 +111,15 @@ def follow(drive, report=emit):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("drive", help="Removable drive letter, e.g. F:")
+    parser.add_argument("--match-exports", type=_folder, metavar="FOLDER",
+                        help="Match exports only under this existing top-level folder on the first volume.")
     args = parser.parse_args(argv)
     if sys.platform != "win32" or not re.fullmatch("[A-Za-z]:", args.drive):
         parser.error("Select a Windows drive letter, e.g. F:")
     drive = args.drive.upper()
     emit(event="monitoring", drive=drive)
     try:
-        follow(drive)
+        return follow(drive, match_exports=args.match_exports)
     except KeyboardInterrupt:
         emit(event="stopped", drive=drive)
         return 0

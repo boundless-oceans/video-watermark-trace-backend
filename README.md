@@ -299,7 +299,9 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。
 
-单条候选为 `candidate`，多条不同记录为 `ambiguous`，无匹配为 `unmatched`，其他通知为 `ignored`。摘要只列状态和候选事件记录号。此步骤不确认操作人或授权状态，尚未接入实时日志采集。
+监听一级子目录时用 `WatchSession("F:", started_at, folder="VWT-Test")`。安全日志路径必须包含完全相同的目录名，剥离该层目录后再与通知中的相对路径核对。默认仍从盘符根目录匹配。
+
+单条候选为 `candidate`，多条不同记录为 `ambiguous`，无匹配为 `unmatched`，其他通知为 `ignored`。`summary()` 保留状态和事件记录号。`evidence()` 分别比较账号安全标识符（SID）和进程编号（PID）。至少两个不同的有效值返回 `multiple`，全部有效且相同返回 `single`，其余返回 `unknown`。即使只有一个 SID，也可能是共享账号或服务账号。结果不含账号名、SID 原文和路径，`attribution_verified` 始终为假。当前仅用于离线复核。
 
 **离线解析单条 4663 事件**　在后端根目录用 PowerShell 验证合成样本，无需管理员权限或启动服务。
 

@@ -295,6 +295,10 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 query_failed 表示读取失败。query_complete 且候选为空只表示本次查询未匹配到写入线索，路径格式、大小写差异或日志延迟都可能造成漏检。查询范围限制不改变 Windows 对全机可移动存储的审计范围。可用 `python -m unittest discover -s tests -p 'test_audit_reader.py' -v` 离线验证过滤逻辑。
 
+**Windows 进程账号自检**　在普通 Windows 终端运行 `python -m vwt_api.process_identity --self-test`。自检仅比较当前 Python 进程和自建子进程的主令牌账号，输出中不包含 SID、账号名、路径或 PID。程序只申请进程查询、等待和令牌查询权限，无需打开安全日志或修改策略。
+
+预期 `same_account=true`、`live_check=consistent`、`after_exit=unavailable`。复查会比较 PID 和进程创建时间。创建时间变化时返回 `instance_changed`，账号变化时返回 `account_changed`，无法读取或进程已退出时返回 `unavailable`。主令牌不能证明某次写入使用的线程身份或实际操作人，因此 `attribution_verified` 始终为假。此实验尚未与资源管理器的实时文件事件关联。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

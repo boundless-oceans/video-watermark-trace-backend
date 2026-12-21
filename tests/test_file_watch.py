@@ -5,8 +5,9 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from vwt_api.file_watch import decode
+from vwt_api.file_watch import SampleMatcher, decode
 
 
 def record(name, action, more=False):
@@ -16,6 +17,41 @@ def record(name, action, more=False):
 
 
 class FileWatchTests(unittest.TestCase):
+    def test_sample_match_after_rename_and_repeated_changes(self):
+        with TemporaryDirectory() as tmp, patch("vwt_api.file_watch.time.monotonic") as clock:
+            root = Path(tmp)
+            sample = root / "reference.mp4"
+            sample.write_bytes(b"video")
+            folder = root / "sub"
+            folder.mkdir()
+            path = folder / "private.bin"
+            path.write_bytes(sample.read_bytes())
+            matcher = SampleMatcher(root, sample)
+            output = []
+            clock.return_value = 0
+            name = "sub\\private.bin"
+            events = decode(record(name, 5, True) + record(name, 3), b"k", matcher=matcher)
+            matcher.poll(lambda **item: output.append(item))
+            self.assertFalse(output)
+            clock.return_value = 1
+            matcher.poll(lambda **item: output.append(item))
+            self.assertEqual(output, [{"event": "sample_match", "name_id": events[0]["name_id"]}])
+            self.assertNotIn("private", str(output))
+            path.write_bytes(b"other")
+            self.assertEqual(matcher._check(name), "ignored")
+            self.assertEqual(matcher._check("..\\reference.mp4"), "ignored")
+            self.assertEqual(matcher._check("C:\\reference.mp4"), "ignored")
+
+    def test_removed_or_truncated_notifications_never_match(self):
+        with TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "ref"
+            sample.write_bytes(b"video")
+            matcher = SampleMatcher(Path(tmp), sample)
+            decode(record("clip", 1, True), b"k", matcher=matcher)
+            self.assertFalse(matcher.pending)
+            decode(record("clip", 1, True) + record("clip", 4), b"k", matcher=matcher)
+            self.assertFalse(matcher.pending)
+
     def test_rename_and_session_privacy(self):
         data = record("测试.tmp", 4, True) + record("画面.MP4", 5)
         old, new = decode(data, b"one")

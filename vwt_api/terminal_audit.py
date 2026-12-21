@@ -78,6 +78,20 @@ class TerminalEventPage(BaseModel):
     next_cursor: str | None
 
 
+class ExportObservation(BaseModel):
+    event_id: ArtifactId
+    trace_id: TraceId
+    terminal_id: ArtifactId
+    observed_at: AwareDatetime
+    fingerprint_prefix: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]
+    candidate_count: Annotated[int, Field(ge=1)]
+
+
+class ObservationPage(BaseModel):
+    items: list[ExportObservation]
+    next_cursor: str | None
+
+
 def initialize_terminal_audit(data_dir: Path) -> None:
     with open_database(data_dir) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS audit_terminals (
@@ -97,6 +111,7 @@ def initialize_terminal_audit(data_dir: Path) -> None:
             trace_id TEXT NOT NULL, event_json TEXT NOT NULL, UNIQUE(terminal_id, event_id)
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS terminal_events_trace ON terminal_write_events(trace_id, sequence)")
+        _initialize_observations(db)
 
 
 def register_terminal(data_dir: Path, account_id: str, source: Source) -> str:
@@ -211,13 +226,46 @@ def prepare_observations(data_dir: Path, token: str) -> None:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
         _observer(db, token)
-        db.execute("""CREATE TABLE IF NOT EXISTS terminal_export_observations (
-            event_id TEXT NOT NULL, trace_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
-            observed_at TEXT NOT NULL, fingerprint_prefix TEXT NOT NULL,
-            PRIMARY KEY(event_id, trace_id)
-        )""")
-        db.execute("""CREATE INDEX IF NOT EXISTS observations_by_trace
-                      ON terminal_export_observations(trace_id, observed_at)""")
+        _initialize_observations(db)
+
+
+def _initialize_observations(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS terminal_export_observations (
+        event_id TEXT NOT NULL, trace_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL, fingerprint_prefix TEXT NOT NULL,
+        PRIMARY KEY(event_id, trace_id)
+    )""")
+    db.execute("""CREATE INDEX IF NOT EXISTS observations_by_trace
+                  ON terminal_export_observations(trace_id, observed_at)""")
+
+
+def list_observations(data_dir: Path, trace_id: str, limit: int = 20,
+                      cursor: str | None = None) -> ObservationPage:
+    get_trace(data_dir, trace_id)
+    if not 1 <= limit <= 100:
+        raise ApiError(422, "invalid_request", "每页应为 1 到 100 条。")
+    with open_database(data_dir) as db:
+        params = [trace_id]
+        boundary = ""
+        if cursor is not None:
+            # Resolve the sort key from the stored observation, scoped to this trace.
+            match = re.fullmatch(r"obs-([0-9a-f]{8})-([0-9a-f]{32})", cursor)
+            row = None
+            if match and match[1] == trace_id:
+                row = db.execute("""SELECT observed_at FROM terminal_export_observations
+                                    WHERE trace_id=? AND event_id=?""", (trace_id, match[2])).fetchone()
+            if row is None:
+                raise ApiError(422, "invalid_request", "无效的命中记录分页游标。")
+            boundary = "AND (o.observed_at, o.event_id) < (?, ?)"
+            params.extend([row["observed_at"], match[2]])
+        rows = db.execute(f"""SELECT o.*,
+            (SELECT count(*) FROM terminal_export_observations c
+             WHERE c.event_id=o.event_id) AS candidate_count
+            FROM terminal_export_observations o WHERE o.trace_id=? {boundary}
+            ORDER BY o.observed_at DESC, o.event_id DESC LIMIT ?""", (*params, limit + 1)).fetchall()
+    items = [ExportObservation(**dict(row)) for row in rows[:limit]]
+    next_cursor = f"obs-{trace_id}-{items[-1].event_id}" if len(rows) > limit else None
+    return ObservationPage(items=items, next_cursor=next_cursor)
 
 
 def record_observation(data_dir: Path, token: str, prefix: str, trace_ids: list[str]) -> str:

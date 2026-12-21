@@ -200,6 +200,46 @@ def _require_terminal(db: sqlite3.Connection, token: str, now: datetime) -> sqli
     return credential
 
 
+def _observer(db, token):
+    credential = _require_terminal(db, token, datetime.now(timezone.utc))
+    if credential["source"] != "terminal":
+        raise ApiError(403, "forbidden", "需要真实终端凭证。")
+    return credential["terminal_id"]
+
+
+def prepare_observations(data_dir: Path, token: str) -> None:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _observer(db, token)
+        db.execute("""CREATE TABLE IF NOT EXISTS terminal_export_observations (
+            event_id TEXT NOT NULL, trace_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
+            observed_at TEXT NOT NULL, fingerprint_prefix TEXT NOT NULL,
+            PRIMARY KEY(event_id, trace_id)
+        )""")
+        db.execute("""CREATE INDEX IF NOT EXISTS observations_by_trace
+                      ON terminal_export_observations(trace_id, observed_at)""")
+
+
+def record_observation(data_dir: Path, token: str, prefix: str, trace_ids: list[str]) -> str:
+    """Group all candidates for one content match without attributing a write."""
+    if not re.fullmatch("[0-9a-f]{12}", prefix) or not trace_ids:
+        raise ValueError("Invalid observation")
+    event_id = uuid4().hex
+    observed_at = datetime.now(timezone.utc).isoformat()
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        terminal_id = _observer(db, token)
+        for trace in trace_ids:
+            result = db.execute("""INSERT INTO terminal_export_observations
+                (event_id, trace_id, terminal_id, observed_at, fingerprint_prefix)
+                SELECT ?, trace_id, ?, ?, ? FROM export_records
+                WHERE trace_id=? AND artifact_size_bytes>0 AND artifact_sha256 IS NOT NULL""",
+                (event_id, terminal_id, observed_at, prefix, trace))
+            if result.rowcount != 1:
+                raise ApiError(409, "export_index_changed", "成品登记已变化。")
+    return event_id
+
+
 def _append_event(db: sqlite3.Connection, event: TerminalEvent) -> None:
     db.execute("""INSERT INTO terminal_write_events(terminal_id, event_id, trace_id, event_json)
                   VALUES (?, ?, ?, ?)""", (event.terminal_id, str(event.event_id), event.trace_id,

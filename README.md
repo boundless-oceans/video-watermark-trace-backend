@@ -321,6 +321,10 @@ Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audi
 
 **随插拔匹配导出成品**　运行 `python -m vwt_api.removable_watch F: --match-exports VWT-Test`。请确保首次接入 F: 的是已授权的测试盘，根目录下已有普通文件夹 `VWT-Test`。参数只填一级目录名。看到 `watching` 后再向该目录或子目录复制新版后端登记的成品，命中时查看 `export_match` 的 `trace_ids`。匹配规则见下文。此模式只读取指定目录树内的候选文件，断开后可等待原卷重新接入同一盘符。若检测到不同卷，输出 `volume_changed` 并退出，需重新选择。缺少目录时会重试，索引不可用时退出。不会自动创建目录、补扫旧文件或拦截复制。
 
+**本地保存命中记录**　在同一台后端主机上配置已登记真实终端的环境变量 `VWT_TERMINAL_TOKEN`，运行 `python -m vwt_api.removable_watch F: --match-exports VWT-Test --record-matches`。默认关闭保存。启动和每次保存均检查终端凭证及绑定账号，模拟终端不可用。此选项需要后端数据库写权限。
+
+`export_match` 表示内容匹配，随后出现 `observation_saved` 才表示本地事务提交成功。`terminal_export_observations` 按事件编号关联本次全部候选编号，记录终端、UTC 命中时间和卷指纹前缀。命中可涉及其他账号导出的成品，无法据此确定复制人、写入结果或违规行为。记录与受控写盘回执分开，暂未接入网页。出现 `observation_failed` 时程序退出，请检查凭证或数据库后重启，失败的事件不会自动补录。
+
 **目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。默认仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
 
 **匹配已登记的导出成品**　在后端环境运行 `python -m vwt_api.file_watch "F:\VWT-Test" --match-exports`。请指定已授权的测试子目录，并与 API 使用相同的数据目录。程序递归监听新增、改名和修改通知，先按大小查询成品索引，仅对大小符合的文件计算 SHA-256。监听期间新登记的成品可用于之后的匹配。输出 `export_match` 的 `trace_ids` 列出内容相同的全部候选编号，可交给调查员查档。文件名、路径及摘要不输出。匹配结果本身不能确定操作者或违规行为。

@@ -1,6 +1,7 @@
 """Persist video processing jobs, their state transitions and results."""
 
 import json
+import os
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from vwt_watermark.result import ExtractResult, ReviewInterval
 from vwt_watermark.profile import CURRENT_PROFILE_ID, LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
 from .errors import ApiError
-from .exports import CREATE_EXPORTS, EmbedResult, Permission, export_path, register_export
+from .exports import CREATE_EXPORTS, EmbedResult, Permission, artifact_digest, export_path, register_export
 from .recordings import can_access_recording, initialize_recording_sources
 from .storage import open_database
 
@@ -149,6 +150,14 @@ def initialize_jobs(data_dir: Path) -> None:
             db.execute("ALTER TABLE jobs ADD COLUMN permissions_json TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, submitted_at, job_id)")
         db.execute(CREATE_EXPORTS)
+        # Old exports remain traceable even if their media have expired.
+        export_columns = {row["name"] for row in db.execute("PRAGMA table_info(export_records)")}
+        if "artifact_size_bytes" not in export_columns:
+            db.execute("ALTER TABLE export_records ADD COLUMN artifact_size_bytes INTEGER")
+        if "artifact_sha256" not in export_columns:
+            db.execute("ALTER TABLE export_records ADD COLUMN artifact_sha256 TEXT")
+        db.execute("""CREATE INDEX IF NOT EXISTS exports_by_content
+                      ON export_records(artifact_size_bytes, artifact_sha256)""")
         # The literal legacy default must remain stable when the current format changes.
         for table in ("jobs", "export_records"):
             profile_columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -317,8 +326,13 @@ def finish_job(data_dir: Path, job: ClaimedJob, outcome: ExtractResult | JobErro
 
 
 def finish_export(data_dir: Path, job: ClaimedJob, retention_hours: int) -> JobStatus:
+    path = export_path(data_dir, job.job_id)
+    before, digest = artifact_digest(path)
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        if not export_path(data_dir, job.job_id).is_file():
-            raise RuntimeError("Verified export file is missing.")
-        return store_job_outcome(db, job, register_export(db, job.job_id, retention_hours))
+        after = path.stat()
+        if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns):
+            raise OSError("Export changed during registration")
+        result = register_export(db, job.job_id, retention_hours, size_bytes=before.st_size, sha256=digest)
+        return store_job_outcome(db, job, result)

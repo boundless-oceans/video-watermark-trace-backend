@@ -1,6 +1,8 @@
 """Persist verified exports and look up downloads and watermark trace records."""
 
+import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,7 +60,9 @@ CREATE_EXPORTS = """
         issued_at TEXT NOT NULL,
         artifact_ready_at TEXT NOT NULL,
         artifact_expires_at TEXT NOT NULL,
-        watermark_profile TEXT NOT NULL DEFAULT 'videoseal-repeat32-v1'
+        watermark_profile TEXT NOT NULL DEFAULT 'videoseal-repeat32-v1',
+        artifact_size_bytes INTEGER,
+        artifact_sha256 TEXT
     )
 """
 
@@ -67,7 +71,25 @@ def export_path(data_dir: Path, job_id: str) -> Path:
     return data_dir / "artifacts" / f"{job_id}.mp4"
 
 
-def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int) -> EmbedResult:
+def artifact_digest(path: Path) -> tuple[os.stat_result, str]:
+    """Hash the verified output before taking the SQLite writer lock."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        remaining = before.st_size
+        if not remaining:
+            raise OSError("Empty export")
+        while remaining:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise OSError("Truncated export")
+            digest.update(block)
+            remaining -= len(block)
+    return before, digest.hexdigest()
+
+
+def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int, *,
+                    size_bytes: int, sha256: str) -> EmbedResult:
     job = db.execute(
         """SELECT j.asset_id, j.account_id, j.permissions_json, j.watermark_profile, r.trace_id, r.reserved_at
            FROM jobs AS j JOIN trace_reservations AS r ON r.job_id = j.job_id
@@ -87,11 +109,12 @@ def register_export(db: sqlite3.Connection, job_id: str, retention_hours: int) -
     permissions_json = job["permissions_json"] or '["watermark:embed"]'
     db.execute(
         """INSERT INTO export_records (job_id, artifact_id, trace_id, asset_id, account_id, permissions_json,
-                                       issued_at, artifact_ready_at, artifact_expires_at, watermark_profile)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       issued_at, artifact_ready_at, artifact_expires_at, watermark_profile,
+                                       artifact_size_bytes, artifact_sha256)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, result.artifact_id, result.trace_id, job["asset_id"], job["account_id"], permissions_json,
          job["reserved_at"].replace("+00:00", "Z"), now.isoformat().replace("+00:00", "Z"),
-         result.artifact_expires_at, job["watermark_profile"]),
+         result.artifact_expires_at, job["watermark_profile"], size_bytes, sha256),
     )
     return result
 

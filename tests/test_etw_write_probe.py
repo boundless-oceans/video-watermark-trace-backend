@@ -254,14 +254,37 @@ class WriteProbeTests(unittest.TestCase):
     def test_real_worker_only_counts_its_own_events(self):
         result = self.child_copy()
         self.assertTrue(result["capture_verified"])
+        self.assertFalse(result["attribution_verified"])
+        if os.name == "nt":
+            self.assertEqual(result["worker_identity"], "consistent")
+            self.assertTrue(result["same_account"])
         self.assertEqual(result["worker_exit"], 0)
         other = self.child_copy(wrong_pid=True)
         self.assertTrue(other["sha256_matched"])
         self.assertFalse(other["capture_verified"])
+        self.assertFalse(other["attribution_verified"])
+
+    def test_worker_identity_is_independent_of_file_coverage(self):
+        with patch.object(probe.process_identity, "_read", side_effect=PermissionError()):
+            result = self.child_copy()
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual(result["worker_identity"], "unavailable")
+        self.assertIsNone(result["same_account"])
+        snapshot = probe.process_identity.Snapshot(42, 1, b"private-sid")
+        for change in ("account_changed", "instance_changed", "unavailable"):
+            with (patch.object(probe.process_identity, "_read", return_value=snapshot),
+                  patch.object(probe.process_identity, "recheck", return_value=change)):
+                result = self.child_copy()
+            self.assertEqual(result["worker_identity"], change)
+            self.assertIsNone(result["same_account"])
+            self.assertNotIn("private-sid", str(result))
+            self.assertFalse(result["attribution_verified"])
 
     def test_worker_cannot_copy_before_enable(self):
         result = self.child_copy(denied=True)
         self.assertEqual(result["write_probe"], "enable_failed")
+        self.assertEqual(result["worker_identity"], "not_checked")
+        self.assertIsNone(result["same_account"])
         self.assertFalse(result["capture_verified"])
 
     def copy_sample(self, *, shifted=False, corrupt=False, clean=True):

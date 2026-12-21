@@ -299,6 +299,10 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 预期 `same_account=true`、`live_check=consistent`、`after_exit=unavailable`。复查会比较 PID 和进程创建时间。创建时间变化时返回 `instance_changed`，账号变化时返回 `account_changed`，无法读取或进程已退出时返回 `unavailable`。主令牌不能证明某次写入使用的线程身份或实际操作人，因此 `attribution_verified` 始终为假。此实验尚未与资源管理器的实时文件事件关联。
 
+**复制前后复查进程账号**　在有 Kernel-File 采集权限的 Windows 终端运行 `python -m vwt_api.etw_write_probe --child-copy-test test-media/vwt-test-423db43f.mp4`，样本可替换为不超过 16 MiB 的合成 MP4。程序仅针对自建复制子进程采集，在临时目录写入和回读，不需要 U 盘。采集启用失败时不会发出复制请求。
+
+子进程刷盘并关闭目标文件后等待父进程复查。查看 `worker_identity` 判断两次采样时进程实例和账号是否一致。仅在复查一致且能读取父进程账号时，`same_account` 才给出父子进程账号是否相同，否则为 `null`。未完成复查可能显示 `not_checked`，读取失败为 `unavailable`。`capture_verified` 仍只反映文件事件覆盖和回读校验，`attribution_verified` 保持为假。此检查不适用于资源管理器或其他未受控进程。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

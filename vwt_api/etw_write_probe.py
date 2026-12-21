@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-from . import audit_reader, etw_match, etw_schema, etw_session
+from . import audit_reader, etw_match, etw_schema, etw_session, process_identity
 from .etw_consumer import Consumer
 from .etw_preflight import PROVIDER, snapshot
 from .etw_session import U32, U64
@@ -218,12 +218,44 @@ def _path_probe(decode, directory):
 
 def _child_capture(decode, source, target, size):
     script = Path(__file__).with_name("etw_copy_child.py")
-    with subprocess.Popen([sys.executable, "-I", "-S", str(script)], stdin=subprocess.PIPE,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+    identity = {"worker_identity": "not_checked", "same_account": None, "attribution_verified": False}
+    with subprocess.Popen([sys.executable, "-I", "-S", str(script), "--wait-for-check"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        ready = threading.Event()
+
+        def receive():
+            if child.stdout.read(1) == b"1":
+                ready.set()
+
+        reader = threading.Thread(target=receive, daemon=True)
+
         def issue(_streams):
             request = json.dumps([str(source), str(target), size]).encode("ascii") + b"\n"
             try:
-                child.communicate(request, timeout=10)
+                before = process_identity._read(child.pid)
+            except OSError:
+                before = None
+                identity["worker_identity"] = "unavailable"
+            reader.start()
+            try:
+                child.stdin.write(request)
+                child.stdin.flush()
+                reader.join(timeout=10)
+                if reader.is_alive():
+                    return {"write_probe": "child_timeout"}
+                if not ready.is_set():
+                    return {"write_probe": "child_failed"}
+                if before is not None:
+                    identity["worker_identity"] = process_identity.recheck(before)
+                    if identity["worker_identity"] == "consistent":
+                        try:
+                            identity["same_account"] = process_identity._read(os.getpid()).sid == before.sid
+                        except OSError:
+                            pass
+                child.stdin.close()
+                child.wait(timeout=5)
+            except BrokenPipeError:
+                return {"write_probe": "child_failed"}
             except subprocess.TimeoutExpired:
                 return {"write_probe": "child_timeout"}
             return {"write_probe": "issued" if child.returncode == 0 else "child_failed"}
@@ -234,6 +266,9 @@ def _child_capture(decode, source, target, size):
             if child.poll() is None:
                 child.kill()
             child.wait()
+            if reader.is_alive():
+                reader.join()
+        result.update(identity)
         result.update(observer_pid=os.getpid(), worker_pid=child.pid, worker_exit=child.returncode)
         return result, [r for r in rows if r.process_id == child.pid]
 

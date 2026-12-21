@@ -22,6 +22,11 @@ def main():
         if original.read(1):
             return 4
         os.fsync(copy.fileno())
+    if sys.argv[1:] == ["--wait-for-check"]:
+        # Keep the process alive after closing the file until the parent releases stdin.
+        sys.stdout.buffer.write(b"1")
+        sys.stdout.buffer.flush()
+        sys.stdin.buffer.read(1)
     return 0
 
 

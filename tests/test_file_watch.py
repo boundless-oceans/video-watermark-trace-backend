@@ -1,4 +1,6 @@
+import hashlib
 import json
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -7,7 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from vwt_api.file_watch import SampleMatcher, decode
+from vwt_api.file_watch import ExportMatcher, SampleMatcher, decode
+from vwt_api.jobs import initialize_jobs
+from vwt_api.storage import open_database
 
 
 def record(name, action, more=False):
@@ -17,6 +21,52 @@ def record(name, action, more=False):
 
 
 class FileWatchTests(unittest.TestCase):
+    def test_export_match_uses_live_index_without_reopening_expired_media(self):
+        with TemporaryDirectory() as tmp, patch("vwt_api.file_watch.time.monotonic") as clock:
+            root = Path(tmp)
+            directory = root / "watch"
+            directory.mkdir()
+            initialize_jobs(root)
+            matcher = ExportMatcher(directory, root)
+            path = directory / "renamed.bin"
+            path.write_bytes(b"video")
+            with patch("vwt_api.file_watch._digest") as digest:
+                self.assertEqual(matcher._check(path.name), "ignored")
+                digest.assert_not_called()
+            with open_database(root) as db, db:
+                for trace in ("ffffffff", "12345678"):
+                    db.execute("""INSERT INTO export_records
+                        (job_id, artifact_id, trace_id, asset_id, account_id, permissions_json,
+                         issued_at, artifact_ready_at, artifact_expires_at, artifact_size_bytes, artifact_sha256)
+                        VALUES (?, ?, ?, 'source', 'owner', '[]', '2020', '2020', '2020', ?, ?)""",
+                        (trace, trace, trace, 5, hashlib.sha256(b"video").hexdigest()))
+            clock.return_value = 0
+            item, = decode(record(path.name, 5), b"key", matcher=matcher)
+            clock.return_value = 1
+            output = []
+            matcher.poll(lambda **event: output.append(event))
+            self.assertEqual(output, [{"event": "export_match", "name_id": item["name_id"],
+                                       "trace_ids": ["12345678", "ffffffff"]}])
+            path.write_bytes(b"other")
+            self.assertEqual(matcher._check(path.name), "ignored")
+            path.write_bytes(b"longer")
+            with patch("vwt_api.file_watch._digest") as digest:
+                self.assertEqual(matcher._check(path.name), "ignored")
+                digest.assert_not_called()
+
+    def test_export_index_missing_or_outdated_is_not_created_or_migrated(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(sqlite3.Error):
+                ExportMatcher(root, root)
+            self.assertFalse((root / "assets.sqlite3").exists())
+            with open_database(root) as db, db:
+                db.execute("CREATE TABLE export_records (trace_id TEXT)")
+            with self.assertRaises(sqlite3.Error):
+                ExportMatcher(root, root)
+            with open_database(root) as db:
+                self.assertEqual(len(db.execute("PRAGMA table_info(export_records)").fetchall()), 1)
+
     def test_sample_match_after_rename_and_repeated_changes(self):
         with TemporaryDirectory() as tmp, patch("vwt_api.file_watch.time.monotonic") as clock:
             root = Path(tmp)

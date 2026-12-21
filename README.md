@@ -321,6 +321,10 @@ Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audi
 
 **目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。默认仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
 
+**匹配已登记的导出成品**　在后端环境运行 `python -m vwt_api.file_watch "F:\VWT-Test" --match-exports`。请指定已授权的测试子目录，并与 API 使用相同的数据目录。程序递归监听新增、改名和修改通知，先按大小查询成品索引，仅对大小符合的文件计算 SHA-256。监听期间新登记的成品可用于之后的匹配。输出 `export_match` 的 `trace_ids` 列出内容相同的全部候选编号，可交给调查员查档。文件名、路径及摘要不输出。匹配结果本身不能确定操作者或违规行为。
+
+匹配器只读查询数据库。遇到 `export_index_unavailable` 时请核对数据目录、读取权限，并确认新版后端已初始化数据库。已登记摘要在成品过期后仍可匹配，升级前缺少摘要的旧记录跳过。启动前的文件不会主动扫描。大文件计算摘要期间可能延迟后续通知，出现 `notification_gap` 或 `match_queue_full` 时需复核。此选项与 `--match-sample` 互斥。
+
 **识别改名副本**　只在授权的测试子目录中启用以下选项。将样本路径换成已有的合成短片，最大 16 MiB。
 
 ```powershell

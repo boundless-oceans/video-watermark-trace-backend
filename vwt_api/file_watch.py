@@ -5,12 +5,15 @@ import ctypes as c
 import hashlib
 import os
 import secrets
+import sqlite3
 import stat
 import struct
 import sys
 import time
+from contextlib import closing
 from pathlib import Path, PureWindowsPath
 
+from .config import load_settings
 from .volume_watch import emit
 
 
@@ -77,17 +80,11 @@ def _digest(path, size):
     return digest.digest()
 
 
-class SampleMatcher:
-    """Coalesce notifications before checking one small synthetic reference."""
+class _FileMatcher:
+    """Coalesce notifications and restrict reads to regular files in the selected tree."""
 
-    def __init__(self, directory, sample):
+    def __init__(self, directory):
         self.directory = directory.resolve(strict=True)
-        self.size = sample.stat().st_size
-        if not sample.is_file() or not 0 < self.size <= 16 * 1024 * 1024:
-            raise ValueError("Expected a nonempty reference file of at most 16 MiB")
-        self.digest = _digest(sample, self.size)
-        if self.digest is None:
-            raise ValueError("Reference changed during read")
         self.pending = {}
         self.overflow = False
 
@@ -110,14 +107,14 @@ class SampleMatcher:
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 return "ignored"
-        if not path.is_file() or path.stat().st_size != self.size:
+        if not path.is_file():
             return "ignored"
         if not path.resolve(strict=True).is_relative_to(self.directory):
             return "ignored"
-        digest = _digest(path, self.size)
-        if digest is None:
-            return "retry"
-        return "sample_match" if digest == self.digest else "ignored"
+        return self._match(path, path.stat().st_size)
+
+    def _match(self, path, size):
+        raise NotImplementedError
 
     def poll(self, report):
         if self.overflow:
@@ -131,13 +128,65 @@ class SampleMatcher:
                 status = self._check(name)
             except FileNotFoundError:
                 continue
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, sqlite3.Error):
                 status = "retry"
-            if status == "retry" and attempts < 3:
+            if isinstance(status, tuple):
+                report(event="export_match", name_id=key, trace_ids=list(status))
+            elif status == "retry" and attempts < 3:
                 self.pending[key] = (name, time.monotonic() + 0.5, attempts + 1)
             elif status != "ignored":
                 report(event="match_unavailable" if status == "retry" else status, name_id=key)
             break
+
+
+class SampleMatcher(_FileMatcher):
+    def __init__(self, directory, sample):
+        super().__init__(directory)
+        self.size = sample.stat().st_size
+        if not sample.is_file() or not 0 < self.size <= 16 * 1024 * 1024:
+            raise ValueError("Expected a nonempty reference file of at most 16 MiB")
+        self.digest = _digest(sample, self.size)
+        if self.digest is None:
+            raise ValueError("Reference changed during read")
+
+    def _match(self, path, size):
+        if size != self.size:
+            return "ignored"
+        digest = _digest(path, size)
+        if digest is None:
+            return "retry"
+        return "sample_match" if digest == self.digest else "ignored"
+
+
+class ExportMatcher(_FileMatcher):
+    """Read current registrations without creating a database or opening stored media."""
+
+    def __init__(self, directory, data_dir):
+        super().__init__(directory)
+        self.uri = (data_dir.resolve() / "assets.sqlite3").as_uri() + "?mode=ro"
+        with self._connect() as db:
+            db.execute("SELECT artifact_size_bytes, artifact_sha256, trace_id FROM export_records LIMIT 0")
+
+    def _connect(self):
+        return closing(sqlite3.connect(self.uri, uri=True, timeout=1))
+
+    def _match(self, path, size):
+        if size <= 0:
+            return "ignored"
+        with self._connect() as db:
+            found = db.execute("""SELECT 1 FROM export_records WHERE artifact_size_bytes = ?
+                                  AND artifact_sha256 IS NOT NULL LIMIT 1""", (size,)).fetchone()
+        if not found:
+            return "ignored"
+        # Do not hold a SQLite reader lock while hashing a large file.
+        digest = _digest(path, size)
+        if digest is None:
+            return "retry"
+        with self._connect() as db:
+            rows = db.execute("""SELECT trace_id FROM export_records
+                                 WHERE artifact_size_bytes = ? AND artifact_sha256 = ?
+                                 ORDER BY trace_id""", (size, digest.hex()))
+            return tuple(row[0] for row in rows) or "ignored"
 
 
 class _Overlapped(c.Structure):
@@ -221,8 +270,11 @@ def watch(directory, report=emit, *, recursive=False, should_stop=None, session_
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--match-sample", type=Path, metavar="MP4",
-                        help="Recursively compare changed files with a synthetic sample (max 16 MiB).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--match-sample", type=Path, metavar="MP4",
+                      help="Recursively compare changed files with a synthetic sample (max 16 MiB).")
+    mode.add_argument("--match-exports", action="store_true",
+                      help="Recursively compare changed files with registered export digests.")
     args = parser.parse_args(argv)
     if sys.platform != "win32":
         parser.error("Windows required")
@@ -232,7 +284,12 @@ def main(argv=None):
                 or _kernel().GetDriveTypeW(directory.anchor) not in (2, 3)):
             parser.error("Select a local subdirectory, not a drive root or network share")
         matcher = SampleMatcher(directory, args.match_sample) if args.match_sample else None
+        if args.match_exports:
+            matcher = ExportMatcher(directory, load_settings().data_dir)
         watch(directory, recursive=matcher is not None, matcher=matcher)
+    except sqlite3.Error:
+        emit(event="export_index_unavailable")
+        return 1
     except ValueError as error:
         parser.error(str(error))
     except KeyboardInterrupt:

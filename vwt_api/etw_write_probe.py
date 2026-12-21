@@ -128,6 +128,39 @@ def _run(decode, stream):
     return result
 
 
+def _filtered_timing(events, rows):
+    """Diagnose discarded shell writes within one session, never reassign a path."""
+    filtered = {row.sequence for row in rows if row.path != "target"}
+    totals = dict(before_first_binding=0, after_retirement=0, other_overlap=0, no_overlap=0)
+    bindings = {"Create": "FileObject", "CreateNewFile": "FileObject", "NameCreate": "FileKey"}
+    retirements = {"Close": "FileObject", "NameDelete": "FileKey"}
+    # Keep the two identifier namespaces distinct even when their numeric values coincide.
+    states = {}
+    for event in events:
+        field = bindings.get(event.task)
+        if field and event.fields.get("FileName") == "target" and event.fields.get(field):
+            states[field, event.fields[field]] = "before_first_binding"
+
+    for event in events:
+        field = bindings.get(event.task) or retirements.get(event.task)
+        if field:
+            key = field, event.fields.get(field)
+            if key not in states:
+                continue
+            if event.task in bindings:
+                if event.fields.get("FileName") == "target" or states[key] != "before_first_binding":
+                    states[key] = "other_overlap"
+            elif states[key] != "before_first_binding":
+                states[key] = "after_retirement"
+        elif event.task == "Write" and event.sequence in filtered:
+            phases = {states[f, event.fields[f]] for f in ("FileObject", "FileKey")
+                      if (f, event.fields.get(f)) in states}
+            # Mixed evidence counts once and cannot establish a single timing category.
+            category = phases.pop() if len(phases) == 1 else ("other_overlap" if phases else "no_overlap")
+            totals[category] += 1
+    return totals
+
+
 def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
     # Keep handles open through session stop to prevent file object reuse.
     device = audit_reader._mapping(paths["target"].drive)
@@ -180,9 +213,11 @@ def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
     if not result.get("thread_exited"):
         events = []
     # Correlate before filtering so a conflicting binding cannot disappear.
-    rows = etw_match.correlate(events)
+    events = etw_match._ordered(events)
+    rows = etw_match._correlate_ordered(events)
     if target_only:
-        result.update(shell_other_writes=sum(r.path == "other" for r in rows),
+        result.update(filtered_identifier_timing=_filtered_timing(events, rows),
+                      shell_other_writes=sum(r.path == "other" for r in rows),
                       shell_unknown_writes=sum(r.path_state == "unknown" for r in rows),
                       shell_ambiguous_writes=sum(r.path_state == "ambiguous" for r in rows))
         rows = [r for r in rows if r.path == "target"]

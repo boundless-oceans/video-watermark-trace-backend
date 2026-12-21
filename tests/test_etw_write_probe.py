@@ -220,6 +220,41 @@ class WriteProbeTests(unittest.TestCase):
             self.assertEqual(result["shell_unknown_writes"], 1)
             self.assertFalse(result["capture_verified"])
 
+    def test_filtered_identifiers_before_and_after_target_lifetime(self):
+        for bind, retire, obj in [(10, 11, 2), (12, 14, 1), (30, 14, 1)]:
+            with self.subTest(bind=bind):
+                records = [(16, obj), (bind, 1), (retire, 1), (16, obj), (16, 3)]
+                result = self.explorer_copy(records=records)
+                self.assertEqual(result["filtered_identifier_timing"], {
+                    "before_first_binding": 1, "after_retirement": 1,
+                    "other_overlap": 0, "no_overlap": 1,
+                })
+                self.assertEqual(result["target_requests"], 0)
+                self.assertFalse(result["capture_verified"])
+
+    def test_filtered_conflict_is_counted_once_without_changing_verdict(self):
+        result = self.explorer_copy(records=[(12, 2), (10, 1), (16, 2)])
+        self.assertEqual(result["filtered_identifier_timing"]["other_overlap"], 1)
+        self.assertEqual(sum(result["filtered_identifier_timing"].values()), result["filtered_writes"])
+        self.assertFalse(result["capture_verified"])
+
+    def test_mixed_timing_and_equal_numeric_ids_remain_distinct(self):
+        mixed = self.explorer_copy(records=[(12, 1), (14, 1), (16, 1), (10, 1)])
+        self.assertEqual(mixed["filtered_identifier_timing"]["other_overlap"], 1)
+        self.assertEqual(mixed["target_requests"], 0)
+        # FileObject 91 is unrelated to FileKey 91. This write uses FileKey 92.
+        events = [
+            Event(1, 1, "NameCreate", {"FileKey": 91, "FileName": "target"}),
+            Event(2, 2, "Write", {"FileObject": 91, "FileKey": 92, "ByteOffset": 0, "IOSize": 1}),
+        ]
+        rows = probe.etw_match.correlate(events)
+        self.assertEqual(probe._filtered_timing(events, rows)["no_overlap"], 1)
+
+    def test_verified_writes_do_not_enter_filtered_timing(self):
+        result = self.explorer_copy(records=[(10, 1), (12, 1), (16, 1)])
+        self.assertEqual(sum(result["filtered_identifier_timing"].values()), 0)
+        self.assertTrue(result["capture_verified"])
+
     def test_close_retires_target_and_allows_object_reuse(self):
         retired = self.explorer_copy(records=[(12, 1), (14, 1), (16, 1)])
         self.assertEqual(retired["shell_events"]["Close"], 1)

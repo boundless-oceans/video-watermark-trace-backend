@@ -309,6 +309,17 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 资源管理器实验使用 `FILEIO` 关键字接收关闭事件，额外事件量可能增加。先看 `capture_clean` 判断采集是否完整。`shell_events.Close` 统计收到的外壳关闭事件，关闭后旧的文件对象标识失效，独立的文件名关联仍可用。采集完整时，`filtered_writes` 可分为关联到其他路径的 `shell_other_writes`、缺少路径关联的 `shell_unknown_writes` 和关联冲突的 `shell_ambiguous_writes`。这些计数不包含路径或文件内容。
 
+采集完整时，`filtered_identifier_timing` 将被过滤的每条写入只计一次。按事件时间和序号核对同类标识，分别比较文件对象（FileObject）和文件键（FileKey）。
+
+| 字段 | 写入与目标标识的关系 |
+| --- | --- |
+| `before_first_binding` | 写入早于该标识首次关联目标路径 |
+| `after_retirement` | 写入出现在已观察到关闭或名称删除之后 |
+| `other_overlap` | 与目标共享标识，但关联有冲突、发生复用或两种标识的时序不同 |
+| `no_overlap` | 没有与目标相同的非零同类标识 |
+
+四项之和应等于 `filtered_writes`。标识可被复用，时序重合仅供排查，不能据此增加目标写入数或确认操作者。若 `capture_clean=false`，请先检查采集失败或事件丢失情况。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。

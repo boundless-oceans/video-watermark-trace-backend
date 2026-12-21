@@ -195,6 +195,11 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 '2020-01-01T00:00:00Z', '2020-01-01T00:00:01Z', '2099-01-01T00:00:00Z')""",
                 (ARTIFACT_ID, TRACE_ID))
 
+    async def test_observations_require_local_investigator(self):
+        response = await self.client.get(self.trace_url + "/export-observations", headers=self.investigator)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"]["code"], "local_account_required")
+
     async def test_download_and_trace_access_are_audited(self):
         self.assertEqual((await self.client.get(self.artifact_url)).status_code, 401)
         response = await self.client.get(self.artifact_url, headers=self.investigator)

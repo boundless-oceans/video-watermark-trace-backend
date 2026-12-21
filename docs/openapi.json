@@ -17,6 +17,88 @@
     }
   ],
   "paths": {
+    "/api/v1/traces/{trace_id}/export-observations": {
+      "get": {
+        "operationId": "listTraceExportObservations",
+        "summary": "查询 U 盘成品命中记录",
+        "description": "需要本地个人账号及 trace:read 权限。按 UTC 命中时间、事件编号倒序。命中表示文件内容相同，不证明复制人、写入结果或违规行为。候选数大于 1 时需要人工复核。",
+        "security": [
+          {
+            "LocalBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TraceId"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "上一页的 next_cursor，只能用于同一水印编号。",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成品命中列表，无命中时 items 为空，末页 next_cursor 为 null。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObservationPage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "event_id": "11111111111111111111111111111111",
+                      "trace_id": "12345678",
+                      "terminal_id": "22222222222222222222222222222222",
+                      "observed_at": "2026-01-01T00:00:00Z",
+                      "fingerprint_prefix": "0123456789ab",
+                      "candidate_count": 2
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/TerminalAuditUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/TerminalAuditForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/TerminalAuditNotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/TerminalAuditInvalidRequest"
+          },
+          "503": {
+            "$ref": "#/components/responses/TerminalAuditUnavailable"
+          }
+        }
+      }
+    },
     "/api/v1/traces/{trace_id}/terminal-events": {
       "get": {
         "operationId": "listTraceTerminalEvents",
@@ -1800,6 +1882,72 @@
       }
     },
     "schemas": {
+      "ExportObservation": {
+        "properties": {
+          "event_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Event Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "pattern": "^[0-9a-f]{8}$",
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "terminal_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Terminal Id",
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "fingerprint_prefix": {
+            "pattern": "^[0-9a-f]{12}$",
+            "title": "Fingerprint Prefix",
+            "type": "string"
+          },
+          "candidate_count": {
+            "minimum": 1,
+            "title": "Candidate Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "event_id",
+          "trace_id",
+          "terminal_id",
+          "observed_at",
+          "fingerprint_prefix",
+          "candidate_count"
+        ],
+        "title": "ExportObservation",
+        "type": "object"
+      },
+      "ObservationPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/ExportObservation"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "TraceId": {
         "type": "string",
         "pattern": "^[0-9a-f]{8}$"

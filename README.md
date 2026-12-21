@@ -271,6 +271,8 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 登记和签发时使用命令返回的编号替换占位符。实际操作按需运行撤销或停用命令。联调模拟终端登记时加 `--source simulation`。凭证有效期沿用 `auth_token_ttl_hours`，签发时输出明文，交给终端组件保存。
 
+调查员使用具备 `trace:read` 权限的本地个人凭证访问 `GET /api/v1/traces/{trace_id}/export-observations`，查询同一后端数据库中由 `--record-matches` 保存的命中。每页默认 20 条，使用 `limit` 和 `cursor` 翻页。已登记编号没有命中时返回空列表。命中时间仅表示发现文件的时间，多个候选编号可以共享同一事件编号。
+
 终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。实际写盘和回读状态由登记终端报告，卷白名单拒绝由服务端记录，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
 
 #### Windows 受控写盘

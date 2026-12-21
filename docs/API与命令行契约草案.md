@@ -2,9 +2,9 @@
 
 > 本文保留早期设计。联调和生成类型请使用[正式 OpenAPI](openapi.json)，运行命令见[后端使用说明](../README.md)。
 
-## 待前端确认的 U 盘命中查询（尚未开放 HTTP 路由）
+## U 盘命中查询（已纳入正式 OpenAPI）
 
-拟新增 `GET /api/v1/traces/{trace_id}/export-observations`，保留原有 `terminal-events` 接口。查档页单独展示“U 盘成品命中”，两块内容独立加载、翻页和重试。使用具备 `trace:read` 的本地个人账号，编号为 8 位小写十六进制。每页默认 20 条，`limit` 取 1 至 100，下一页原样传回 `cursor`，切换编号时清空游标。
+`GET /api/v1/traces/{trace_id}/export-observations` 已开放，保留原有 `terminal-events` 接口。建议查档页单独展示“U 盘成品命中”，两块内容独立加载、翻页和重试。使用具备 `trace:read` 的本地个人账号，编号为 8 位小写十六进制。每页默认 20 条，`limit` 取 1 至 100，下一页原样传回 `cursor`，切换编号时清空游标。
 
 ```json
 {

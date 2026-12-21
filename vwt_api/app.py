@@ -38,7 +38,7 @@ from .recordings import (
     validate_recordings_root,
 )
 from .terminal_audit import (ArtifactId, TerminalEvent, TerminalEventInput, TerminalEventPage, check_terminal_write,
-                             initialize_terminal_audit, list_events, record_event)
+                             ObservationPage, initialize_terminal_audit, list_events, list_observations, record_event)
 
 
 terminal_bearer = HTTPBearer(auto_error=False, scheme_name="TerminalBearer")
@@ -570,22 +570,37 @@ def create_app() -> FastAPI:
             response.status_code = 200
         return saved
 
-    @app.get("/api/v1/traces/{trace_id}/terminal-events", operation_id="listTraceTerminalEvents",
-             response_model_exclude_unset=True, responses={
-                 **AUTH_FAILURE_RESPONSES, 404: {"description": "trace_not_found"},
-                 401: {"model": UnauthorizedError, "description": "unauthorized"},
-                 403: {"description": "forbidden or local_account_required"},
-                 422: {"description": "invalid_request"}, 503: {"description": "service_unavailable"},
-             })
-    async def read_terminal_events(
-        trace_id: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{8}$")],
-        account: Annotated[Account, Depends(authenticated_account)],
-        limit: Annotated[int, Query(ge=1, le=100)] = 20,
-        cursor: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
-    ) -> TerminalEventPage:
+    audit_responses = {
+        **AUTH_FAILURE_RESPONSES, 404: {"description": "trace_not_found"},
+        401: {"model": UnauthorizedError, "description": "unauthorized"},
+        403: {"description": "forbidden or local_account_required"},
+        422: {"description": "invalid_request"}, 503: {"description": "service_unavailable"},
+    }
+
+    def require_investigator(account: Annotated[Account, Depends(authenticated_account)]) -> None:
         require_local_account()
         if "trace:read" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
+
+    @app.get("/api/v1/traces/{trace_id}/export-observations", operation_id="listTraceExportObservations",
+             dependencies=[Depends(require_investigator)], responses=audit_responses)
+    async def read_export_observations(
+        trace_id: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{8}$")],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        cursor: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    ) -> ObservationPage:
+        try:
+            return await run_in_threadpool(list_observations, settings.data_dir, trace_id, limit, cursor)
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "成品命中记录暂不可用。") from None
+
+    @app.get("/api/v1/traces/{trace_id}/terminal-events", operation_id="listTraceTerminalEvents",
+             dependencies=[Depends(require_investigator)], response_model_exclude_unset=True, responses=audit_responses)
+    async def read_terminal_events(
+        trace_id: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{8}$")],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        cursor: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
+    ) -> TerminalEventPage:
         try:
             return await run_in_threadpool(list_events, settings.data_dir, trace_id, limit, cursor)
         except (OSError, sqlite3.Error, ValueError):

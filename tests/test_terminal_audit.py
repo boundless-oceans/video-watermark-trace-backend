@@ -64,6 +64,36 @@ class TerminalAuditTests(unittest.TestCase):
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
 
+    def test_observation_access_and_pagination(self):
+        route = f"/api/v1/traces/{self.trace}/export-observations"
+        def headers(person):
+            token = accounts.issue_token(self.data, person.account_id, ttl_hours=1, actor="test").token
+            return {"Authorization": "Bearer " + token}
+
+        auth = headers(self.investigator)
+        self.assertEqual(self.client.get(route).status_code, 401)
+        terminal = {"Authorization": "Bearer " + self.issued["token"]}
+        self.assertEqual(self.client.get(route, headers=terminal).status_code, 401)
+        self.assertEqual(self.client.get(route, headers=headers(self.exporter)).status_code, 403)
+        self.assertEqual(self.client.get(route.replace(self.trace, "ffffffff"), headers=auth).status_code, 404)
+        self.assertEqual(self.client.get(route.replace(self.trace, "bad"), headers=auth).status_code, 422)
+        for params in ({"limit": 101}, {"cursor": "wrong"}):
+            self.assertEqual(self.client.get(route, headers=auth, params=params).status_code, 422)
+        self.assertEqual(self.client.get(route, headers=auth).json(), {"items": [], "next_cursor": None})
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a" * 64,))
+        ids = [terminal_audit.record_observation(self.data, self.issued["token"], "a" * 12, [self.trace])
+               for _ in range(2)]
+        page = self.client.get(route, headers=auth, params={"limit": 1}).json()
+        tail = self.client.get(route, headers=auth, params={"cursor": page["next_cursor"]}).json()
+        self.assertIsNone(tail["next_cursor"])
+        self.assertCountEqual([item["event_id"] for item in page["items"] + tail["items"]], ids)
+        self.assertEqual(self.query().json()["items"], [])
+        with patch("vwt_api.app.list_observations", side_effect=sqlite3.OperationalError("private")):
+            failure = self.client.get(route, headers=auth)
+            self.assertEqual(failure.status_code, 503)
+            self.assertNotIn("private", failure.text)
+
     def test_write_check_requires_live_credentials_same_owner_and_available_artifact(self):
         route = f"/api/v1/artifacts/{self.artifact}/write-check"
         def personal(person):
@@ -242,6 +272,7 @@ class TerminalAuditTests(unittest.TestCase):
             self.assertTrue(response["required"])
             self.assertEqual(response["schema"]["pattern"], request["schema"]["pattern"])
         for route, method in (("/api/v1/terminal-events", "post"),
+                              ("/api/v1/traces/{trace_id}/export-observations", "get"),
                               ("/api/v1/traces/{trace_id}/terminal-events", "get")):
             for key in ("operationId", "security"):
                 self.assertEqual(runtime[route][method][key], declared[route][method][key])

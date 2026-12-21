@@ -88,11 +88,14 @@ class _FileMatcher:
         # Resolving a Windows volume GUID can turn it back into a reusable drive letter.
         self.directory = directory
         self.pending = {}
+        self.recent_exports = {}
         self.overflow = False
 
     def notify(self, item, name):
         key = item["name_id"]
         self.pending.pop(key, None)
+        if item["event"] != "modified":
+            self.recent_exports.pop(key, None)
         if item["event"] in ("created", "modified", "renamed_to"):
             if len(self.pending) >= 128:
                 self.overflow = True
@@ -131,10 +134,23 @@ class _FileMatcher:
             try:
                 status = self._check(name)
             except FileNotFoundError:
+                self.recent_exports.pop(key, None)
                 continue
             except (OSError, RuntimeError, sqlite3.Error):
                 status = "retry"
+            if status == "ignored":
+                self.recent_exports.pop(key, None)
             if isinstance(status, tuple):
+                # A trailing modification can arrive after the first hash completes.
+                # Keep the window anchored to the last emitted hit.
+                now = time.monotonic()
+                previous = self.recent_exports.get(key)
+                if previous and previous[0] == status and now < previous[1]:
+                    break
+                self.recent_exports.pop(key, None)
+                if len(self.recent_exports) >= 128:
+                    del self.recent_exports[next(iter(self.recent_exports))]
+                self.recent_exports[key] = (status, now + 2.0)
                 report(event="export_match", name_id=key, trace_ids=list(status))
             elif status == "retry" and attempts < 3:
                 self.pending[key] = (name, time.monotonic() + 0.5, attempts + 1)

@@ -21,6 +21,32 @@ def record(name, action, more=False):
 
 
 class FileWatchTests(unittest.TestCase):
+    def test_late_modify_suppresses_only_recent_identical_export(self):
+        with TemporaryDirectory() as tmp, patch("vwt_api.file_watch.time.monotonic") as clock:
+            root = Path(tmp)
+            initialize_jobs(root)
+            matcher = ExportMatcher(root, root)
+            hits = []
+
+            def change(at, action, result):
+                clock.return_value = at
+                decode(record("copy.mp4", action), b"key", matcher=matcher)
+                clock.return_value = at + 0.51
+                with patch.object(matcher, "_check", return_value=result):
+                    matcher.poll(lambda **event: hits.append(event["trace_ids"]))
+
+            first, second = ("11111111",), ("eeeeeeee",)
+            change(0, 1, first)
+            change(0.55, 3, first)
+            self.assertEqual(hits, [list(first)])
+            change(1.1, 3, second)
+            change(1.7, 2, None)
+            change(1.8, 1, second)
+            change(2.4, 3, "ignored")
+            change(3.0, 3, second)
+            change(5.1, 3, second)
+            self.assertEqual(hits, [list(first)] + [list(second)] * 4)
+
     def test_export_match_uses_live_index_without_reopening_expired_media(self):
         with TemporaryDirectory() as tmp, patch("vwt_api.file_watch.time.monotonic") as clock:
             root = Path(tmp)

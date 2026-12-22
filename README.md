@@ -322,7 +322,17 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 **终端上报文件摘要**　在 `local` 模式下使用真实终端的 Bearer 凭证调用 `POST /api/v1/terminal-observations`，请求示例见 [OpenAPI](docs/openapi.json)。终端仅提供报告编号、带时区的观察时间、卷指纹前缀、文件大小和 SHA-256。服务端从凭证确定终端身份，记录接收时间，按大小和摘要查询所有相符的成品登记。摘要相符只能说明上报内容与登记一致，无法证明实际复制人。
 
-首次接收、未命中和同内容重试均返回 `204` 空响应。调查员通过原有 `export-observations` 查询命中，浏览器无需终端凭证。服务端每次重新鉴权，回执和命中记录在同一事务内提交，未命中时只保存去重回执。超时或 `503` 时可用同一终端、原报告编号和原始内容重试。换内容复用编号返回 `409 observation_conflict`。现有本地监听命令尚未自动调用此接口。
+首次接收、未命中和同内容重试均返回 `204` 空响应。调查员通过原有 `export-observations` 查询命中，浏览器无需终端凭证。服务端每次重新鉴权，回执和命中记录在同一事务内提交，未命中时只保存去重回执。换内容复用编号返回 `409 observation_conflict`。
+
+**监听器远程模式**　在终端设置真实终端凭证环境变量 `VWT_TERMINAL_TOKEN`，确认目标服务器可信且测试目录获准上报摘要。在服务器使用 `local` 认证并启动 API 后，可用以下命令进行本机联调。
+
+```powershell
+python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http://127.0.0.1:8000
+```
+
+跨机器时将地址换成可信的 HTTPS 服务根地址，不附加路径。仅回环地址允许 HTTP。远程模式与 `--record-matches` 互斥，不读取终端本地数据库。程序递归处理指定目录内新建、修改和改名的非空普通文件，包含非视频文件。程序会发送这些文件的大小和摘要等报告字段，不上传路径、文件名或文件内容。启动前已有的文件不会补扫。
+
+看到 `watching` 后再复制测试文件。`observation_accepted` 表示服务端已接收报告，命中情况请由调查员查档。网络异常或 HTTP 503 时，客户端等待 1 秒，用原始报告重试一次。失败后输出 `observation_failed` 并退出，`delivery_unconfirmed` 表示无法确认服务端是否已经入库。当前同步发送会延迟通知处理，退出后没有持久化补发。
 
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 

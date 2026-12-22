@@ -123,6 +123,9 @@ class _FileMatcher:
     def _match(self, path, size):
         raise NotImplementedError
 
+    def _emit_match(self, report, key, result):
+        report(event="export_match", name_id=key, trace_ids=list(result))
+
     def poll(self, report):
         if self.overflow:
             self.overflow = False
@@ -151,7 +154,7 @@ class _FileMatcher:
                 if len(self.recent_exports) >= 128:
                     del self.recent_exports[next(iter(self.recent_exports))]
                 self.recent_exports[key] = (status, now + 2.0)
-                report(event="export_match", name_id=key, trace_ids=list(status))
+                self._emit_match(report, key, status)
             elif status == "retry" and attempts < 3:
                 self.pending[key] = (name, time.monotonic() + 0.5, attempts + 1)
             elif status != "ignored":

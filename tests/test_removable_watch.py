@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -6,11 +8,70 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from vwt_api import removable_watch as monitor
 
 
 class RemovableWatchTests(unittest.TestCase):
+    def test_remote_mode_no_database_and_retry_same_payload(self):
+        token = "vwt_terminal_" + "1" * 32 + "." + "a" * 43
+        events = []
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "scope"
+            folder.mkdir()
+            (folder / "private.bin").write_bytes(b"synthetic")
+            (folder / "empty").touch()
+
+            def watch(directory, report, *, recursive, should_stop, matcher):
+                self.assertTrue(recursive)
+                with patch("vwt_api.file_watch.time.monotonic") as clock:
+                    for i, name in enumerate(("empty", "private.bin", "private.bin")):
+                        clock.return_value = i
+                        matcher.notify({"name_id": str(bool(i)), "event": "modified"}, name)
+                        clock.return_value = i + 0.6
+                        matcher.poll(report)
+
+            response = Mock(status=204)
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            with (patch.dict(os.environ, VWT_TERMINAL_TOKEN=token),
+                  patch.object(monitor, "load_settings", side_effect=AssertionError),
+                  patch.object(monitor, "mounted_volume", side_effect=[tmp + os.sep, KeyboardInterrupt]),
+                  patch.object(monitor, "watch", watch), patch.object(monitor.time, "sleep"),
+                  patch.object(monitor, "_request", side_effect=[TimeoutError(), response]) as request,
+                  self.assertRaises(KeyboardInterrupt)):
+                monitor.follow("F:", lambda **e: events.append(e), match_exports="scope",
+                               report_to="https://example.test/")
+            first, retry = request.call_args_list
+            self.assertEqual(first, retry)
+            self.assertEqual(first.args[:3], ("https://example.test", "/api/v1/terminal-observations", token))
+            body = json.loads(first.args[3])
+            self.assertEqual(set(body), {"report_id", "observed_at", "fingerprint_prefix", "size_bytes", "sha256"})
+            self.assertEqual(body["sha256"], hashlib.sha256(b"synthetic").hexdigest())
+            accepted, = [e for e in events if e["event"] == "observation_accepted"]
+            self.assertEqual(accepted["report_id"], body["report_id"])
+            for secret in (token, "private.bin", body["sha256"], "export_match", "observation_saved"):
+                self.assertNotIn(secret, str(events))
+
+    def test_remote_invalid_credentials_and_server(self):
+        with patch.dict(os.environ, VWT_TERMINAL_TOKEN=""), patch.object(monitor, "mounted_volume") as mount:
+            self.assertEqual(monitor.follow("F:", Mock(), match_exports="scope", report_to="https://host"), 1)
+            with self.assertRaises(ValueError):
+                monitor.follow("F:", Mock(), match_exports="scope", report_to="http://host")
+            mount.assert_not_called()
+
+    def test_remote_permanent_errors_and_retry_exhaustion(self):
+        body = Mock()
+        body.model_dump_json.return_value = "{}"
+        for code in (401, 403, 409, 422, 503):
+            with (patch.object(monitor.time, "sleep"),
+                  patch.object(monitor, "_request", side_effect=HTTPError("", code, "private", {}, None)) as req,
+                  self.assertRaises(monitor.ApiError) as failure):
+                monitor._submit("https://host", "token", body)
+            self.assertEqual(req.call_count, 2 if code == 503 else 1)
+            self.assertEqual(failure.exception.status, code)
+
     def test_scope_is_one_folder(self):
         self.assertEqual(monitor._folder("录像测试 (1)"), "录像测试 (1)")
         for name in ("", ".", "..", "F:", "test.", "NUL", "sub/file", r"..\test", "file:stream"):

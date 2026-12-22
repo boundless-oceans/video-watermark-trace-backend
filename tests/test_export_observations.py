@@ -1,8 +1,12 @@
 import os
+import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+from pydantic import ValidationError
 
 from vwt_api import accounts, jobs, removable_watch, terminal_audit as audit
 from vwt_api.errors import ApiError
@@ -28,6 +32,67 @@ class ObservationTests(unittest.TestCase):
                      artifact_ready_at,artifact_expires_at,artifact_size_bytes,artifact_sha256)
                     VALUES (?,?,?,'asset','other','[]','2020','2020','2020',5,?)""",
                     (trace, trace, trace, "a" * 64))
+
+    def report(self, **changes):
+        return audit.ObservationReport(**(dict(
+            report_id="1" * 32, observed_at="2026-12-01T08:00:00+08:00",
+            fingerprint_prefix="b" * 12, size_bytes=5, sha256="a" * 64,
+        ) | changes))
+
+    def test_concurrent_reports_match_all_candidates_once(self):
+        token = self.credential["token"]
+        report = self.report()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: audit.accept_observation(self.root, token, report), range(2)))
+        self.assertCountEqual(results, [True, False])
+        first, = audit.list_observations(self.root, "11111111").items
+        second, = audit.list_observations(self.root, "22222222").items
+        self.assertEqual((first.event_id, first.candidate_count), (second.event_id, 2))
+        self.assertEqual(first.observed_at.isoformat(), "2026-12-01T00:00:00+00:00")
+        self.assertEqual(first.terminal_id, self.terminal)
+        self.assertNotEqual(first.event_id, report.report_id)
+        self.assertFalse(audit.accept_observation(self.root, token, self.report(observed_at="2026-12-01T00:00:00Z")))
+        with self.assertRaises(ApiError) as error:
+            audit.accept_observation(self.root, token, self.report(sha256="c" * 64))
+        self.assertEqual(error.exception.status, 409)
+        audit.revoke_credential(self.root, self.credential["credential_id"])
+        with self.assertRaises(ApiError) as error:
+            audit.accept_observation(self.root, token, report)
+        self.assertEqual(error.exception.status, 401)
+
+    def test_unmatched_reports_do_not_leak_candidates_or_rematch_on_retry(self):
+        token = self.credential["token"]
+        wrong_size = self.report(size_bytes=6)
+        self.assertTrue(audit.accept_observation(self.root, token, wrong_size))
+        self.assertTrue(audit.accept_observation(self.root, token, self.report(report_id="2"*32, sha256="b"*64)))
+        with open_database(self.root) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=6")
+        self.assertFalse(audit.accept_observation(self.root, token, wrong_size))
+        self.assertFalse(audit.list_observations(self.root, "11111111").items)
+        other = audit.register_terminal(self.root, self.owner, "terminal")
+        other_token = audit.issue_credential(self.root, other, 1)["token"]
+        self.assertTrue(audit.accept_observation(self.root, other_token, wrong_size))
+        self.assertEqual(audit.list_observations(self.root, "11111111").items[0].terminal_id, other)
+
+    def test_failed_receipt_rolls_back_matches_and_allows_retry(self):
+        token = self.credential["token"]
+        with open_database(self.root) as db, db:
+            db.execute("""CREATE TRIGGER fail_receipt BEFORE INSERT ON terminal_observation_receipts
+                          BEGIN SELECT RAISE(ABORT, 'storage failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            audit.accept_observation(self.root, token, self.report())
+        self.assertFalse(audit.list_observations(self.root, "11111111").items)
+        with open_database(self.root) as db, db:
+            db.execute("DROP TRIGGER fail_receipt")
+        self.assertTrue(audit.accept_observation(self.root, token, self.report()))
+
+    def test_report_rejects_invalid_or_client_assigned_fields(self):
+        for change in ({"trace_id": "11111111"}, {"terminal_id": self.terminal}, {"path": "private"},
+                       {"observed_at": 123}, {"observed_at": "2026-01-01T01:00:00"},
+                       {"sha256": "X" * 64}, {"size_bytes": True}, {"size_bytes": 2**63},
+                       {"fingerprint_prefix": "bad"}, {"report_id": "bad"}):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                self.report(**change)
 
     def test_empty_unknown_and_invalid_observation_queries(self):
         page = audit.list_observations(self.root, "11111111")

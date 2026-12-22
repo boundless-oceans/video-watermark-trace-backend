@@ -1,6 +1,9 @@
 import json
 import os
+import socket
 import sqlite3
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -9,12 +12,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+import uvicorn
 from fastapi.testclient import TestClient
 
-from vwt_api import accounts, terminal_audit, terminal_cli
+from vwt_api import accounts, removable_watch, terminal_audit, terminal_cli
 from vwt_api.app import create_app
+from vwt_api.errors import ApiError
 from vwt_api.exports import export_path
-from vwt_api.observation_outbox import ObservationOutbox
+from vwt_api.observation_outbox import ObservationOutbox, pending_status
+from vwt_api.terminal_write_client import _request
 from vwt_api.storage import open_database
 
 
@@ -89,6 +95,98 @@ class TerminalAuditTests(unittest.TestCase):
             self.assertNotIn("private", response.text)
         terminal_audit.disable_terminal(self.data, self.terminal_id)
         self.assertEqual(check(replacement).status_code, 403)
+
+    def test_http_outbox_recovers_after_outage_lost_ack_and_rotation(self):
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a"*64,))
+        folder = self.data / "outbox"
+        folder.mkdir()
+        # Reserve the same endpoint for the outage and recovery without touching network settings.
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        deferred = threading.Event()
+        drained = threading.Event()
+        accepted = []
+
+        def report(event, **fields):
+            if event == "observation_deferred":
+                deferred.set()
+            elif event == "observation_accepted":
+                accepted.append(fields["report_id"])
+                if len(accepted) == 2:
+                    drained.set()
+
+        def queue(credential):
+            token = credential["token"]
+            return ObservationOutbox(
+                folder, base, credential["credential_id"],
+                lambda item: removable_watch._submit(base, token, item), report,
+                verify_previous=lambda old: removable_watch._verify_previous(base, token, old),
+            )
+
+        ids = [uuid4().hex, uuid4().hex]
+        with queue(self.issued) as offline:
+            for index, identifier in enumerate(ids):
+                offline.enqueue(terminal_audit.ObservationReport(
+                    report_id=identifier, observed_at=f"2026-01-01T00:0{index}:00Z",
+                    size_bytes=5, sha256="a"*64, fingerprint_prefix="b"*12,
+                ))
+            self.assertTrue(deferred.wait(12))
+        self.assertEqual(pending_status(folder)["pending_count"], 2)
+
+        # A gateway loses both successful responses during the client's short retry cycle.
+        app = self.client.app
+        lost = []
+
+        @app.middleware("http")
+        async def lose_ack(request, call_next):
+            response = await call_next(request)
+            if (request.url.path == "/api/v1/terminal-observations"
+                    and response.status_code == 204 and len(lost) < 2):
+                lost.append(response.status_code)
+                response.status_code = 503
+            return response
+
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(server.started)
+            deferred.clear()
+            with queue(self.issued):
+                self.assertTrue(deferred.wait(10))
+            self.assertEqual(lost, [204, 204])
+            self.assertEqual(pending_status(folder)["pending_count"], 2)
+            token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+
+            def lookup():
+                with _request(base, f"/api/v1/traces/{self.trace}/export-observations", token) as response:
+                    return json.load(response)["items"]
+
+            first, = lookup()
+            terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+            other = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+            with self.assertRaises(ApiError) as error:
+                queue(terminal_audit.issue_credential(self.data, other, 1))
+            self.assertEqual(error.exception.code, "outbox_binding_denied")
+            replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+            with queue(replacement):
+                self.assertTrue(drained.wait(10))
+            self.assertEqual(accepted, ids)
+            self.assertEqual(pending_status(folder)["pending_count"], 0)
+            records = lookup()
+            self.assertEqual(len(records), 2)
+            self.assertIn(first, records)
+            self.assertEqual(len({row["observed_at"] for row in records}), 2)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
 
     def test_outbox_replays_after_server_commit_without_ack(self):
         with open_database(self.data) as db, db:

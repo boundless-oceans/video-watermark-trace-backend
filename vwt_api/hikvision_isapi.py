@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import httpx
 
-from .config import load_settings
+from .config import load_settings, nvr_endpoint as endpoint
 from .nvr import Segment, import_segment
 from . import recordings
 from .errors import ApiError
@@ -55,14 +55,6 @@ def _check_download_space(staging: Path, library: Path, size: int, reserve: int)
     else:
         _require_space(staging, "staging", 2 * size + reserve)
         _require_space(library, "library", size + reserve)
-
-
-def endpoint(value):
-    url = httpx.URL(value)
-    if (url.scheme != "https" or not url.host or url.userinfo or url.raw_path != b"/"
-            or url.fragment or url.port == 0 or "\\" in value):
-        raise ValueError("Expected an HTTPS origin")
-    return url
 
 
 def _read(client, path, expected, body=None):

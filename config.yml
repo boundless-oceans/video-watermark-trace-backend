@@ -9,6 +9,7 @@ ffmpeg_filter_threads: 0
 probe_timeout_seconds: 30
 import_remux_timeout_seconds: 60
 nvr_disk_reserve_mib: 512
+nvr_devices: []
 export_sample_min_seconds: 30
 asset_retention_hours: 24
 artifact_retention_hours: 24

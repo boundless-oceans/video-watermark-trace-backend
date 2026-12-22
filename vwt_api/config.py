@@ -16,6 +16,55 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
 DEFAULT_OUTBOX_MAX_REPORTS = 10_000
 
 
+def nvr_endpoint(value: str):
+    import httpx
+
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL:
+        raise ValueError("Invalid NVR address") from None
+    if (url.scheme != "https" or not url.host or url.userinfo or url.raw_path != b"/"
+            or url.fragment or url.port == 0 or "\\" in value or "@" in value):
+        raise ValueError("Expected an HTTPS origin")
+    return url
+
+
+class NvrTrack(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    track: str = Field(pattern=r"^[1-9][0-9]{0,9}$")
+    camera_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    search_accounts: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], ...] = ()
+
+    @field_validator("camera_id")
+    @classmethod
+    def printable_camera(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("Invalid camera identifier")
+        return value
+
+
+class NvrDevice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    device_id: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,31}$")
+    origin: str = Field(repr=False)
+    ca: Path | None = Field(default=None, repr=False)
+    tracks: tuple[NvrTrack, ...]
+
+    @field_validator("origin")
+    @classmethod
+    def validate_origin(cls, value: str) -> str:
+        return str(nvr_endpoint(value).copy_with(path="/"))
+
+    @field_validator("tracks")
+    @classmethod
+    def unique_tracks(cls, tracks):
+        if len({t.track for t in tracks}) != len(tracks):
+            raise ValueError("Duplicate NVR track")
+        return tracks
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(
         extra="forbid", frozen=True, validate_default=True, hide_input_in_errors=True,
@@ -32,6 +81,7 @@ class Settings(BaseModel):
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
     nvr_disk_reserve_mib: Annotated[int, Field(strict=True, ge=0)] = 512
+    nvr_devices: tuple[NvrDevice, ...] = ()
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
@@ -42,6 +92,13 @@ class Settings(BaseModel):
     videoseal_device: Literal["auto", "cpu"] = "auto"
     videoseal_experimental_cpu_cache: Annotated[bool, Field(strict=True)] = False
     visible_watermark_text: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)] = "授权调阅"
+
+    @field_validator("nvr_devices")
+    @classmethod
+    def unique_devices(cls, devices):
+        if len({device.device_id for device in devices}) != len(devices):
+            raise ValueError("Duplicate NVR device identifier")
+        return devices
 
     @model_validator(mode="after")
     def validate_cache_device(self) -> "Settings":

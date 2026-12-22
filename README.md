@@ -240,6 +240,30 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 ## 海康 NVR 的 ISAPI 只读检查
 
+### 服务端轨道查询授权
+
+后端内部的 `nvr_catalog.list_tracks` 和 `nvr_catalog.search` 使用预配置的设备与轨道。默认 `nvr_devices: []`。本节配置仅用于服务端查询，网页接口尚未开放。后面的管理员命令行仍单独输入设备凭证。
+
+在本机私有 YAML 配置中设置以下字段，通过 `VWT_CONFIG` 指定配置文件。保留已有的数据目录和其他运行参数。请勿提交现场设备地址、账号编号或凭证。
+
+```yaml
+auth_mode: local
+nvr_devices:
+  - device_id: LAB_A
+    origin: https://nvr.example.test
+    # ca: 'D:\certs\school-ca.pem'
+    tracks:
+      - track: "101"
+        camera_id: LAB-01
+        search_accounts: ["0123456789abcdef0123456789abcdef"]
+```
+
+将示例账号编号换成已启用的本地导出账号编号。每台设备的轨道号须唯一，未填写 `search_accounts` 的轨道默认不可见。查询前再次核对账号状态、角色和轨道授权。查询授权仅允许检索历史时段，调阅和导出仍需单独授权。
+
+设备代号使用大写字母开头，后续可包含大写字母、数字和下划线，最多 32 个字符。服务进程从 `VWT_NVR_LAB_A_USERNAME` 和 `VWT_NVR_LAB_A_PASSWORD` 读取该设备的账号密码，其他设备替换变量名中的 `LAB_A`。缺少凭证时返回 `credentials_unavailable`，不会向设备发送请求。
+
+### 管理员命令行检查
+
 在管理员授权的网络内，使用允许读取设备信息和通道配置的专用账号。此命令独立于 HCNetSDK，仅访问手动指定的一台设备。示例域名需替换为管理方提供、与设备证书匹配的 HTTPS 地址。
 
 ```powershell

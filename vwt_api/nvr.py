@@ -71,7 +71,7 @@ class FixtureRecorder:
 
 
 def import_segment(recorder: Recorder, query: Segment, data_dir: Path, root: Path, *,
-                   camera_id: str | None = None) -> recordings.Recording:
+                   camera_id: str | None = None, origin: str | None = None) -> recordings.Recording:
     if recorder.search(query).count(query) != 1:
         raise ValueError("Select exactly one complete segment")
     root = recordings.validate_recordings_root(data_dir, root)
@@ -83,7 +83,9 @@ def import_segment(recorder: Recorder, query: Segment, data_dir: Path, root: Pat
         if expected <= 0 or output.stat().st_size != expected:
             raise ValueError("Incomplete download")
         camera = query.channel if camera_id is None else camera_id
-        return recordings.register_recording(data_dir, root, output.name, camera, query.start, query.end)
+        source = (origin, query.channel) if origin is not None else None
+        return recordings.register_recording(data_dir, root, output.name, camera, query.start, query.end,
+                                             nvr_source=source)
     except BaseException:
         output.unlink(missing_ok=True)
         raise

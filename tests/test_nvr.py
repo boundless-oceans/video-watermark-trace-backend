@@ -1,5 +1,7 @@
 import json
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -30,6 +32,37 @@ class NvrTests(unittest.TestCase):
 
     def ingest(self, device):
         return nvr.import_segment(device, self.query, self.data, self.root)
+
+    def test_parallel_repeat_keeps_one_file_and_registration(self):
+        def ingest():
+            try:
+                return nvr.import_segment(self.device, self.query, self.data, self.root, origin="https://a/"), False
+            except recordings.AlreadyImported as previous:
+                return previous.recording, True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: ingest(), range(2)))
+        self.assertEqual(results[0][0], results[1][0])
+        self.assertCountEqual([reused for _, reused in results], [True, False])
+        self.assertEqual(len(list(self.root.iterdir())), 1)
+
+    def test_source_time_camera_and_content_are_independent(self):
+        def ingest(origin="https://a/", query=self.query, camera="LAB"):
+            self.device.files[query] = "one.mp4"
+            return nvr.import_segment(self.device, query, self.data, self.root, origin=origin, camera_id=camera)
+
+        first = ingest()
+        utc = nvr._segment(self.query.channel, "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z")
+        with self.assertRaises(recordings.AlreadyImported) as repeat:
+            ingest(query=utc)
+        self.assertEqual(repeat.exception.recording, first)
+        entries = [first, ingest(origin="https://b/"), ingest(camera="OTHER"),
+                   ingest(query=replace(self.query, channel="02")),
+                   ingest(query=replace(self.query, end=self.query.end.replace(minute=2)))]
+        (self.manifest.parent / "one.mp4").write_bytes(b"changed")
+        entries.append(ingest())
+        self.assertEqual(len({entry.recording_id for entry in entries}), 6)
+        self.assertEqual(len(list(self.root.iterdir())), 6)
 
     def test_search_half_open_by_channel_and_refuse_partial_import(self):
         second = self.row | dict(start=self.row["end"], end="2026-01-01T08:02:00+08:00")

@@ -272,9 +272,17 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
                 return search_recordings(client, query)
             recorder = IsapiRecorder(client, import_settings)
             recordings.initialize_recordings(import_settings.data_dir)
-            entry = import_segment(recorder, query, import_settings.data_dir,
-                                   import_settings.recordings_root, camera_id=camera)
-            return {"status": "import_complete", "recording_id": entry.recording_id,
+            try:
+                entry = import_segment(recorder, query, import_settings.data_dir,
+                                       import_settings.recordings_root, camera_id=camera,
+                                       origin=str(client.base_url))
+                reused = False
+            except recordings.AlreadyImported as previous:
+                entry = previous.recording
+                reused = True
+            except recordings.RecordingUnavailable:
+                return failure("previous_import_unavailable")
+            return {"status": "import_complete", "reused": reused, "recording_id": entry.recording_id,
                     "camera_id": entry.camera_id, "track": query.channel,
                     "start": _utc(entry.starts_at), "end": _utc(entry.ends_at)}
     except KeyboardInterrupt:

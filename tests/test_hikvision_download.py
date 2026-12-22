@@ -71,6 +71,23 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(self.run_import(denied), {"stage": "download", "status": "http_403"})
         self.assert_empty()
 
+    def test_repeat_import_rechecks_original_and_reports_reuse(self):
+        def download(request):
+            return httpx.Response(200, headers={"Content-Length": "5"}, stream=httpx.ByteStream(b"video"))
+
+        with patch.object(api, "_search", return_value={self.query: {URI}}), \
+                patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")):
+            first = self.run_import(download)
+            self.assertFalse(first["reused"])
+            original, = self.library.iterdir()
+            self.assertEqual(self.run_import(download), first | {"reused": True})
+            self.assertEqual(list(self.library.iterdir()), [original])
+            original.unlink()
+            self.assertEqual(self.run_import(download), {"status": "previous_import_unavailable", "stage": "storage"})
+            self.assertFalse(list(self.library.iterdir()))
+        with open_database(self.settings.data_dir) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 1)
+
     def test_interrupted_stream_removes_partial_files(self):
         before = set(self.settings.data_dir.iterdir())
         for error, status in [(httpx.ReadTimeout, "timeout"), (httpx.ReadError, "read_failed"),

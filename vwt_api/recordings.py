@@ -1,5 +1,7 @@
 """Catalog of sealed server recordings and explicit personal account grants."""
 
+import hashlib
+import json
 import os
 import sqlite3
 import stat
@@ -26,6 +28,14 @@ class Recording:
     camera_id: str
     starts_at: datetime
     ends_at: datetime
+
+
+class AlreadyImported(Exception):
+    """The verified original should be kept and the incoming copy discarded."""
+
+    def __init__(self, recording: Recording):
+        self.recording = recording
+        super().__init__(recording.recording_id)
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,12 @@ def initialize_recordings(data_dir: Path) -> None:
                 account_id TEXT NOT NULL REFERENCES local_accounts(account_id),
                 recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
                 PRIMARY KEY (account_id, recording_id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS nvr_imports (
+                import_key TEXT PRIMARY KEY NOT NULL,
+                recording_id TEXT NOT NULL UNIQUE REFERENCES recordings(recording_id)
             )
         """)
         initialize_recording_sources(db)
@@ -158,8 +174,16 @@ def _checked_source(
             raise ValueError("Recording file changed during reading.")
 
 
+def _content_digest(stream: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def register_recording(data_dir: Path, root: Path, relative_path: str, camera_id: str,
-                       starts_at: datetime, ends_at: datetime) -> Recording:
+                       starts_at: datetime, ends_at: datetime, *,
+                       nvr_source: tuple[str, str] | None = None) -> Recording:
     camera = camera_id.strip()
     if not 1 <= len(camera) <= 80 or any(ord(char) < 32 or ord(char) == 127 for char in camera_id):
         raise ValueError("Invalid camera identifier.")
@@ -167,15 +191,37 @@ def register_recording(data_dir: Path, root: Path, relative_path: str, camera_id
     if start >= end:
         raise ValueError("Recording end must be later than start.")
     try:
-        with _checked_source(data_dir, root, relative_path) as (_, version):
-            pass
+        with _checked_source(data_dir, root, relative_path) as (stream, version):
+            if nvr_source is not None:
+                digest = _content_digest(stream)
+                fields = [*nvr_source, camera, start.isoformat(), end.isoformat(), digest]
+                key = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
     except (OSError, RuntimeError):
         raise ValueError("Recording source is unavailable.") from None
     recording_id = uuid4().hex
+    existing = None
     with open_database(data_dir) as db, db:
-        db.execute("INSERT INTO recordings VALUES (?, ?, ?, ?, ?, ?)",
-                   (recording_id, camera, start.isoformat(timespec="microseconds"),
-                    end.isoformat(timespec="microseconds"), relative_path, version))
+        if nvr_source is not None:
+            # Serialize competing registrations, keeping large file reads outside the lock.
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("""
+                SELECT r.* FROM nvr_imports AS i JOIN recordings AS r USING (recording_id)
+                WHERE i.import_key = ?
+            """, (key,)).fetchone()
+        if existing is None:
+            db.execute("INSERT INTO recordings VALUES (?, ?, ?, ?, ?, ?)",
+                       (recording_id, camera, start.isoformat(timespec="microseconds"),
+                        end.isoformat(timespec="microseconds"), relative_path, version))
+            if nvr_source is not None:
+                db.execute("INSERT INTO nvr_imports VALUES (?, ?)", (key, recording_id))
+    if existing is not None:
+        try:
+            with _checked_source(data_dir, root, existing["relative_path"], existing["file_version"]) as (old, _):
+                if _content_digest(old) != digest:
+                    raise ValueError("Content changed.")
+        except (OSError, ValueError, RuntimeError):
+            raise RecordingUnavailable("Previous import is unavailable.") from None
+        raise AlreadyImported(_entry(existing))
     return Recording(recording_id, camera, start, end)
 
 

@@ -341,6 +341,14 @@ New-Item -ItemType Directory -Force -Path .\data\usb-outbox
 python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http://127.0.0.1:8000 --outbox .\data\usb-outbox
 ```
 
+**检查积压**　在另一终端执行以下命令，目录与监听器的 `--outbox` 保持一致。监听器停止后也可查询，无需插盘或提供终端凭证。命令只读本地队列，不启动补发。
+
+```powershell
+python -m vwt_api.observation_outbox --status .\data\usb-outbox
+```
+
+`pending_count` 包括已发出但未确认的报告。`first_observed_at` 是队首报告的 UTC 观察时间，按入队顺序取值。队列为空时返回 `empty`、0 和 `null`，仅表示本机没有待发报告。服务端是否匹配成品请另查命中记录。数据库缺失、读取失败或队首报告无效时返回 `outbox_unavailable` 并以退出码 1 结束，不创建新库。
+
 监听器先将报告写入终端本地的 `observations.sqlite3`，输出 `observation_queued`。后台按入队顺序发送，收到 204 后移除待发记录。网络或 503 错误在短重试后输出 `observation_deferred`，从 2 秒开始加倍等待，最长 60 秒。等待期间继续监听。程序重启时使用相同目录、服务器地址和凭证，即使尚未插盘也会补发。服务器已经入库但确认丢失时，原报告编号可避免重复登记。
 
 队列含文件摘要、观察时间、卷指纹前缀、服务器地址和凭证编号，不保存令牌、视频或文件名。请限制目录访问并留意可用空间。认证被拒、报告冲突或队列故障时监听停止，已入队的未确认报告保留。尚未入队的通知无法在重启后恢复。

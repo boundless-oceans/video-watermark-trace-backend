@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from vwt_api import removable_watch as monitor
 from vwt_api.errors import ApiError
-from vwt_api.observation_outbox import ObservationOutbox
+from vwt_api.observation_outbox import ObservationOutbox, main, pending_status
 from vwt_api.terminal_audit import ObservationReport
 
 
@@ -28,6 +28,20 @@ class OutboxTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "observations.sqlite3")) as db:
             return db.execute("SELECT report_id FROM pending ORDER BY sequence").fetchall()
 
+    def test_status_never_creates_missing_queue_or_discloses_invalid_payload(self):
+        with patch("builtins.print") as output:
+            self.assertEqual(main(["--status", str(self.root)]), 1)
+            output.assert_called_once_with('{"status": "outbox_unavailable"}')
+        self.assertFalse(list(self.root.iterdir()))
+        queue = self.queue(Mock())
+        queue.enqueue(self.item)
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute("UPDATE pending SET payload='private-invalid-report'")
+        with patch("builtins.print") as output:
+            self.assertEqual(main(["--status", str(self.root)]), 1)
+            output.assert_called_once_with('{"status": "outbox_unavailable"}')
+        self.assertEqual(self.pending(), [(self.item.report_id,)])
+
     def test_reduced_capacity_keeps_backlog_until_below_limit(self):
         queue = self.queue(Mock())
         second = self.item.model_copy(update={"report_id": "2"*32})
@@ -37,6 +51,9 @@ class OutboxTests(unittest.TestCase):
         smaller = ObservationOutbox(self.root, "https://example.test", "1"*32, received.append,
                                      Mock(), max_reports=1)
         self.assertTrue(smaller.full)
+        self.assertEqual(pending_status(self.root), {
+            "status": "pending", "pending_count": 2, "first_observed_at": "2026-01-01T00:00:00+00:00",
+        })
         with self.assertRaises(ApiError) as error:
             smaller.enqueue(self.item.model_copy(update={"report_id": "3"*32}))
         self.assertEqual(error.exception.code, "outbox_full")

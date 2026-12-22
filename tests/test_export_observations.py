@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from vwt_api import accounts, jobs, removable_watch, terminal_audit as audit
 from vwt_api.errors import ApiError
+from vwt_api.observation_outbox import ObservationOutbox, pending_status
 from vwt_api.storage import open_database
 
 
@@ -38,6 +39,45 @@ class ObservationTests(unittest.TestCase):
             report_id="1" * 32, observed_at="2026-12-01T08:00:00+08:00",
             fingerprint_prefix="b" * 12, size_bytes=5, sha256="a" * 64,
         ) | changes))
+
+    def test_restart_after_lost_ack_and_rotation_preserves_receipt_and_order(self):
+        folder = (self.root / "scope").resolve()
+        base = "https://example.test"
+
+        def lost_ack(item):
+            self.assertTrue(audit.accept_observation(self.root, self.credential["token"], item))
+            raise ApiError(503, "delivery_unconfirmed", "response lost")
+
+        queue = ObservationOutbox(folder, base, self.credential["credential_id"], lost_ack, lambda **kw: None)
+        queue.enqueue(self.report())
+        queue.enqueue(self.report(report_id="2" * 32, observed_at="2026-12-01T00:01:00Z"))
+        with self.assertRaises(ApiError):
+            queue._deliver_one()
+        self.assertEqual(pending_status(folder)["pending_count"], 2)
+        first, = audit.list_observations(self.root, "11111111").items
+        audit.revoke_credential(self.root, self.credential["credential_id"])
+        new = audit.issue_credential(self.root, self.terminal, 1)
+
+        def verify(previous):
+            audit.check_observation_binding(self.root, new["token"],
+                                            audit.ObservationBindingCheck(previous_credential_id=previous))
+            return True
+
+        accepted = []
+
+        def send(item):
+            accepted.append(audit.accept_observation(self.root, new["token"], item))
+
+        resumed = ObservationOutbox(folder, base, new["credential_id"], send, lambda **kw: None,
+                                    verify_previous=verify)
+        self.assertTrue(resumed._deliver_one())
+        self.assertEqual(pending_status(folder)["first_observed_at"], "2026-12-01T00:01:00+00:00")
+        self.assertTrue(resumed._deliver_one())
+        self.assertEqual(accepted, [False, True])
+        self.assertEqual(pending_status(folder), {"status": "empty", "pending_count": 0, "first_observed_at": None})
+        records = audit.list_observations(self.root, "11111111").items
+        self.assertEqual(len(records), 2)
+        self.assertIn(first.event_id, [item.event_id for item in records])
 
     def test_concurrent_reports_match_all_candidates_once(self):
         token = self.credential["token"]

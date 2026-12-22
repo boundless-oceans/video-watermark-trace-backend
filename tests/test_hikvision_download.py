@@ -56,6 +56,44 @@ class DownloadTests(unittest.TestCase):
         with open_database(self.settings.data_dir) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 0)
 
+    def run_import(self, handler):
+        client = httpx.Client(base_url="https://nvr.test", transport=httpx.MockTransport(handler))
+        with patch.object(httpx, "Client", return_value=client):
+            return api.run("https://nvr.test", "test", "secret", None, 5, self.query,
+                           import_settings=self.settings, camera="LAB-01")
+
+    def test_permission_failure_identifies_request(self):
+        def denied(request):
+            return httpx.Response(403, text="private device response")
+
+        self.assertEqual(self.run_import(denied), {"stage": "search", "status": "http_403"})
+        with patch.object(api, "_search", return_value={self.query: {URI}}):
+            self.assertEqual(self.run_import(denied), {"stage": "download", "status": "http_403"})
+        self.assert_empty()
+
+    def test_interrupted_stream_removes_partial_files(self):
+        before = set(self.settings.data_dir.iterdir())
+        for error, status in [(httpx.ReadTimeout, "timeout"), (httpx.ReadError, "read_failed"),
+                              (httpx.RemoteProtocolError, "incomplete_response"), (KeyboardInterrupt, "cancelled")]:
+            class BrokenStream(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield b"x" * 65536
+                    raise error("private details")
+
+            def interrupted(request):
+                return httpx.Response(200, headers={"Content-Length": "70000"}, stream=BrokenStream())
+
+            with self.subTest(status=status), patch.object(api, "_search", return_value={self.query: {URI}}):
+                self.assertEqual(self.run_import(interrupted), {"stage": "download", "status": status})
+                self.assert_empty()
+                self.assertEqual(set(self.settings.data_dir.iterdir()), before)
+
+    def test_missing_ca_fails_before_connecting(self):
+        with patch.object(httpx, "Client") as client:
+            result = api.run("https://nvr.test", "test", "secret", self.library / "missing.pem", 5)
+            client.assert_not_called()
+        self.assertEqual(result, {"stage": "certificate", "status": "ca_unavailable"})
+
     def test_complete_segment_registered_without_grants(self):
         with patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")):
             entry = self.ingest()

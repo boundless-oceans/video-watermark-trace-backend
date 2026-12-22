@@ -1,4 +1,4 @@
-"""Read device details or search historical recordings on one authorized recorder."""
+"""Inspect an authorized recorder, search recordings or import a selected segment."""
 
 import argparse
 import getpass
@@ -76,9 +76,11 @@ def _field(root, name):
     return value
 
 
-def inspect_device(client):
+def inspect_device(client, *, on_channels=None):
     info = _read(client, INFO, "DeviceInfo")
     result = {"model": _field(info, "model"), "firmware": _field(info, "firmwareVersion")}
+    if on_channels:
+        on_channels()
     try:
         channels = _read(client, CHANNELS, "InputProxyChannelList")
         ids = set()
@@ -90,7 +92,7 @@ def inspect_device(client):
                 raise ProbeError("invalid_channel_id")
             ids.add(int(value))
     except ProbeError as exc:
-        return {**result, "status": "channels_unavailable", "reason": str(exc)}
+        return {**result, "status": "channels_unavailable", "reason": str(exc), "stage": "channels"}
     return {**result, "status": "read_complete", "input_ids": sorted(ids)}
 
 
@@ -197,25 +199,31 @@ class IsapiRecorder:
         self.client = client
         self.settings = settings
         self.matches = {}
+        self.stage = "storage"
 
     def search(self, query):
+        self.stage = "search"
         self.matches = _search(self.client, query)
         if query not in self.matches:
             raise ProbeError("exact_segment_required")
+        self.stage = "storage"
         return list(self.matches)
 
     def download(self, segment, target):
         from .assets import MAX_FILE_BYTES, prepare_staged_media
 
+        self.stage = "selection"
         candidates = self.matches.get(segment, set())
         if len(candidates) != 1:
             raise ProbeError("ambiguous_recording")
         uri, = candidates
         body = _download_body(uri, self.client.base_url.host, segment)
         headers = {"Content-Type": "application/xml", "Accept-Encoding": "identity"}
+        self.stage = "storage"
         with TemporaryDirectory(dir=self.settings.data_dir) as tmp:
             staging = Path(tmp)
             raw = staging / "download.bin"
+            self.stage = "download"
             with self.client.stream("POST", DOWNLOAD, content=body, headers=headers) as response:
                 if response.status_code != 200:
                     raise ProbeError(f"http_{response.status_code}")
@@ -230,43 +238,65 @@ class IsapiRecorder:
                         out.write(chunk)
                     if out.tell() != expected:
                         raise ProbeError("incomplete_download")
+            self.stage = "media"
             media = prepare_staged_media(raw, self.settings)
             if media.container != "mp4":
                 raise ProbeError("unsupported_container")
             if media.size > MAX_FILE_BYTES:
                 raise ProbeError("invalid_download_size")
+            self.stage = "storage"
             with media.path.open("rb") as source:
                 shutil.copyfileobj(source, target)
             return media.size
 
 
 def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None):
+    recorder = None
+    stage = "certificate"
+
+    def failure(status):
+        return {"status": status, "stage": recorder.stage if recorder else stage}
+
+    def reading_channels():
+        nonlocal stage
+        stage = "channels"
+
     try:
         context = ssl.create_default_context(cafile=ca)
+        stage = "device" if query is None else "search"
         with httpx.Client(base_url=origin, auth=httpx.DigestAuth(username, password), verify=context,
                           timeout=timeout, trust_env=False, follow_redirects=False) as client:
             if import_settings is None:
-                return inspect_device(client) if query is None else search_recordings(client, query)
+                if query is None:
+                    return inspect_device(client, on_channels=reading_channels)
+                return search_recordings(client, query)
+            recorder = IsapiRecorder(client, import_settings)
             recordings.initialize_recordings(import_settings.data_dir)
-            entry = import_segment(IsapiRecorder(client, import_settings), query, import_settings.data_dir,
+            entry = import_segment(recorder, query, import_settings.data_dir,
                                    import_settings.recordings_root, camera_id=camera)
             return {"status": "import_complete", "recording_id": entry.recording_id,
                     "camera_id": entry.camera_id, "track": query.channel,
                     "start": _utc(entry.starts_at), "end": _utc(entry.ends_at)}
+    except KeyboardInterrupt:
+        return failure("cancelled")
     except ApiError as exc:
-        return {"status": exc.code}
+        return failure(exc.code)
     except sqlite3.Error:
-        return {"status": "storage_unavailable"}
+        return failure("storage_unavailable")
     except httpx.RemoteProtocolError:
-        return {"status": "incomplete_response"}
+        return failure("incomplete_response")
     except ProbeError as exc:
-        return {"status": str(exc)}
+        return failure(str(exc))
     except httpx.TimeoutException:
-        return {"status": "timeout"}
+        return failure("timeout")
     except httpx.ConnectError as exc:
-        return {"status": "tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed"}
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, NotImplementedError, OSError):
-        return {"status": "request_failed"}
+        return failure("tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed")
+    except httpx.ReadError:
+        return failure("read_failed")
+    except OSError:
+        return failure("ca_unavailable" if stage == "certificate" else "storage_unavailable")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, NotImplementedError, OverflowError):
+        return failure("request_failed")
 
 
 def main(argv=None):

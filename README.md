@@ -282,6 +282,21 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "
 
 成功时 `import_complete` 返回 `recording_id`。入库保留原始画面，调阅与导出须分别使用 `recording_cli grant-playback` 和 `recording_cli grant` 授权，生成成品时再嵌入水印。
 
+### ISAPI 现场排查
+
+失败时先看 `stage`，再看 `status`。例如 `{"status":"http_403","stage":"download"}` 表示查询已通过，录像机拒绝了下载请求。请向管理员核对该轨道的下载权限。
+
+| stage | 建议检查 |
+| --- | --- |
+| `certificate` | `ca_unavailable` 时核对本机 CA 文件路径、读取权限和 PEM 格式。 |
+| `device` / `channels` | 分别对应设备信息和输入通道。遇到 `channels_unavailable` 时查看 `reason`。 |
+| `search` / `selection` | 检查录像查询权限、完整时段和回放地址对应的主机及轨道。 |
+| `download` | `timeout`、`read_failed` 或 `incomplete_response` 时检查连接和设备响应。传输时按 Ctrl+C 取消会返回 `cancelled`。 |
+| `media` | 检查 FFprobe、FFmpeg 及设备返回的容器与编码。 |
+| `storage` | 检查录像库、数据目录、剩余空间和数据库可用性。 |
+
+传输中断后重新执行会从头下载。成功登记后再次导入同一时段会生成新记录，重试前先核对已有录像编号。
+
 ## 海康设备网络 SDK 离线预检
 
 Windows 后端主机使用与 Python 位数一致的官方设备网络 SDK。完整解压到仓库外、普通用户不能随意替换文件的本地目录，保留依赖 DLL 和组件目录。只选择可信安装包，以下命令会执行其中的原生代码。无需录像机地址、设备密码或管理员权限。

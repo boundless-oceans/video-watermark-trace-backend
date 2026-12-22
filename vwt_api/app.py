@@ -37,8 +37,9 @@ from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
 )
-from .terminal_audit import (ArtifactId, TerminalEvent, TerminalEventInput, TerminalEventPage, check_terminal_write,
-                             ObservationPage, initialize_terminal_audit, list_events, list_observations, record_event)
+from .terminal_audit import (ArtifactId, ObservationPage, ObservationReport, TerminalEvent, TerminalEventInput,
+                             TerminalEventPage, accept_observation, check_terminal_write, initialize_terminal_audit,
+                             list_events, list_observations, record_event)
 
 
 terminal_bearer = HTTPBearer(auto_error=False, scheme_name="TerminalBearer")
@@ -542,6 +543,31 @@ def create_app() -> FastAPI:
         if "trace:read" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
         return await run_in_threadpool(get_trace, settings.data_dir, trace_id)
+
+    @app.post("/api/v1/terminal-observations", operation_id="reportTerminalObservation",
+              status_code=204, response_class=Response, responses={
+                  401: {"model": UnauthorizedError, "description": "unauthorized"},
+                  403: {"description": "forbidden"},
+                  409: {"description": "observation_conflict"},
+                  422: {"description": "invalid_request"},
+                  503: {"model": ServiceUnavailableError, "description": "service_unavailable"},
+              })
+    async def report_terminal_observation(
+        report: ObservationReport,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(terminal_bearer)],
+    ) -> Response:
+        if credentials is None or settings.auth_mode != "local":
+            raise Unauthorized
+        try:
+            await run_in_threadpool(accept_observation, settings.data_dir, credentials.credentials, report)
+        except ApiError as error:
+            if error.status == 401:
+                raise Unauthorized from None
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "终端上报暂不可用。") from None
+        # Acknowledgement must not reveal whether the content was registered.
+        return Response(status_code=204)
 
     @app.post("/api/v1/terminal-events", operation_id="recordTerminalEvent", status_code=201,
               response_model_exclude_unset=True, responses={

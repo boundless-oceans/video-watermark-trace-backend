@@ -64,6 +64,47 @@ class TerminalAuditTests(unittest.TestCase):
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
 
+    def test_remote_observation_keeps_matching_private_and_retries_safe(self):
+        spec = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
+        path = "/api/v1/terminal-observations"
+        body = json.loads(spec.read_text(encoding="utf-8"))["paths"][path]["post"]["requestBody"][
+            "content"]["application/json"]["example"]
+        headers = {"Authorization": "Bearer " + self.issued["token"]}
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=?, artifact_sha256=?",
+                       (body["size_bytes"], body["sha256"]))
+        miss = body | {"report_id": uuid4().hex, "size_bytes": 10}
+        for payload in (miss, body, body, miss):
+            response = self.client.post(path, json=payload, headers=headers)
+            self.assertEqual((response.status_code, response.content), (204, b""))
+        token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+        personal = {"Authorization": "Bearer " + token}
+        page = self.client.get(f"/api/v1/traces/{self.trace}/export-observations", headers=personal)
+        item, = page.json()["items"]
+        self.assertEqual(item["terminal_id"], self.terminal_id)
+        self.assertEqual(item["fingerprint_prefix"], body["fingerprint_prefix"])
+        self.assertNotIn(body["sha256"], page.text)
+        self.assertEqual(self.query().json()["items"], [])
+        sim = terminal_audit.register_terminal(self.data, self.exporter.account_id, "simulation")
+        simulated = terminal_audit.issue_credential(self.data, sim, 1)["token"]
+        for auth, payload, status, code in (
+            ({}, body, 401, "unauthorized"),
+            (personal, body, 401, "unauthorized"),
+            ({"Authorization": "Bearer " + simulated}, body, 403, "forbidden"),
+            (headers, body | {"size_bytes": 10}, 409, "observation_conflict"),
+            (headers, body | {"trace_id": self.trace}, 422, "invalid_request"),
+            (headers, body | {"observed_at": "2026-01-01T00:00:00"}, 422, "invalid_request"),
+        ):
+            response = self.client.post(path, json=payload, headers=auth)
+            self.assertEqual((response.status_code, response.json()["error"]["code"]), (status, code))
+            self.assertNotIn(body["sha256"], response.text)
+        with patch("vwt_api.app.accept_observation", side_effect=sqlite3.OperationalError("private")):
+            response = self.client.post(path, json=body, headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("private", response.text)
+        terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+        self.assertEqual(self.client.post(path, json=body, headers=headers).status_code, 401)
+
     def test_observation_access_and_pagination(self):
         route = f"/api/v1/traces/{self.trace}/export-observations"
         def headers(person):
@@ -272,6 +313,7 @@ class TerminalAuditTests(unittest.TestCase):
             self.assertTrue(response["required"])
             self.assertEqual(response["schema"]["pattern"], request["schema"]["pattern"])
         for route, method in (("/api/v1/terminal-events", "post"),
+                              ("/api/v1/terminal-observations", "post"),
                               ("/api/v1/traces/{trace_id}/export-observations", "get"),
                               ("/api/v1/traces/{trace_id}/terminal-events", "get")):
             for key in ("operationId", "security"):

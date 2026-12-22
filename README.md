@@ -268,6 +268,20 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "
 
 当前用模拟 HTTPS 设备验证，现场仍需将结果与录像机本地回放时间及通道逐项对照。
 
+### 下载并登记单段录像
+
+先配置受控录像目录 `recordings_root`，确认设备账号有下载权限。选取上一步 `items` 中的一条完整记录，将它的起止时间和轨道号填入命令。以下示例将设备轨道 `101` 登记为本地机位 `LAB-01`。
+
+```powershell
+python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "2026-12-19T10:00:00+08:00" --end "2026-12-19T10:00:06+08:00" --import-as LAB-01
+```
+
+只有指定 `--import-as` 才会下载。工具重新查询该时段，找不到完整匹配时返回 `exact_segment_required`，同一时段对应多个回放地址时返回 `ambiguous_recording`。工具核对回放地址的主机和轨道，将地址提交给同一台录像机的 HTTPS 下载接口，不直接连接 RTSP。
+
+首版要求设备提供 `Content-Length`，下载文件和入库 MP4 各自最多 512 MiB。下载后核对字节数并探测媒体格式，兼容的 MPEG-PS 录像先转封装。下载或校验失败时清理本次临时文件和未登记的副本。
+
+成功时 `import_complete` 返回 `recording_id`。入库保留原始画面，调阅与导出须分别使用 `recording_cli grant-playback` 和 `recording_cli grant` 授权，生成成品时再嵌入水印。
+
 ## 海康设备网络 SDK 离线预检
 
 Windows 后端主机使用与 Python 位数一致的官方设备网络 SDK。完整解压到仓库外、普通用户不能随意替换文件的本地目录，保留依赖 DLL 和组件目录。只选择可信安装包，以下命令会执行其中的原生代码。无需录像机地址、设备密码或管理员权限。

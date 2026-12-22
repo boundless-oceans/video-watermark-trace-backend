@@ -185,11 +185,17 @@ def prepare_media(
     if size == 0:
         raise invalid_request()
 
+    return prepare_staged_media(staged, settings, recording, digest.hexdigest() if digest is not None else None)
+
+
+def prepare_staged_media(staged: Path, settings: Settings, recording: Recording | None = None,
+                         source_sha256: str | None = None) -> PreparedMedia:
+    """Probe a complete, size-checked file in its private staging directory."""
     container, codec = probe_video(
         staged, settings.ffprobe, settings.probe_timeout_seconds, allow_dhav=recording is not None,
     )
     if container in {"mpeg", "dhav"}:
-        normalized = staging / "normalized.mp4"
+        normalized = staged.parent / "normalized.mp4"
         remux_recording(staged, normalized, settings, input_format=container)
         normalized_container, normalized_codec = probe_video(
             normalized, settings.ffprobe, settings.probe_timeout_seconds,
@@ -198,9 +204,7 @@ def prepare_media(
             raise ApiError(422, "media_probe_failed", "转封装结果无法作为保留原视频编码的 MP4 使用。")
         container = normalized_container
         staged = normalized
-        size = staged.stat().st_size
-    return PreparedMedia(staged, container, codec, size, recording,
-                         digest.hexdigest() if digest is not None else None)
+    return PreparedMedia(staged, container, codec, staged.stat().st_size, recording, source_sha256)
 
 
 def _register_source(

@@ -3,21 +3,28 @@
 import argparse
 import getpass
 import json
+import shutil
+import sqlite3
 import ssl
 import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
 
 from .config import load_settings
-from .nvr import Segment
+from .nvr import Segment, import_segment
+from . import recordings
+from .errors import ApiError
 
 INFO = "/ISAPI/System/deviceInfo"
 CHANNELS = "/ISAPI/ContentMgmt/InputProxy/channels"
 SEARCH = "/ISAPI/ContentMgmt/search"
+DOWNLOAD = "/ISAPI/ContentMgmt/download"
 PAGE_SIZE = 40
 MAX_PAGES = 25
 MAX_XML = 1024 * 1024
@@ -138,32 +145,120 @@ def _page(root, search_id, track):
     return segments, status == "MORE"
 
 
-def search_recordings(client, query):
+def _search(client, query):
     search_id = str(uuid4())
     offset = 0
-    seen = set()
+    seen = {}
     for _ in range(MAX_PAGES):
         body = _search_body(query, search_id, offset)
         root = _read(client, SEARCH, "CMSearchResult", body)
         segments, more = _page(root, search_id, query.channel)
-        if more and seen.issuperset(segments):
+        if more and all(segment in seen for segment in segments):
             raise ProbeError("search_stalled")
-        seen.update(segments)
+        for segment, item in zip(segments, root.findall("{*}matchList/{*}searchMatchItem"), strict=True):
+            if segment == query:
+                uris = item.findall("{*}mediaSegmentDescriptor/{*}playbackURI")
+                value = (uris[0].text or "").strip() if len(uris) == 1 else ""
+                seen.setdefault(segment, set()).add(value)
+            else:
+                seen.setdefault(segment, set())
         offset += len(segments)
         if not more:
-            items = [{"start": _utc(s.start), "end": _utc(s.end)}
-                     for s in sorted(seen, key=lambda s: (s.start, s.end))
-                     if s.start < query.end and s.end > query.start]
-            return {"status": "search_complete", "track": query.channel, "items": items}
+            return seen
     raise ProbeError("search_limit")
 
 
-def run(origin, username, password, ca, timeout, query=None):
+def search_recordings(client, query):
+    items = [{"start": _utc(s.start), "end": _utc(s.end)}
+             for s in sorted(_search(client, query), key=lambda s: (s.start, s.end))
+             if s.start < query.end and s.end > query.start]
+    return {"status": "search_complete", "track": query.channel, "items": items}
+
+
+def _download_body(uri, host, segment):
+    if not uri or len(uri) > 4096 or not uri.isprintable():
+        raise ProbeError("invalid_playback_uri")
+    parsed = urlsplit(uri)
+    if (parsed.scheme != "rtsp" or parsed.hostname != host or parsed.username is not None
+            or parsed.fragment or parsed.path.rstrip("/").lower() != f"/streaming/tracks/{segment.channel}"):
+        raise ProbeError("invalid_playback_uri")
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    for key, instant in (("starttime", segment.start), ("endtime", segment.end)):
+        compact = instant.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        if key in params and params[key] not in ([_utc(instant)], [compact]):
+            raise ProbeError("playback_time_mismatch")
+    root = ET.Element("downloadRequest", version="1.0", xmlns="http://www.isapi.org/ver20/XMLSchema")
+    ET.SubElement(root, "playbackURI").text = uri
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+class IsapiRecorder:
+    def __init__(self, client, settings):
+        self.client = client
+        self.settings = settings
+        self.matches = {}
+
+    def search(self, query):
+        self.matches = _search(self.client, query)
+        if query not in self.matches:
+            raise ProbeError("exact_segment_required")
+        return list(self.matches)
+
+    def download(self, segment, target):
+        from .assets import MAX_FILE_BYTES, prepare_staged_media
+
+        candidates = self.matches.get(segment, set())
+        if len(candidates) != 1:
+            raise ProbeError("ambiguous_recording")
+        uri, = candidates
+        body = _download_body(uri, self.client.base_url.host, segment)
+        headers = {"Content-Type": "application/xml", "Accept-Encoding": "identity"}
+        with TemporaryDirectory(dir=self.settings.data_dir) as tmp:
+            staging = Path(tmp)
+            raw = staging / "download.bin"
+            with self.client.stream("POST", DOWNLOAD, content=body, headers=headers) as response:
+                if response.status_code != 200:
+                    raise ProbeError(f"http_{response.status_code}")
+                length = response.headers.get("content-length", "")
+                if not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_FILE_BYTES:
+                    raise ProbeError("invalid_download_size")
+                expected = int(length)
+                with raw.open("xb") as out:
+                    for chunk in response.iter_raw(chunk_size=65536):
+                        if out.tell() + len(chunk) > expected:
+                            raise ProbeError("incomplete_download")
+                        out.write(chunk)
+                    if out.tell() != expected:
+                        raise ProbeError("incomplete_download")
+            media = prepare_staged_media(raw, self.settings)
+            if media.container != "mp4":
+                raise ProbeError("unsupported_container")
+            if media.size > MAX_FILE_BYTES:
+                raise ProbeError("invalid_download_size")
+            with media.path.open("rb") as source:
+                shutil.copyfileobj(source, target)
+            return media.size
+
+
+def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None):
     try:
         context = ssl.create_default_context(cafile=ca)
         with httpx.Client(base_url=origin, auth=httpx.DigestAuth(username, password), verify=context,
                           timeout=timeout, trust_env=False, follow_redirects=False) as client:
-            return inspect_device(client) if query is None else search_recordings(client, query)
+            if import_settings is None:
+                return inspect_device(client) if query is None else search_recordings(client, query)
+            recordings.initialize_recordings(import_settings.data_dir)
+            entry = import_segment(IsapiRecorder(client, import_settings), query, import_settings.data_dir,
+                                   import_settings.recordings_root, camera_id=camera)
+            return {"status": "import_complete", "recording_id": entry.recording_id,
+                    "camera_id": entry.camera_id, "track": query.channel,
+                    "start": _utc(entry.starts_at), "end": _utc(entry.ends_at)}
+    except ApiError as exc:
+        return {"status": exc.code}
+    except sqlite3.Error:
+        return {"status": "storage_unavailable"}
+    except httpx.RemoteProtocolError:
+        return {"status": "incomplete_response"}
     except ProbeError as exc:
         return {"status": str(exc)}
     except httpx.TimeoutException:
@@ -181,10 +276,11 @@ def main(argv=None):
     parser.add_argument("--track", help="录像轨道编号，须与 --start、--end 同时指定")
     parser.add_argument("--start", help="开始时间，含时区，精确到秒")
     parser.add_argument("--end", help="结束时间，含时区，精确到秒")
+    parser.add_argument("--import-as", metavar="CAMERA", help="下载完整匹配的单段录像，按指定机位代号登记")
     args = parser.parse_args(argv)
     try:
         origin = endpoint(args.origin)
-        timeout = load_settings().probe_timeout_seconds
+        settings = load_settings()
     except (ValueError, httpx.InvalidURL):
         parser.error("请检查配置和 HTTPS 根地址，不要在地址中填写账号密码。")
     query = None
@@ -198,6 +294,11 @@ def main(argv=None):
                 raise ValueError
         except (ValueError, OverflowError):
             parser.error("请按时间先后输入带时区的 ISO 8601 整秒时间。")
+    if args.import_as is not None:
+        if not query or not settings.recordings_root:
+            parser.error("导入需要指定查询条件并配置 recordings_root。")
+        if not args.import_as.strip() or len(args.import_as) > 80 or not args.import_as.isprintable():
+            parser.error("请填写有效的机位代号。")
     if not sys.stdin.isatty():
         parser.error("请在交互终端运行。")
     try:
@@ -207,9 +308,10 @@ def main(argv=None):
         return 1
     if not username or not password:
         parser.error("账号和密码不能为空。")
-    result = run(origin, username, password, args.ca, timeout, query)
+    result = run(origin, username, password, args.ca, settings.probe_timeout_seconds, query,
+                 import_settings=settings if args.import_as else None, camera=args.import_as)
     print(json.dumps(result))
-    return 0 if result["status"] in ("read_complete", "search_complete") else 1
+    return 0 if result["status"] in ("read_complete", "search_complete", "import_complete") else 1
 
 
 if __name__ == "__main__":

@@ -65,6 +65,31 @@ class TerminalAuditTests(unittest.TestCase):
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
 
+    def test_binding_check_requires_active_credential_for_same_terminal(self):
+        path = "/api/v1/terminal-observations/check-binding"
+        previous = self.issued["credential_id"]
+        replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+        other = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+        foreign = terminal_audit.issue_credential(self.data, other, 1)
+
+        def check(issued, old=previous):
+            return self.client.post(path, json={"previous_credential_id": old},
+                                    headers={"Authorization": "Bearer " + issued["token"]})
+
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE terminal_credentials SET expires_at=issued_at WHERE credential_id=?", (previous,))
+        self.assertEqual(check(replacement).status_code, 204)
+        self.assertEqual(check(self.issued).status_code, 401)
+        self.assertEqual(check(foreign).status_code, 403)
+        self.assertEqual(check(replacement, "0"*32).status_code, 403)
+        self.assertEqual(check(replacement, "invalid").status_code, 422)
+        with patch("vwt_api.app.check_observation_binding", side_effect=sqlite3.OperationalError("private")):
+            response = check(replacement)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("private", response.text)
+        terminal_audit.disable_terminal(self.data, self.terminal_id)
+        self.assertEqual(check(replacement).status_code, 403)
+
     def test_outbox_replays_after_server_commit_without_ack(self):
         with open_database(self.data) as db, db:
             db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a"*64,))
@@ -86,7 +111,15 @@ class TerminalAuditTests(unittest.TestCase):
             first.enqueue(item)
             with self.assertRaises(TimeoutError):
                 first._deliver_one()
-            restarted = ObservationOutbox(*args)
+            terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+            replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+            terminal = {"Authorization": "Bearer " + replacement["token"]}
+            def verify(old):
+                response = self.client.post("/api/v1/terminal-observations/check-binding",
+                                            json={"previous_credential_id": old}, headers=terminal)
+                return response.status_code == 204
+            restarted = ObservationOutbox(args[0], args[1], replacement["credential_id"], send, args[4],
+                                          verify_previous=verify)
             self.assertTrue(restarted._deliver_one())
             self.assertFalse(restarted._deliver_one())
         self.assertEqual(responses, [204, 204])
@@ -345,6 +378,7 @@ class TerminalAuditTests(unittest.TestCase):
             self.assertEqual(response["schema"]["pattern"], request["schema"]["pattern"])
         for route, method in (("/api/v1/terminal-events", "post"),
                               ("/api/v1/terminal-observations", "post"),
+                              ("/api/v1/terminal-observations/check-binding", "post"),
                               ("/api/v1/traces/{trace_id}/export-observations", "get"),
                               ("/api/v1/traces/{trace_id}/terminal-events", "get")):
             for key in ("operationId", "security"):

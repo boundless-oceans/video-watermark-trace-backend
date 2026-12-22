@@ -101,6 +101,33 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(offline.call_args.args[0], received[0])
         self.assertEqual(self.pending(), [])
 
+    def test_failed_rotation_keeps_old_binding_and_pending_payload(self):
+        original = self.queue(Mock())
+        original.enqueue(self.item)
+        verify = Mock(return_value=False)
+        for base in ("https://elsewhere.test", "https://example.test"):
+            with self.assertRaises(ApiError):
+                ObservationOutbox(self.root, base, "2"*32, Mock(), Mock(), verify_previous=verify)
+        verify.assert_called_once_with("1"*32)
+        with patch.object(monitor, "_request", side_effect=TimeoutError()):
+            with self.assertRaises(ApiError) as error:
+                ObservationOutbox(self.root, "https://example.test", "2"*32, Mock(), Mock(),
+                                  verify_previous=lambda old: monitor._verify_previous("https://example.test", "token", old))
+        self.assertEqual(error.exception.code, "outbox_binding_unavailable")
+        self.assertEqual(self.pending(), [(self.item.report_id,)])
+        self.assertTrue(original._deliver_one())
+
+    def test_binding_change_during_verification_fails_closed(self):
+        self.queue(Mock()).enqueue(self.item)
+        def verify(old):
+            with closing(sqlite3.connect(self.root / "observations.sqlite3")) as db, db:
+                db.execute("UPDATE destination SET credential_id=?", ("3"*32,))
+            return True
+        with self.assertRaises(ApiError) as error:
+            ObservationOutbox(self.root, "https://example.test", "2"*32, Mock(), Mock(), verify_previous=verify)
+        self.assertEqual(error.exception.code, "outbox_destination_changed")
+        self.assertEqual(self.pending(), [(self.item.report_id,)])
+
     def test_pending_bound_and_permanent_failure_kept(self):
         denied = Mock(side_effect=ApiError(401, "http_401", "private"))
         queue = self.queue(denied)

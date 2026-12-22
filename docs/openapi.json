@@ -172,6 +172,29 @@
         }
       }
     },
+    "/api/v1/terminal-observations/check-binding": {
+      "post": {
+        "operationId": "checkObservationBinding",
+        "summary": "核对积压报告的新旧凭证是否属于同一登记终端",
+        "description": "仅终端客户端调用。用当前有效的真实终端凭证认证。旧凭证可以过期或撤销，只提供其登记编号。此请求不上传报告，不签发凭证，不修改服务端绑定。现有调查员查档接口保持不变。",
+        "security": [{"TerminalBearer": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObservationBindingCheck"}
+            }
+          }
+        },
+        "responses": {
+          "204": {"description": "确认属于同一终端，无响应体。"},
+          "401": {"$ref": "#/components/responses/TerminalAuditUnauthorized"},
+          "403": {"description": "forbidden，终端不可用、旧编号未知或属于其他终端。", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}},
+          "422": {"$ref": "#/components/responses/TerminalAuditInvalidRequest"},
+          "503": {"$ref": "#/components/responses/TerminalAuditUnavailable"}
+        }
+      }
+    },
     "/api/v1/terminal-observations": {
       "post": {
         "operationId": "reportTerminalObservation",
@@ -1916,6 +1939,14 @@
       }
     },
     "schemas": {
+      "ObservationBindingCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["previous_credential_id"],
+        "properties": {
+          "previous_credential_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+        }
+      },
       "ObservationReport": {
         "type": "object",
         "additionalProperties": false,

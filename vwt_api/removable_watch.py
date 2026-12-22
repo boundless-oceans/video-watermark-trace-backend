@@ -16,11 +16,27 @@ from uuid import uuid4
 from .config import load_settings
 from .errors import ApiError
 from .observation_outbox import ObservationOutbox
-from .terminal_audit import TOKEN, ObservationReport, prepare_observations, record_observation
+from .terminal_audit import TOKEN, ObservationBindingCheck, ObservationReport, prepare_observations, record_observation
 from .file_watch import ERROR_NOTIFY_ENUM_DIR, ExportMatcher, _FileMatcher, _digest, watch
 from .terminal_write_client import DestinationError, _fingerprint, _request, _volume_info, server_url
 from .volume_watch import emit
 from .windows_preflight import removable_drives
+
+
+def _verify_previous(base, token, previous):
+    check = ObservationBindingCheck(previous_credential_id=previous)
+    try:
+        with _request(base, "/api/v1/terminal-observations/check-binding", token,
+                      check.model_dump_json().encode("utf-8")) as response:
+            if response.status == 204:
+                return True
+    except HTTPError as error:
+        error.close()
+        if error.code in (401, 403):
+            raise ApiError(error.code, "outbox_binding_denied", "终端凭证核对未通过。") from None
+    except (OSError, HTTPException):
+        pass
+    raise ApiError(503, "outbox_binding_unavailable", "暂时无法核对终端凭证。")
 
 
 def _submit(base, token, observation):
@@ -119,8 +135,10 @@ def follow(drive, report=emit, *, match_exports=None, record_matches=False, repo
                 directory = outbox.resolve(strict=True)
                 if not directory.is_dir() or _volume_info(directory)[0] != 3:
                     raise ValueError("Expected a fixed disk directory")
-                queue = ObservationOutbox(directory, base, credential[1],
-                                          lambda item: _submit(base, token, item), report, max_reports=max_reports)
+                queue = ObservationOutbox(
+                    directory, base, credential[1], lambda item: _submit(base, token, item), report,
+                    max_reports=max_reports, verify_previous=lambda old: _verify_previous(base, token, old),
+                )
             except (ApiError, OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 report(event="observation_failed", code=getattr(error, "code", "outbox_unavailable"))
                 return 1

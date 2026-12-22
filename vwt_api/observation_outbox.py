@@ -10,7 +10,8 @@ from .terminal_audit import ObservationReport
 
 
 class ObservationOutbox:
-    def __init__(self, directory, base, credential_id, send, report, *, max_reports=DEFAULT_OUTBOX_MAX_REPORTS):
+    def __init__(self, directory, base, credential_id, send, report, *, max_reports=DEFAULT_OUTBOX_MAX_REPORTS,
+                 verify_previous=None):
         if type(max_reports) is not int or max_reports <= 0:
             raise ValueError("Expected a positive report limit")
         self.max_reports = max_reports
@@ -24,20 +25,28 @@ class ObservationOutbox:
         self.worker = threading.Thread(target=self._run, daemon=True)
         if self.path.is_symlink() or self.path.resolve().parent != directory:
             raise ValueError("Invalid outbox path")
+        self.binding = (base, credential_id)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS destination (base TEXT, credential_id TEXT)")
             db.execute("""CREATE TABLE IF NOT EXISTS pending (
                 sequence INTEGER PRIMARY KEY, report_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)""")
             binding = db.execute("SELECT base, credential_id FROM destination").fetchone()
-            if binding != (base, credential_id):
+            if binding != self.binding:
                 if db.execute("SELECT 1 FROM pending LIMIT 1").fetchone():
-                    raise ApiError(409, "outbox_destination_changed", "待发报告与当前服务器或凭证不匹配。")
+                    if not binding or binding[0] != base or verify_previous is None:
+                        raise ApiError(409, "outbox_destination_changed", "待发报告与当前服务器或凭证不匹配。")
+                    # Release SQLite while waiting for the server, then recheck before switching.
+                    db.commit()
+                    if verify_previous(binding[1]) is not True:
+                        raise ApiError(403, "outbox_binding_denied", "无法确认原终端身份。")
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("SELECT base, credential_id FROM destination").fetchone() != binding:
+                        raise ApiError(409, "outbox_destination_changed", "核对期间队列绑定已变化。")
                 db.execute("DELETE FROM destination")
                 db.execute("INSERT INTO destination VALUES (?, ?)", (base, credential_id))
             if self._count(db) >= self.max_reports:
                 self._full.set()
-        self.binding = (base, credential_id)
 
     @staticmethod
     def _count(db):

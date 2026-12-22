@@ -37,6 +37,11 @@ def _require_timestamp(value):
     return value
 
 
+class ObservationBindingCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    previous_credential_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
 class ObservationReport(BaseModel):
     """A terminal supplies file evidence, never a trace or actor assignment."""
     model_config = ConfigDict(extra="forbid")
@@ -245,6 +250,18 @@ def _observer(db, token):
     if credential["source"] != "terminal":
         raise ApiError(403, "forbidden", "需要真实终端凭证。")
     return credential["terminal_id"]
+
+
+def check_observation_binding(data_dir: Path, token: str, check: ObservationBindingCheck) -> None:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN")
+        terminal_id = _observer(db, token)
+        # Historical ownership only. Never authenticate with the previous credential.
+        row = db.execute("""SELECT 1 FROM terminal_credentials
+                            WHERE credential_id=? AND terminal_id=?""",
+                         (check.previous_credential_id, terminal_id)).fetchone()
+        if row is None:
+            raise ApiError(403, "forbidden", "无法确认凭证属于同一终端。")
 
 
 def prepare_observations(data_dir: Path, token: str) -> None:

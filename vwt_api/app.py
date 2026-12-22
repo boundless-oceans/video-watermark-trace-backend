@@ -37,7 +37,8 @@ from .recordings import (
     Recording, RecordingUnavailable, initialize_recordings, list_playback_recordings, list_recordings,
     validate_recordings_root,
 )
-from .terminal_audit import (ArtifactId, ObservationPage, ObservationReport, TerminalEvent, TerminalEventInput,
+from .terminal_audit import (ArtifactId, ObservationBindingCheck, ObservationPage, ObservationReport,
+                             TerminalEvent, TerminalEventInput, check_observation_binding,
                              TerminalEventPage, accept_observation, check_terminal_write, initialize_terminal_audit,
                              list_events, list_observations, record_event)
 
@@ -543,6 +544,29 @@ def create_app() -> FastAPI:
         if "trace:read" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有水印查档权限。")
         return await run_in_threadpool(get_trace, settings.data_dir, trace_id)
+
+    @app.post("/api/v1/terminal-observations/check-binding", operation_id="checkObservationBinding",
+              status_code=204, response_class=Response, responses={
+                  401: {"model": UnauthorizedError, "description": "unauthorized"},
+                  403: {"description": "forbidden"},
+                  422: {"description": "invalid_request"},
+                  503: {"model": ServiceUnavailableError, "description": "service_unavailable"},
+              })
+    async def verify_observation_binding(
+        check: ObservationBindingCheck,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(terminal_bearer)],
+    ) -> Response:
+        if credentials is None or settings.auth_mode != "local":
+            raise Unauthorized
+        try:
+            await run_in_threadpool(check_observation_binding, settings.data_dir, credentials.credentials, check)
+        except ApiError as error:
+            if error.status == 401:
+                raise Unauthorized from None
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            raise ApiError(503, "service_unavailable", "终端凭证核对暂不可用。") from None
+        return Response(status_code=204)
 
     @app.post("/api/v1/terminal-observations", operation_id="reportTerminalObservation",
               status_code=204, response_class=Response, responses={

@@ -12,6 +12,7 @@ asset_retention_hours: 24
 artifact_retention_hours: 24
 auth_mode: dev
 auth_token_ttl_hours: 24
+outbox_max_reports: 10000
 videoseal_model: null
 videoseal_device: auto
 videoseal_experimental_cpu_cache: false

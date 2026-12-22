@@ -46,7 +46,17 @@ class _RemoteMatcher(_FileMatcher):
     def __init__(self, directory, base, token, prefix, outbox=None):
         super().__init__(directory)
         self.outbox = outbox
+        self.paused = False
         self.base, self.token, self.prefix = base, token, prefix
+
+    def _paused(self, report):
+        if self.outbox is None:
+            return False
+        full = self.outbox.full
+        if full != self.paused:
+            self.paused = full
+            report(event="outbox_full" if full else "outbox_resumed", limit=self.outbox.max_reports)
+        return full
 
     def _match(self, path, size):
         if size <= 0:
@@ -101,11 +111,16 @@ def follow(drive, report=emit, *, match_exports=None, record_matches=False, repo
             return 1
         if outbox is not None:
             try:
+                max_reports = load_settings().outbox_max_reports
+            except ValueError:
+                report(event="observation_failed", code="invalid_config")
+                return 1
+            try:
                 directory = outbox.resolve(strict=True)
                 if not directory.is_dir() or _volume_info(directory)[0] != 3:
                     raise ValueError("Expected a fixed disk directory")
                 queue = ObservationOutbox(directory, base, credential[1],
-                                          lambda item: _submit(base, token, item), report)
+                                          lambda item: _submit(base, token, item), report, max_reports=max_reports)
             except (ApiError, OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 report(event="observation_failed", code=getattr(error, "code", "outbox_unavailable"))
                 return 1

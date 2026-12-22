@@ -10,6 +10,13 @@ from vwt_api.config import Settings, load_settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_outbox_limit_is_a_positive_integer(self):
+        self.assertEqual(Settings().outbox_max_reports, 10000)
+        self.assertEqual(Settings(outbox_max_reports=1).outbox_max_reports, 1)
+        for value in (0, -1, True, 1.2, "10"):
+            with self.assertRaises(ValidationError):
+                Settings(outbox_max_reports=value)
+
     def test_authentication_mode_is_explicit_and_defaults_to_dev(self):
         self.assertEqual(Settings().auth_mode, "dev")
         self.assertEqual(Settings(auth_mode="local").auth_mode, "local")

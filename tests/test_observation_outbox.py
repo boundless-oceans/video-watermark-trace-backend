@@ -28,6 +28,59 @@ class OutboxTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "observations.sqlite3")) as db:
             return db.execute("SELECT report_id FROM pending ORDER BY sequence").fetchall()
 
+    def test_reduced_capacity_keeps_backlog_until_below_limit(self):
+        queue = self.queue(Mock())
+        second = self.item.model_copy(update={"report_id": "2"*32})
+        queue.enqueue(self.item)
+        queue.enqueue(second)
+        received = []
+        smaller = ObservationOutbox(self.root, "https://example.test", "1"*32, received.append,
+                                     Mock(), max_reports=1)
+        self.assertTrue(smaller.full)
+        with self.assertRaises(ApiError) as error:
+            smaller.enqueue(self.item.model_copy(update={"report_id": "3"*32}))
+        self.assertEqual(error.exception.code, "outbox_full")
+        self.assertEqual(self.pending(), [(self.item.report_id,), (second.report_id,)])
+        smaller._deliver_one()
+        self.assertTrue(smaller.full)
+        smaller._deliver_one()
+        self.assertFalse(smaller.full)
+        self.assertEqual(received, [self.item, second])
+
+    def test_full_queue_pauses_hashing_and_resumes_pending_notification(self):
+        queue = ObservationOutbox(self.root, "https://example.test", "1"*32, Mock(), Mock(), max_reports=1)
+        queue.enqueue(self.item)
+        matcher = monitor._RemoteMatcher(self.root, "https://example.test", "unused", "b"*12, queue)
+        events = []
+        def emit(**event):
+            events.append(event["event"])
+        (self.root / "sample.bin").write_bytes(b"sample")
+        with patch("vwt_api.file_watch.time.monotonic") as clock:
+            clock.return_value = 0
+            matcher.notify({"event": "created", "name_id": "id"}, "sample.bin")
+            clock.return_value = 1
+            with patch.object(monitor, "_digest", side_effect=AssertionError):
+                matcher.poll(emit)
+                matcher.poll(emit)
+            self.assertEqual(events, ["outbox_full"])
+            queue._deliver_one()
+            matcher.poll(emit)
+        self.assertEqual(events, ["outbox_full", "outbox_resumed", "observation_queued"])
+        self.assertTrue(queue.full)
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_paused_watcher_still_reports_notification_overflow(self):
+        queue = ObservationOutbox(self.root, "https://example.test", "1"*32, Mock(), Mock(), max_reports=1)
+        queue.enqueue(self.item)
+        matcher = monitor._RemoteMatcher(self.root, "https://example.test", "unused", "b"*12, queue)
+        events = []
+        for i in range(129):
+            matcher.notify({"event": "created", "name_id": str(i)}, f"{i}.bin")
+        matcher.poll(lambda **event: events.append(event["event"]))
+        self.assertEqual(events, ["match_queue_full", "outbox_full"])
+        self.assertEqual(len(matcher.pending), 128)
+        self.assertEqual(self.pending(), [(self.item.report_id,)])
+
     def test_restart_after_lost_ack_reuses_payload_and_preserves_order(self):
         deferred = threading.Event()
         offline = Mock(side_effect=ApiError(503, "delivery_unconfirmed", "offline"))

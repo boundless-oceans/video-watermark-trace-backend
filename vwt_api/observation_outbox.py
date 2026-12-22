@@ -4,12 +4,17 @@ import sqlite3
 import threading
 from contextlib import closing
 
+from .config import DEFAULT_OUTBOX_MAX_REPORTS
 from .errors import ApiError
 from .terminal_audit import ObservationReport
 
 
 class ObservationOutbox:
-    def __init__(self, directory, base, credential_id, send, report):
+    def __init__(self, directory, base, credential_id, send, report, *, max_reports=DEFAULT_OUTBOX_MAX_REPORTS):
+        if type(max_reports) is not int or max_reports <= 0:
+            raise ValueError("Expected a positive report limit")
+        self.max_reports = max_reports
+        self._full = threading.Event()
         self.path = directory / "observations.sqlite3"
         self.send = send
         self.report = report
@@ -30,7 +35,17 @@ class ObservationOutbox:
                     raise ApiError(409, "outbox_destination_changed", "待发报告与当前服务器或凭证不匹配。")
                 db.execute("DELETE FROM destination")
                 db.execute("INSERT INTO destination VALUES (?, ?)", (base, credential_id))
+            if self._count(db) >= self.max_reports:
+                self._full.set()
         self.binding = (base, credential_id)
+
+    @staticmethod
+    def _count(db):
+        return db.execute("SELECT count(*) FROM pending").fetchone()[0]
+
+    @property
+    def full(self):
+        return self._full.is_set()
 
     def _connect(self):
         return closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True))
@@ -44,8 +59,14 @@ class ObservationOutbox:
             with self._connect() as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 self._check(db)
+                # Capacity check and insertion share the write lock, including after restart.
+                count = self._count(db)
+                if count >= self.max_reports:
+                    raise ApiError(503, "outbox_full", "待发队列已满。")
                 db.execute("INSERT INTO pending(report_id, payload) VALUES (?, ?)",
                            (observation.report_id, observation.model_dump_json()))
+                if count + 1 >= self.max_reports:
+                    self._full.set()
         except sqlite3.Error:
             raise ApiError(503, "outbox_write_failed", "无法保存待发报告。") from None
         self.wake.set()
@@ -66,6 +87,8 @@ class ObservationOutbox:
             db.execute("BEGIN IMMEDIATE")
             self._check(db)
             db.execute("DELETE FROM pending WHERE report_id=?", (observation.report_id,))
+            if self.full and self._count(db) < self.max_reports:
+                self._full.clear()
         self.report(event="observation_accepted", report_id=observation.report_id)
         return True
 

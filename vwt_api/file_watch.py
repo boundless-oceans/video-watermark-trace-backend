@@ -126,10 +126,15 @@ class _FileMatcher:
     def _emit_match(self, report, key, result):
         report(event="export_match", name_id=key, trace_ids=list(result))
 
+    def _paused(self, report):
+        return False
+
     def poll(self, report):
         if self.overflow:
             self.overflow = False
             report(event="match_queue_full")
+        if self._paused(report):
+            return
         for key, (name, due, attempts) in list(self.pending.items()):
             if time.monotonic() < due:
                 continue

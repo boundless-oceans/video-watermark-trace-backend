@@ -28,6 +28,41 @@ DeviceLabel = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^:/\
 TOKEN = re.compile(r"vwt_terminal_([0-9a-f]{32})\.[A-Za-z0-9_-]{43}")
 
 
+def _require_timestamp(value):
+    if not isinstance(value, datetime) and (
+        not isinstance(value, str)
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", value)
+    ):
+        raise ValueError("Use a date-time string with a timezone.")
+    return value
+
+
+class ObservationBindingCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    previous_credential_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class ObservationReport(BaseModel):
+    """A terminal supplies file evidence, never a trace or actor assignment."""
+    model_config = ConfigDict(extra="forbid")
+
+    report_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    observed_at: AwareDatetime
+    fingerprint_prefix: Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]
+    size_bytes: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def require_timestamp(cls, value):
+        return _require_timestamp(value)
+
+    @field_validator("observed_at")
+    @classmethod
+    def utc(cls, value):
+        return value.astimezone(timezone.utc)
+
+
 class TerminalEventInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -43,12 +78,7 @@ class TerminalEventInput(BaseModel):
     @field_validator("occurred_at", mode="before")
     @classmethod
     def require_timestamp(cls, value):
-        if not isinstance(value, datetime) and (
-            not isinstance(value, str)
-            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", value)
-        ):
-            raise ValueError("Use a date-time string with a timezone.")
-        return value
+        return _require_timestamp(value)
 
     @model_validator(mode="after")
     def validate_result(self):
@@ -222,6 +252,18 @@ def _observer(db, token):
     return credential["terminal_id"]
 
 
+def check_observation_binding(data_dir: Path, token: str, check: ObservationBindingCheck) -> None:
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN")
+        terminal_id = _observer(db, token)
+        # Historical ownership only. Never authenticate with the previous credential.
+        row = db.execute("""SELECT 1 FROM terminal_credentials
+                            WHERE credential_id=? AND terminal_id=?""",
+                         (check.previous_credential_id, terminal_id)).fetchone()
+        if row is None:
+            raise ApiError(403, "forbidden", "无法确认凭证属于同一终端。")
+
+
 def prepare_observations(data_dir: Path, token: str) -> None:
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -230,6 +272,10 @@ def prepare_observations(data_dir: Path, token: str) -> None:
 
 
 def _initialize_observations(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS terminal_observation_receipts (
+        terminal_id TEXT NOT NULL, report_id TEXT NOT NULL, payload_digest TEXT NOT NULL,
+        received_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY(terminal_id, report_id)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS terminal_export_observations (
         event_id TEXT NOT NULL, trace_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
         observed_at TEXT NOT NULL, fingerprint_prefix TEXT NOT NULL,
@@ -237,6 +283,36 @@ def _initialize_observations(db):
     )""")
     db.execute("""CREATE INDEX IF NOT EXISTS observations_by_trace
                   ON terminal_export_observations(trace_id, observed_at)""")
+
+
+def accept_observation(data_dir: Path, token: str, report: ObservationReport) -> bool:
+    """Return whether this receipt is new, without disclosing the result of matching."""
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        terminal_id = _observer(db, token)
+        payload = json.dumps(report.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        previous = db.execute("""SELECT payload_digest FROM terminal_observation_receipts
+                                 WHERE terminal_id=? AND report_id=?""",
+                              (terminal_id, report.report_id)).fetchone()
+        if previous is not None:
+            if not compare_digest(previous["payload_digest"], digest):
+                raise ApiError(409, "observation_conflict", "同一报告编号已使用不同内容。")
+            return False
+
+        event_id = uuid4().hex
+        matches = db.execute("""INSERT INTO terminal_export_observations
+            (event_id, trace_id, terminal_id, observed_at, fingerprint_prefix)
+            SELECT ?, trace_id, ?, ?, ? FROM export_records
+            WHERE artifact_size_bytes=? AND artifact_sha256=?""",
+            (event_id, terminal_id, report.observed_at.isoformat(), report.fingerprint_prefix,
+             report.size_bytes, report.sha256))
+        # Keep a receipt even for a miss. A retry must not query a later export index.
+        db.execute("""INSERT INTO terminal_observation_receipts
+            (terminal_id, report_id, payload_digest, received_at, event_id) VALUES (?, ?, ?, ?, ?)""",
+            (terminal_id, report.report_id, digest, datetime.now(timezone.utc).isoformat(),
+             event_id if matches.rowcount else None))
+        return True
 
 
 def list_observations(data_dir: Path, trace_id: str, limit: int = 20,

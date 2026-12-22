@@ -172,6 +172,63 @@
         }
       }
     },
+    "/api/v1/terminal-observations/check-binding": {
+      "post": {
+        "operationId": "checkObservationBinding",
+        "summary": "核对积压报告的新旧凭证是否属于同一登记终端",
+        "description": "仅终端客户端调用。用当前有效的真实终端凭证认证。旧凭证可以过期或撤销，只提供其登记编号。此请求不上传报告，不签发凭证，不修改服务端绑定。现有调查员查档接口保持不变。",
+        "security": [{"TerminalBearer": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObservationBindingCheck"}
+            }
+          }
+        },
+        "responses": {
+          "204": {"description": "确认属于同一终端，无响应体。"},
+          "401": {"$ref": "#/components/responses/TerminalAuditUnauthorized"},
+          "403": {"description": "forbidden，终端不可用、旧编号未知或属于其他终端。", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}},
+          "422": {"$ref": "#/components/responses/TerminalAuditInvalidRequest"},
+          "503": {"$ref": "#/components/responses/TerminalAuditUnavailable"}
+        }
+      }
+    },
+    "/api/v1/terminal-observations": {
+      "post": {
+        "operationId": "reportTerminalObservation",
+        "summary": "真实终端上报观察到的文件摘要",
+        "description": "仅 local 模式允许真实终端凭证调用。报告编号由终端生成，在同一终端内唯一。重试须复用编号和原始内容。接收成功不表示匹配到成品。调查员仍通过 export-observations 查档，网页无需持有终端凭证。",
+        "security": [{"TerminalBearer": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ObservationReport"},
+              "example": {
+                "report_id": "11111111111111111111111111111111",
+                "observed_at": "2026-01-01T00:00:00Z",
+                "fingerprint_prefix": "0123456789ab",
+                "size_bytes": 561541,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {"description": "首次接收或同内容重试成功，无响应体。"},
+          "401": {"$ref": "#/components/responses/TerminalAuditUnauthorized"},
+          "403": {"$ref": "#/components/responses/TerminalAuditForbidden"},
+          "409": {
+            "description": "observation_conflict，同一终端的报告编号已用于不同内容。",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+          },
+          "422": {"$ref": "#/components/responses/TerminalAuditInvalidRequest"},
+          "503": {"$ref": "#/components/responses/TerminalAuditUnavailable"}
+        }
+      }
+    },
     "/api/v1/terminal-events": {
       "post": {
         "operationId": "recordTerminalEvent",
@@ -1882,6 +1939,26 @@
       }
     },
     "schemas": {
+      "ObservationBindingCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["previous_credential_id"],
+        "properties": {
+          "previous_credential_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+        }
+      },
+      "ObservationReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["report_id", "observed_at", "fingerprint_prefix", "size_bytes", "sha256"],
+        "properties": {
+          "report_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "fingerprint_prefix": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+          "size_bytes": {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 9223372036854775808},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      },
       "ExportObservation": {
         "properties": {
           "event_id": {

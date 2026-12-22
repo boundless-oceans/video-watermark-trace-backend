@@ -9,7 +9,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
@@ -71,19 +71,29 @@ def log_event(event: str, *, level: str = "INFO", **details: str | int | None) -
     }), file=sys.stderr, flush=True)
 
 
+def visible_stamp(prefix: str, trace_id: str, reserved_at: str, action: str) -> str:
+    """Use the same instant as issued_at, even after queue delays or retries."""
+    issued = datetime.fromisoformat(reserved_at.replace("Z", "+00:00"))
+    if issued.tzinfo is None:
+        raise ValueError("Missing time zone on trace reservation.")
+    beijing = issued.astimezone(timezone(timedelta(hours=8)))
+    return f"{prefix} | {trace_id}\n{action}签发 {beijing:%Y-%m-%d %H:%M:%S} 北京时间"
+
+
 def prepare_export(
     job: ClaimedJob, settings: Settings, engine: WatermarkEngine, *, ffmpeg: str, ffprobe: str,
 ) -> JobError | None:
     if job.source is None:
         raise FileNotFoundError
-    if job.trace_id is None:
+    if job.trace_id is None or (job.visible_watermark and not job.reserved_at):
         return JobError(code="trace_unavailable", message="导出任务缺少预留水印编号，请重新提交。")
 
     output = export_path(settings.data_dir, job.job_id)
     output.parent.mkdir(parents=True, exist_ok=True)
     # A running job may have a file left behind before its export record was committed.
     output.unlink(missing_ok=True)
-    visible = f"{settings.visible_watermark_text} | {job.trace_id}" if job.visible_watermark else None
+    visible = (visible_stamp(settings.visible_watermark_text, job.trace_id, job.reserved_at, "导出")
+               if job.visible_watermark and job.reserved_at else None)
     verified = False
     try:
         log_event("embedding_started", job_id=job.job_id, watermark_profile=job.watermark_profile,
@@ -115,7 +125,7 @@ def prepare_export(
 @contextmanager
 def prepare_playback_copy(
     session_id: str, account_id: str, trace_id: str, settings: Settings, engine: WatermarkEngine,
-    *, ffmpeg: str, ffprobe: str,
+    *, reserved_at: str, ffmpeg: str, ffprobe: str,
 ) -> Iterator[Path]:
     """Yield a verified private MP4 for use within a playback worker step."""
     payload = bytes.fromhex(trace_id)
@@ -133,7 +143,7 @@ def prepare_playback_copy(
         output = staging / "marked.mp4"
         started = perf_counter()
         engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                     visible_text=f"{settings.visible_watermark_text} | {trace_id}",
+                     visible_text=visible_stamp(settings.visible_watermark_text, trace_id, reserved_at, "调阅"),
                      probe_timeout_seconds=settings.probe_timeout_seconds, preserve_timestamps=True)
         log_event("playback_embedding_finished", session_id=session_id,
                   duration_ms=round((perf_counter() - started) * 1000))
@@ -199,6 +209,7 @@ def process_playback_job(
         for attempt in range(2):
             try:
                 with prepare_playback_copy(job.session_id, job.account_id, job.trace_id, settings, engine,
+                                           reserved_at=job.reserved_at,
                                            ffmpeg=ffmpeg, ffprobe=ffprobe) as verified:
                     finish_playback_job(data_dir, job, verified)
                     published = True

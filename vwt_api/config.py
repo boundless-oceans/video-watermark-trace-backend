@@ -13,6 +13,7 @@ from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 from .errors import ApiError
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yml"
+DEFAULT_OUTBOX_MAX_REPORTS = 10_000
 
 
 class Settings(BaseModel):
@@ -34,6 +35,7 @@ class Settings(BaseModel):
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     auth_mode: Literal["dev", "local"] = "dev"
     auth_token_ttl_hours: Annotated[int, Field(strict=True, gt=0)] = 24
+    outbox_max_reports: Annotated[int, Field(strict=True, gt=0)] = DEFAULT_OUTBOX_MAX_REPORTS
     videoseal_model: Path | None = None
     videoseal_device: Literal["auto", "cpu"] = "auto"
     videoseal_experimental_cpu_cache: Annotated[bool, Field(strict=True)] = False

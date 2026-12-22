@@ -195,6 +195,12 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 '2020-01-01T00:00:00Z', '2020-01-01T00:00:01Z', '2099-01-01T00:00:00Z')""",
                 (ARTIFACT_ID, TRACE_ID))
 
+    async def test_remote_report_disabled_in_dev_mode(self):
+        report = {"report_id": "1"*32, "observed_at": "2026-01-01T00:00:00Z",
+                  "fingerprint_prefix": "a"*12, "size_bytes": 42, "sha256": "a"*64}
+        response = await self.client.post("/api/v1/terminal-observations", json=report, headers=self.investigator)
+        self.assertEqual(response.status_code, 401)
+
     async def test_observations_require_local_investigator(self):
         response = await self.client.get(self.trace_url + "/export-observations", headers=self.investigator)
         self.assertEqual(response.status_code, 403)

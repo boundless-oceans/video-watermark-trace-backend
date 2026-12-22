@@ -1,6 +1,9 @@
 import json
 import os
+import socket
 import sqlite3
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -9,11 +12,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+import uvicorn
 from fastapi.testclient import TestClient
 
-from vwt_api import accounts, terminal_audit, terminal_cli
+from vwt_api import accounts, removable_watch, terminal_audit, terminal_cli
 from vwt_api.app import create_app
+from vwt_api.errors import ApiError
 from vwt_api.exports import export_path
+from vwt_api.observation_outbox import ObservationOutbox, pending_status
+from vwt_api.terminal_write_client import _request
 from vwt_api.storage import open_database
 
 
@@ -63,6 +70,202 @@ class TerminalAuditTests(unittest.TestCase):
         token = accounts.issue_token(self.data, (person or self.investigator).account_id, ttl_hours=1, actor="test").token
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
+
+    def test_binding_check_requires_active_credential_for_same_terminal(self):
+        path = "/api/v1/terminal-observations/check-binding"
+        previous = self.issued["credential_id"]
+        replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+        other = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+        foreign = terminal_audit.issue_credential(self.data, other, 1)
+
+        def check(issued, old=previous):
+            return self.client.post(path, json={"previous_credential_id": old},
+                                    headers={"Authorization": "Bearer " + issued["token"]})
+
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE terminal_credentials SET expires_at=issued_at WHERE credential_id=?", (previous,))
+        self.assertEqual(check(replacement).status_code, 204)
+        self.assertEqual(check(self.issued).status_code, 401)
+        self.assertEqual(check(foreign).status_code, 403)
+        self.assertEqual(check(replacement, "0"*32).status_code, 403)
+        self.assertEqual(check(replacement, "invalid").status_code, 422)
+        with patch("vwt_api.app.check_observation_binding", side_effect=sqlite3.OperationalError("private")):
+            response = check(replacement)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("private", response.text)
+        terminal_audit.disable_terminal(self.data, self.terminal_id)
+        self.assertEqual(check(replacement).status_code, 403)
+
+    def test_http_outbox_recovers_after_outage_lost_ack_and_rotation(self):
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a"*64,))
+        folder = self.data / "outbox"
+        folder.mkdir()
+        # Reserve the same endpoint for the outage and recovery without touching network settings.
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        deferred = threading.Event()
+        drained = threading.Event()
+        accepted = []
+
+        def report(event, **fields):
+            if event == "observation_deferred":
+                deferred.set()
+            elif event == "observation_accepted":
+                accepted.append(fields["report_id"])
+                if len(accepted) == 2:
+                    drained.set()
+
+        def queue(credential):
+            token = credential["token"]
+            return ObservationOutbox(
+                folder, base, credential["credential_id"],
+                lambda item: removable_watch._submit(base, token, item), report,
+                verify_previous=lambda old: removable_watch._verify_previous(base, token, old),
+            )
+
+        ids = [uuid4().hex, uuid4().hex]
+        with queue(self.issued) as offline:
+            for index, identifier in enumerate(ids):
+                offline.enqueue(terminal_audit.ObservationReport(
+                    report_id=identifier, observed_at=f"2026-01-01T00:0{index}:00Z",
+                    size_bytes=5, sha256="a"*64, fingerprint_prefix="b"*12,
+                ))
+            self.assertTrue(deferred.wait(12))
+        self.assertEqual(pending_status(folder)["pending_count"], 2)
+
+        # A gateway loses both successful responses during the client's short retry cycle.
+        app = self.client.app
+        lost = []
+
+        @app.middleware("http")
+        async def lose_ack(request, call_next):
+            response = await call_next(request)
+            if (request.url.path == "/api/v1/terminal-observations"
+                    and response.status_code == 204 and len(lost) < 2):
+                lost.append(response.status_code)
+                response.status_code = 503
+            return response
+
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(server.started)
+            deferred.clear()
+            with queue(self.issued):
+                self.assertTrue(deferred.wait(10))
+            self.assertEqual(lost, [204, 204])
+            self.assertEqual(pending_status(folder)["pending_count"], 2)
+            token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+
+            def lookup():
+                with _request(base, f"/api/v1/traces/{self.trace}/export-observations", token) as response:
+                    return json.load(response)["items"]
+
+            first, = lookup()
+            terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+            other = terminal_audit.register_terminal(self.data, self.exporter.account_id, "terminal")
+            with self.assertRaises(ApiError) as error:
+                queue(terminal_audit.issue_credential(self.data, other, 1))
+            self.assertEqual(error.exception.code, "outbox_binding_denied")
+            replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+            with queue(replacement):
+                self.assertTrue(drained.wait(10))
+            self.assertEqual(accepted, ids)
+            self.assertEqual(pending_status(folder)["pending_count"], 0)
+            records = lookup()
+            self.assertEqual(len(records), 2)
+            self.assertIn(first, records)
+            self.assertEqual(len({row["observed_at"] for row in records}), 2)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+
+    def test_outbox_replays_after_server_commit_without_ack(self):
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a"*64,))
+        item = terminal_audit.ObservationReport(report_id=uuid4().hex, observed_at="2026-01-01T00:00:00Z",
+                                               size_bytes=5, sha256="a"*64, fingerprint_prefix="b"*12)
+        terminal = {"Authorization": "Bearer " + self.issued["token"]}
+        responses = []
+
+        def send(report):
+            response = self.client.post("/api/v1/terminal-observations",
+                                        json=report.model_dump(mode="json"), headers=terminal)
+            responses.append(response.status_code)
+            if len(responses) == 1:
+                raise TimeoutError("lost acknowledgement")
+
+        with TemporaryDirectory() as tmp:
+            args = (Path(tmp).resolve(), "https://example.test", self.issued["credential_id"], send, lambda **e: None)
+            first = ObservationOutbox(*args)
+            first.enqueue(item)
+            with self.assertRaises(TimeoutError):
+                first._deliver_one()
+            terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+            replacement = terminal_audit.issue_credential(self.data, self.terminal_id, 1)
+            terminal = {"Authorization": "Bearer " + replacement["token"]}
+            def verify(old):
+                response = self.client.post("/api/v1/terminal-observations/check-binding",
+                                            json={"previous_credential_id": old}, headers=terminal)
+                return response.status_code == 204
+            restarted = ObservationOutbox(args[0], args[1], replacement["credential_id"], send, args[4],
+                                          verify_previous=verify)
+            self.assertTrue(restarted._deliver_one())
+            self.assertFalse(restarted._deliver_one())
+        self.assertEqual(responses, [204, 204])
+        token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+        page = self.client.get(f"/api/v1/traces/{self.trace}/export-observations",
+                               headers={"Authorization": "Bearer " + token})
+        self.assertEqual(len(page.json()["items"]), 1)
+
+    def test_remote_observation_keeps_matching_private_and_retries_safe(self):
+        spec = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
+        path = "/api/v1/terminal-observations"
+        body = json.loads(spec.read_text(encoding="utf-8"))["paths"][path]["post"]["requestBody"][
+            "content"]["application/json"]["example"]
+        headers = {"Authorization": "Bearer " + self.issued["token"]}
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=?, artifact_sha256=?",
+                       (body["size_bytes"], body["sha256"]))
+        miss = body | {"report_id": uuid4().hex, "size_bytes": 10}
+        for payload in (miss, body, body, miss):
+            response = self.client.post(path, json=payload, headers=headers)
+            self.assertEqual((response.status_code, response.content), (204, b""))
+        token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+        personal = {"Authorization": "Bearer " + token}
+        page = self.client.get(f"/api/v1/traces/{self.trace}/export-observations", headers=personal)
+        item, = page.json()["items"]
+        self.assertEqual(item["terminal_id"], self.terminal_id)
+        self.assertEqual(item["fingerprint_prefix"], body["fingerprint_prefix"])
+        self.assertNotIn(body["sha256"], page.text)
+        self.assertEqual(self.query().json()["items"], [])
+        sim = terminal_audit.register_terminal(self.data, self.exporter.account_id, "simulation")
+        simulated = terminal_audit.issue_credential(self.data, sim, 1)["token"]
+        for auth, payload, status, code in (
+            ({}, body, 401, "unauthorized"),
+            (personal, body, 401, "unauthorized"),
+            ({"Authorization": "Bearer " + simulated}, body, 403, "forbidden"),
+            (headers, body | {"size_bytes": 10}, 409, "observation_conflict"),
+            (headers, body | {"trace_id": self.trace}, 422, "invalid_request"),
+            (headers, body | {"observed_at": "2026-01-01T00:00:00"}, 422, "invalid_request"),
+        ):
+            response = self.client.post(path, json=payload, headers=auth)
+            self.assertEqual((response.status_code, response.json()["error"]["code"]), (status, code))
+            self.assertNotIn(body["sha256"], response.text)
+        with patch("vwt_api.app.accept_observation", side_effect=sqlite3.OperationalError("private")):
+            response = self.client.post(path, json=body, headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("private", response.text)
+        terminal_audit.revoke_credential(self.data, self.issued["credential_id"])
+        self.assertEqual(self.client.post(path, json=body, headers=headers).status_code, 401)
 
     def test_observation_access_and_pagination(self):
         route = f"/api/v1/traces/{self.trace}/export-observations"
@@ -272,6 +475,8 @@ class TerminalAuditTests(unittest.TestCase):
             self.assertTrue(response["required"])
             self.assertEqual(response["schema"]["pattern"], request["schema"]["pattern"])
         for route, method in (("/api/v1/terminal-events", "post"),
+                              ("/api/v1/terminal-observations", "post"),
+                              ("/api/v1/terminal-observations/check-binding", "post"),
                               ("/api/v1/traces/{trace_id}/export-observations", "get"),
                               ("/api/v1/traces/{trace_id}/terminal-events", "get")):
             for key in ("operationId", "security"):

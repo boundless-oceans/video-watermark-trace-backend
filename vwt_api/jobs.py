@@ -111,6 +111,7 @@ class ClaimedJob:
     watermark_profile: str = LEGACY_PROFILE.profile_id
     historical_recording: bool = False
     experimental_review: bool = False
+    reserved_at: str | None = None
 
 
 CREATE_JOBS = """
@@ -280,7 +281,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
         db.execute("BEGIN IMMEDIATE")
         job = db.execute(
             """SELECT j.job_id, j.type, j.visible_watermark, j.experimental_review, j.watermark_profile,
-                      a.filename, r.trace_id,
+                      a.filename, r.trace_id, r.reserved_at,
                       s.asset_id IS NOT NULL AS historical_recording
                FROM jobs AS j
                LEFT JOIN assets AS a ON j.asset_id = a.asset_id AND j.account_id = a.account_id
@@ -297,6 +298,7 @@ def claim_job(data_dir: Path) -> ClaimedJob | None:
         return ClaimedJob(
             job_id=job["job_id"], type=job["type"], source=source, trace_id=job["trace_id"],
             visible_watermark=bool(job["visible_watermark"]),
+            reserved_at=job["reserved_at"],
             experimental_review=bool(job["experimental_review"]),
             watermark_profile=job["watermark_profile"],
             historical_recording=bool(job["historical_recording"]),

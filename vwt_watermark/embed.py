@@ -26,7 +26,8 @@ def visible_filter(directory: Path, text: str | None, font_file: Path | None) ->
     if font_file is not None:
         shutil.copyfile(font_file, directory / "overlay-font")
         font = "fontfile=overlay-font"
-    (directory / "overlay.txt").write_text(text, encoding="utf-8")
+    # FFmpeg counts CR and LF separately on Windows.
+    (directory / "overlay.txt").write_text(text, encoding="utf-8", newline="\n")
     return (f"drawtext={font}:textfile=overlay.txt:expansion=none:fontcolor=white:"
             "fontsize=h/28:box=1:boxcolor=black@0.6:boxborderw=5:x=12:y=h-th-12")
 

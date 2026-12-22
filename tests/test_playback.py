@@ -162,6 +162,7 @@ class PlaybackTests(unittest.TestCase):
         session = create_playback_session(self.data, self.recording, self.owner, ttl=self.ttl)
         settings = Settings(data_dir=self.data, recordings_root=self.originals, export_sample_min_seconds=0)
         return prepare_playback_copy(session.session_id, self.owner, "31f4e1bf", settings, engine,
+                                     reserved_at="2026-12-19T17:03:04+00:00",
                                      ffmpeg="ffmpeg", ffprobe="ffprobe")
 
     def test_prepares_verified_copy_with_session_identifier_and_cleans_up(self):
@@ -169,7 +170,7 @@ class PlaybackTests(unittest.TestCase):
             self.assertNotEqual(source, self.source)
             self.assertEqual(source.read_bytes(), b"recording fixture")
             self.assertEqual(payload.hex(), "31f4e1bf")
-            self.assertIn("31f4e1bf", kwargs["visible_text"])
+            self.assertEqual(kwargs["visible_text"], "授权调阅 | 31f4e1bf\n调阅签发 2026-12-20 01:03:04 北京时间")
             self.assertTrue(kwargs["preserve_timestamps"])
             output.write_bytes(b"marked")
 

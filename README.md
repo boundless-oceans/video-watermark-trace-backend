@@ -78,7 +78,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
 | `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
-| `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
+| `visible_watermark_text` | `授权调阅` | 服务端显性水印首行显示这段文字和水印编号。第二行显示导出或调阅签发时间，取查档记录的 `issued_at`，按北京时间显示到秒。签发时间固定，不随录像进度变化。导出可关闭显性水印，调阅始终叠加。 |
 
 `VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
 
@@ -320,6 +320,57 @@ query_failed 表示读取失败。query_complete 且候选为空只表示本次�
 
 四项之和应等于 `filtered_writes`。标识可被复用，时序重合仅供排查，不能据此增加目标写入数或确认操作者。若 `capture_clean=false`，请先检查采集失败或事件丢失情况。
 
+**终端上报文件摘要**　在 `local` 模式下使用真实终端的 Bearer 凭证调用 `POST /api/v1/terminal-observations`，请求示例见 [OpenAPI](docs/openapi.json)。终端仅提供报告编号、带时区的观察时间、卷指纹前缀、文件大小和 SHA-256。服务端从凭证确定终端身份，记录接收时间，按大小和摘要查询所有相符的成品登记。摘要相符只能说明上报内容与登记一致，无法证明实际复制人。
+
+首次接收、未命中和同内容重试均返回 `204` 空响应。调查员通过原有 `export-observations` 查询命中，浏览器无需终端凭证。服务端每次重新鉴权，回执和命中记录在同一事务内提交，未命中时只保存去重回执。换内容复用编号返回 `409 observation_conflict`。
+
+**监听器远程模式**　在终端设置真实终端凭证环境变量 `VWT_TERMINAL_TOKEN`，确认目标服务器可信且测试目录获准上报摘要。在服务器使用 `local` 认证并启动 API 后，可用以下命令进行本机联调。
+
+```powershell
+python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http://127.0.0.1:8000
+```
+
+跨机器时将地址换成可信的 HTTPS 服务根地址，不附加路径。仅回环地址允许 HTTP。远程模式与 `--record-matches` 互斥，不读取终端本地数据库。程序递归处理指定目录内新建、修改和改名的非空普通文件，包含非视频文件。程序会发送这些文件的大小和摘要等报告字段，不上传路径、文件名或文件内容。启动前已有的文件不会补扫。
+
+看到 `watching` 后再复制测试文件。`observation_accepted` 表示服务端已接收报告，命中情况请由调查员查档。默认同步发送。网络异常或 HTTP 503 时，客户端等待 1 秒，用原始报告重试一次。仍失败时输出 `observation_failed` 并退出，`delivery_unconfirmed` 表示无法确认服务端是否已经入库。
+
+**断网补发**　在固定磁盘上选择一个已有的私有目录，每个监听器独占一个目录。在后端仓库根目录可用以下命令启用。
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\data\usb-outbox
+python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http://127.0.0.1:8000 --outbox .\data\usb-outbox
+```
+
+**补发联验**　安装开发依赖后，在后端仓库根目录运行下列命令。测试在回环地址使用临时端口和独立数据库，无需插盘或更改网络设置。
+
+```powershell
+python -m unittest discover -s tests -k http_outbox
+```
+
+测试让两份报告在服务不可达时入队，随后启动 API，模拟第一份报告已入库但客户端连续收到两次 503。此时本地待发两份，服务端查档应只有一条命中。重建队列时先验证其他终端的凭证被拒，再用原终端的新凭证补发。最终待发数为零，查档有两条不同观察时间的记录，第一条事件编号保持不变。
+
+实盘核对时，先确认测试成品已在目标服务器登记，再等监听器输出 `watching` 后复制。用调查账号在「溯源查档」中输入成品编号，查看「U 盘成品命中记录」。`observation_accepted` 只表示报告已接收。普通复制命中不会生成受控工具的写盘回执。上面的自动测试从报告入队开始，未覆盖设备插拔和文件通知。
+
+**检查积压**　在另一终端执行以下命令，目录与监听器的 `--outbox` 保持一致。监听器停止后也可查询，无需插盘或提供终端凭证。命令只读本地队列，不启动补发。
+
+```powershell
+python -m vwt_api.observation_outbox --status .\data\usb-outbox
+```
+
+`pending_count` 包括已发出但未确认的报告。`first_observed_at` 是队首报告的 UTC 观察时间，按入队顺序取值。队列为空时返回 `empty`、0 和 `null`，仅表示本机没有待发报告。服务端是否匹配成品请另查命中记录。数据库缺失、读取失败或队首报告无效时返回 `outbox_unavailable` 并以退出码 1 结束，不创建新库。
+
+监听器先将报告写入终端本地的 `observations.sqlite3`，输出 `observation_queued`。后台按入队顺序发送，收到 204 后移除待发记录。网络或 503 错误在短重试后输出 `observation_deferred`，从 2 秒开始加倍等待，最长 60 秒。等待期间继续监听。程序重启时使用相同目录、服务器地址和凭证，即使尚未插盘也会补发。服务器已经入库但确认丢失时，原报告编号可避免重复登记。
+
+队列含文件摘要、观察时间、卷指纹前缀、服务器地址和凭证编号，不保存令牌、视频或文件名。请限制目录访问并留意可用空间。认证被拒、报告冲突或队列故障时监听停止，已入队的未确认报告保留。尚未入队的通知无法在重启后恢复。
+
+**积压期间换证**　先停止旧监听器。为原有 `terminal_id` 签发新凭证，更新 `VWT_TERMINAL_TOKEN` 后，以原服务器地址和原队列目录重新启动。监听器仅在有积压且凭证编号改变时调用 `POST /api/v1/terminal-observations/check-binding`。服务端用新凭证认证，按旧凭证编号核对终端登记。旧凭证可以过期或被撤销，但其登记记录必须保留。成功后队列切换凭证，按原报告编号补发。这里核对的是登记终端身份，未验证物理机器。
+
+服务器地址变化或核对期间队列绑定变化时返回 `outbox_destination_changed`。不同终端即使绑定相同产品账号也会被拒绝。出现 `outbox_binding_denied` 时核对凭证和终端登记，出现 `outbox_binding_unavailable` 时检查网络及服务端版本后重启。核对失败时不会发出积压报告。
+
+**队列容量与漏报提示**　终端在启动 `--outbox` 时读取 `config.yml`（可用 `VWT_CONFIG` 指定）。`outbox_max_reports` 默认为 10000，表示最多保存的待发报告条数，必须为正整数。降低上限后，已有积压仍按顺序发送。条数上限不等于磁盘字节配额，SQLite 文件可能保留已释放的空间供后续复用。
+
+出现 `outbox_full` 时，后台继续补发，监听器暂停计算摘要。待发数量低于上限后，`outbox_resumed` 表示恢复处理。暂停期间内存最多保留 128 个待检查路径，超出时输出 `match_queue_full`。待检查文件在恢复前被覆盖、删除或设备断开，都可能造成漏报。请核对这段时间的操作记录。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。
@@ -352,7 +403,7 @@ Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audi
 
 **本地保存命中记录**　在同一台后端主机上配置已登记真实终端的环境变量 `VWT_TERMINAL_TOKEN`，运行 `python -m vwt_api.removable_watch F: --match-exports VWT-Test --record-matches`。默认关闭保存。启动和每次保存均检查终端凭证及绑定账号，模拟终端不可用。此选项需要后端数据库写权限。
 
-`export_match` 表示内容匹配，随后出现 `observation_saved` 才表示本地事务提交成功。`terminal_export_observations` 按事件编号关联本次全部候选编号，记录终端、UTC 命中时间和卷指纹前缀。命中可涉及其他账号导出的成品，无法据此确定复制人、写入结果或违规行为。记录与受控写盘回执分开，暂未接入网页。出现 `observation_failed` 时程序退出，请检查凭证或数据库后重启，失败的事件不会自动补录。
+`export_match` 表示内容匹配，随后出现 `observation_saved` 才表示本地事务提交成功。`terminal_export_observations` 按事件编号关联本次全部候选编号，记录终端、UTC 命中时间和卷指纹前缀。命中可涉及其他账号导出的成品，无法据此确定复制人、写入结果或违规行为。使用同一数据库的 API 可供调查员在「溯源查档」页查询命中记录，页面将其与受控写盘回执分开展示。出现 `observation_failed` 时程序退出，请检查凭证或数据库后重启，失败的事件不会自动补录。
 
 **目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。默认仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
 
@@ -571,7 +622,7 @@ python -m vwt_api.cleanup --apply
 ## 日志和审计设计
 
 - **运行日志用于排查故障。** API 和视频处理进程记录结构化日志，包含 UTC 时间、级别、组件、耗时、结果和错误码。API 请求以 `request_id` 关联，后台处理和重试以 `job_id` 串联。任务记录排队、开始和结束，媒体处理记录探测、转码和水印处理失败。服务日志按配置轮转，独立命令行的日志写入标准错误，便于从标准输出单独读取 JSON 结果。
-- **业务审计用于追溯和人工复核。** SQLite 的 `export_records` 保留导出申请账号及当时权限、水印编号和成品就绪时间。`audit_events` 记录下载请求和查档的服务端访问结果，包含 UTC 时间、请求 ID、已认证账号、资源编号、HTTP 状态和错误码。未认证请求的账号字段为空。下载审计对应服务端作出响应的时点，实际写盘、外发与阻断事件由终端组件在接入后采集。
+- **业务审计用于追溯和人工复核。** SQLite 的 `export_records` 保留导出申请账号及当时权限、水印编号和成品就绪时间。`audit_events` 记录下载请求和查档的服务端访问结果，包含 UTC 时间、请求 ID、已认证账号、资源编号、HTTP 状态和错误码。未认证请求的账号字段为空。下载审计对应服务端作出响应的时点，受控写盘结果和回读状态见终端写盘回执，普通复制的内容匹配见 U 盘成品命中记录。仅凭下载审计无法确定文件是否写入或外发。
 
 日志只记录排查和复核所需的字段，避免写入 Bearer 凭证、请求正文、视频内容和原始本地路径。审计入库失败时，同一条运行日志会标记 `audit_write_failed`。在有权读取本机数据库的后端主机上，可用服务的同一份配置查询。命令默认返回最新 20 条 JSON 事件，支持按资源编号和事件类型筛选，数据库以只读方式打开。
 

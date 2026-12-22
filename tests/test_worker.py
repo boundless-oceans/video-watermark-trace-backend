@@ -23,19 +23,22 @@ def readback(*ids):
 
 
 class WorkerReadbackTests(unittest.TestCase):
-    def prepare(self, seconds, readings, minimum=30, *, historical=False):
+    def prepare(self, seconds, readings, minimum=30, *, historical=False, visible=False):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         data_dir = Path(directory.name)
         source = data_dir / "source.mp4"
         source.write_bytes(b"source")
-        job = ClaimedJob("sample-job", "embed", source, TRACE_ID, False, historical_recording=historical)
+        job = ClaimedJob("sample-job", "embed", source, TRACE_ID, visible, historical_recording=historical,
+                         reserved_at="2026-12-31T16:01:02.123456Z")
         output = export_path(data_dir, job.job_id)
         extract = Mock(side_effect=readings)
 
         def embed(input_path, output_path, *args, **kwargs):
             self.assertEqual(input_path, source)
             self.assertEqual(kwargs["preserve_timestamps"], historical)
+            self.assertEqual(kwargs["visible_text"], "授权调阅 | 31f4e1bf\n导出签发 2027-01-01 00:01:02 北京时间"
+                             if visible else None)
             output_path.write_bytes(b"encoded video")
 
         engine = SimpleNamespace(embed=embed, extract=extract, window_seconds=2, embedding_device="cpu")
@@ -48,6 +51,11 @@ class WorkerReadbackTests(unittest.TestCase):
             )
         windows = [call.kwargs.get("time_span") for call in extract.call_args_list]
         return outcome, output.exists(), windows
+
+    def test_visible_export_uses_reservation_time_in_beijing(self):
+        outcome, kept, _ = self.prepare(6, [readback(TRACE_ID)], visible=True)
+        self.assertIsNone(outcome)
+        self.assertTrue(kept)
 
     def test_long_export_with_three_matching_samples_is_kept(self):
         outcome, kept, windows = self.prepare(50, [readback(TRACE_ID)] * 3)

@@ -238,6 +238,22 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
 
+## 海康 NVR 的 ISAPI 只读检查
+
+在管理员授权的网络内，使用允许读取设备信息和通道配置的专用账号。此命令独立于 HCNetSDK，仅访问手动指定的一台设备。示例域名需替换为管理方提供、与设备证书匹配的 HTTPS 地址。
+
+```powershell
+python -m vwt_api.hikvision_isapi https://nvr.example.test
+python -m vwt_api.hikvision_isapi https://nvr.example.test --ca 'D:\certs\school-ca.pem'
+```
+
+两条命令任选其一。第二条使用管理方确认的 PEM 信任证书。运行时交互输入设备账号和密码，不要将密码放入 URL。使用 Digest 认证，禁用环境代理及重定向，超时沿用 `probe_timeout_seconds`。设备仅提供 HTTP 时请先与管理员确认接入方案。
+
+先读取 `GET /ISAPI/System/deviceInfo`，再读取 `GET /ISAPI/ContentMgmt/InputProxy/channels`。仅处理 UTF-8 XML。成功时 `read_complete` 返回型号、固件版本和已配置的数字输入编号，不包含摄像头地址或序列号。编号不代表在线状态或录像轨道号，读取成功也不能证明具有录像下载权。
+
+- `tls_failed` 时核对证书信任和主机名。遇到 `http_401` 或 `http_403` 时停止尝试，向管理员确认认证方式和权限。
+- `channels_unavailable` 表示已读取设备信息，但通道请求失败或格式不兼容。保留 `reason` 用于排查，不将它视为空列表。仅两次读取均成功时退出码为 0。
+
 ## 海康设备网络 SDK 离线预检
 
 Windows 后端主机使用与 Python 位数一致的官方设备网络 SDK。完整解压到仓库外、普通用户不能随意替换文件的本地目录，保留依赖 DLL 和组件目录。只选择可信安装包，以下命令会执行其中的原生代码。无需录像机地址、设备密码或管理员权限。

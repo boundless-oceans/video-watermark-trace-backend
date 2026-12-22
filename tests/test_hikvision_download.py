@@ -1,3 +1,5 @@
+import io
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,11 +58,50 @@ class DownloadTests(unittest.TestCase):
         with open_database(self.settings.data_dir) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 0)
 
-    def run_import(self, handler):
+    def run_import(self, handler, progress=None):
         client = httpx.Client(base_url="https://nvr.test", transport=httpx.MockTransport(handler))
         with patch.object(httpx, "Client", return_value=client):
             return api.run("https://nvr.test", "test", "secret", None, 5, self.query,
-                           import_settings=self.settings, camera="LAB-01")
+                           import_settings=self.settings, camera="LAB-01", progress=progress)
+
+    def test_progress_counts_bytes_and_limits_refresh(self):
+        size = 3 * 65536
+
+        def download(request):
+            return httpx.Response(200, headers={"Content-Length": str(size)}, stream=httpx.ByteStream(b"x" * size))
+
+        updates = []
+        with patch.object(api, "_search", return_value={self.query: {URI}}), \
+                patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")), \
+                patch.object(api, "monotonic", side_effect=[10, 10.1, 10.5, 11]):
+            result = self.run_import(download, lambda *args: updates.append(args))
+        self.assertEqual(result["status"], "import_complete")
+        self.assertEqual(updates, [(0, size, 0), (131072, size, 0.5), (size, size, 1)])
+
+    def test_cli_progress_keeps_stdout_machine_readable(self):
+        args = ["https://nvr.test", "--track", "101", "--start", self.query.start.isoformat(),
+                "--end", self.query.end.isoformat(), "--import-as", "LAB"]
+
+        def run(*args, progress, **kwargs):
+            if progress:
+                progress(1048576, 2097152, 2)
+                progress(2097152, 2097152, 3)
+            return {"status": "import_complete"}
+
+        for tty, extra in [(True, []), (False, []), (True, ["--no-progress"])]:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(api, "load_settings", return_value=self.settings), \
+                    patch.object(api, "run", side_effect=run), patch("sys.stdin.isatty", return_value=True), \
+                    patch("builtins.input", return_value="test"), patch("getpass.getpass", return_value="secret"), \
+                    patch("sys.stdout", stdout), patch("sys.stderr", stderr), patch.object(stderr, "isatty", return_value=tty):
+                self.assertEqual(api.main(args + extra), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), {"status": "import_complete"})
+            self.assertNotIn("secret", stderr.getvalue())
+            if tty and not extra:
+                self.assertIn("50%  1.00 / 2.00 MiB  平均 0.50 MiB/s", stderr.getvalue())
+                self.assertIn("100%", stderr.getvalue())
+            else:
+                self.assertNotIn("MiB", stderr.getvalue())
 
     def test_permission_failure_identifies_request(self):
         def denied(request):
@@ -101,7 +142,11 @@ class DownloadTests(unittest.TestCase):
                 return httpx.Response(200, headers={"Content-Length": "70000"}, stream=BrokenStream())
 
             with self.subTest(status=status), patch.object(api, "_search", return_value={self.query: {URI}}):
-                self.assertEqual(self.run_import(interrupted), {"stage": "download", "status": status})
+                updates = []
+                result = self.run_import(interrupted, lambda *args: updates.append(args))
+                self.assertEqual(result, {"stage": "download", "status": status})
+                self.assertTrue(updates)
+                self.assertTrue(all(received < total for received, total, _ in updates))
                 self.assert_empty()
                 self.assertEqual(set(self.settings.data_dir.iterdir()), before)
 

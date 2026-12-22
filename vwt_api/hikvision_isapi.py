@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -194,10 +195,21 @@ def _download_body(uri, host, segment):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def _show_progress(received: int, total: int, elapsed: float) -> None:
+    mib = 1024 * 1024
+    speed = f"{received / mib / elapsed:.2f}" if elapsed > 0 else "--"
+    percent = received * 100 // total
+    line = f"下载 {percent:3d}%  {received / mib:.2f} / {total / mib:.2f} MiB  平均 {speed} MiB/s"
+    print(f"\r{line:<62}", file=sys.stderr, end="", flush=True)
+    if received == total:
+        print("\n下载完成，正在校验并登记录像…", file=sys.stderr, flush=True)
+
+
 class IsapiRecorder:
-    def __init__(self, client, settings):
+    def __init__(self, client, settings, progress=None):
         self.client = client
         self.settings = settings
+        self.progress = progress
         self.matches = {}
         self.stage = "storage"
 
@@ -232,12 +244,22 @@ class IsapiRecorder:
                     raise ProbeError("invalid_download_size")
                 expected = int(length)
                 with raw.open("xb") as out:
+                    if self.progress:
+                        started = last = monotonic()
+                        self.progress(0, expected, 0.0)
                     for chunk in response.iter_raw(chunk_size=65536):
                         if out.tell() + len(chunk) > expected:
                             raise ProbeError("incomplete_download")
                         out.write(chunk)
+                        if self.progress and out.tell() < expected:
+                            now = monotonic()
+                            if now - last >= 0.5:
+                                self.progress(out.tell(), expected, now - started)
+                                last = now
                     if out.tell() != expected:
                         raise ProbeError("incomplete_download")
+            if self.progress:
+                self.progress(expected, expected, monotonic() - started)
             self.stage = "media"
             media = prepare_staged_media(raw, self.settings)
             if media.container != "mp4":
@@ -250,7 +272,7 @@ class IsapiRecorder:
             return media.size
 
 
-def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None):
+def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None):
     recorder = None
     stage = "certificate"
 
@@ -270,7 +292,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
                 if query is None:
                     return inspect_device(client, on_channels=reading_channels)
                 return search_recordings(client, query)
-            recorder = IsapiRecorder(client, import_settings)
+            recorder = IsapiRecorder(client, import_settings, progress)
             recordings.initialize_recordings(import_settings.data_dir)
             try:
                 entry = import_segment(recorder, query, import_settings.data_dir,
@@ -315,6 +337,7 @@ def main(argv=None):
     parser.add_argument("--start", help="开始时间，含时区，精确到秒")
     parser.add_argument("--end", help="结束时间，含时区，精确到秒")
     parser.add_argument("--import-as", metavar="CAMERA", help="下载完整匹配的单段录像，按指定机位代号登记")
+    parser.add_argument("--no-progress", action="store_true", help="关闭交互终端的下载进度")
     args = parser.parse_args(argv)
     try:
         origin = endpoint(args.origin)
@@ -340,14 +363,18 @@ def main(argv=None):
     if not sys.stdin.isatty():
         parser.error("请在交互终端运行。")
     try:
-        username = input("设备测试账号：").strip()
+        print("设备测试账号：", file=sys.stderr, end="", flush=True)
+        username = input().strip()
         password = getpass.getpass("设备密码：")
     except (KeyboardInterrupt, EOFError):
         return 1
     if not username or not password:
         parser.error("账号和密码不能为空。")
+    progress = _show_progress if args.import_as and not args.no_progress and sys.stderr.isatty() else None
     result = run(origin, username, password, args.ca, settings.probe_timeout_seconds, query,
-                 import_settings=settings if args.import_as else None, camera=args.import_as)
+                 import_settings=settings if args.import_as else None, camera=args.import_as, progress=progress)
+    if progress and result.get("stage") == "download":
+        print(file=sys.stderr)
     print(json.dumps(result))
     return 0 if result["status"] in ("read_complete", "search_complete", "import_complete") else 1
 

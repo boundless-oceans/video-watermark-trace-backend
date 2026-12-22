@@ -276,6 +276,10 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "
 python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "2026-12-19T10:00:00+08:00" --end "2026-12-19T10:00:06+08:00" --import-as LAB-01
 ```
 
+交互终端默认在同一行显示下载百分比、已下载量、总大小和本次传输的平均速度，例如 `下载  50%  1.00 / 2.00 MiB  平均 0.50 MiB/s`。传输期间最多每半秒刷新一次，开始和结束时立即显示。100% 表示已收齐下载数据，媒体校验、必要的转封装和登记完成后才会返回 `import_complete`。
+
+账号提示和进度写入标准错误，标准输出保留给最终 JSON。使用 `--no-progress` 或将标准错误重定向到文件时，工具会关闭进度显示。
+
 只有指定 `--import-as` 才会下载。工具重新查询该时段，找不到完整匹配时返回 `exact_segment_required`，同一时段对应多个回放地址时返回 `ambiguous_recording`。工具核对回放地址的主机和轨道，将地址提交给同一台录像机的 HTTPS 下载接口，不直接连接 RTSP。
 
 首版要求设备提供 `Content-Length`，下载文件和入库 MP4 各自最多 512 MiB。下载后核对字节数并探测媒体格式，兼容的 MPEG-PS 录像先转封装。下载或校验失败时清理本次临时文件和未登记的副本。

@@ -254,6 +254,20 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --ca 'D:\certs\school
 - `tls_failed` 时核对证书信任和主机名。遇到 `http_401` 或 `http_403` 时停止尝试，向管理员确认认证方式和权限。
 - `channels_unavailable` 表示已读取设备信息，但通道请求失败或格式不兼容。保留 `reason` 用于排查，不将它视为空列表。仅两次读取均成功时退出码为 0。
 
+### 按录像轨道搜索历史时段
+
+复用上面的 HTTPS 连接和交互式账号输入。请先由管理员确认录像轨道号，不能把设备检查返回的 `input_ids` 直接当成轨道号。以下 `101` 仅为示例。
+
+```powershell
+python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "2026-12-19T10:00:00+08:00" --end "2026-12-19T10:05:00+08:00"
+```
+
+三个参数须同时提供。按[海康 NVR 查询示例](https://www.hikvisioneurope.com/eu/portal/portal/Technology%20Partner%20Program/03-How%20to/How%20to%20search%20and%20download%20the%20video%20file%20from%20NVR%20via%20ISAPI.pdf)向 `POST /ISAPI/ContentMgmt/search` 提交整秒 UTC 时间。仅查询，不下载或登记，输出不含回放地址。时间必须带时区，返回的 `Z` 表示 UTC。
+
+`search_complete` 的 `items` 为相交时段列表，按起止时间去重排序。查询区间含起点、不含终点，保留设备返回的完整片段边界，因此结果可能超出查询区间。空列表表示本次未找到相交时段。每页请求最多 40 条，最多 25 页。遇到 `search_limit` 请缩短时段，遇到 `search_stalled` 请核对设备分页行为。分页、轨道号或时区校验失败时退出码为 1，不输出部分结果。
+
+当前用模拟 HTTPS 设备验证，现场仍需将结果与录像机本地回放时间及通道逐项对照。
+
 ## 海康设备网络 SDK 离线预检
 
 Windows 后端主机使用与 Python 位数一致的官方设备网络 SDK。完整解压到仓库外、普通用户不能随意替换文件的本地目录，保留依赖 DLL 和组件目录。只选择可信安装包，以下命令会执行其中的原生代码。无需录像机地址、设备密码或管理员权限。

@@ -1,9 +1,10 @@
+import errno
 import io
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -78,6 +79,56 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result["status"], "import_complete")
         self.assertEqual(updates, [(0, size, 0), (131072, size, 0.5), (size, size, 1)])
 
+    def test_disk_budget_shared_and_separate_volumes(self):
+        staging, library = Mock(), Mock()
+        staging.stat.return_value.st_dev = 1
+        library.stat.return_value.st_dev = 1
+        with patch.object(api.shutil, "disk_usage", return_value=Mock(free=350)) as usage:
+            api._check_download_space(staging, library, 100, 50)
+            usage.assert_called_once_with(staging)
+        library.stat.return_value.st_dev = 2
+        with patch.object(api.shutil, "disk_usage", side_effect=[Mock(free=250), Mock(free=150)]) as usage:
+            api._check_download_space(staging, library, 100, 50)
+            self.assertEqual(usage.call_args_list, [call(staging), call(library)])
+        for location, free in [("staging", [249]), ("library", [250, 149])]:
+            with patch.object(api.shutil, "disk_usage", side_effect=[Mock(free=n) for n in free]), \
+                    self.assertRaises(api.InsufficientSpace) as error:
+                api._check_download_space(staging, library, 100, 50)
+            self.assertEqual(error.exception.details["location"], location)
+
+    def test_low_space_aborts_before_stream_read(self):
+        class Unreadable(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("Unexpected body read")
+
+        def download(request):
+            return httpx.Response(200, headers={"Content-Length": "100"}, stream=Unreadable())
+
+        reserve = 512 * 1024**2
+        with patch.object(api, "_search", return_value={self.query: {URI}}), \
+                patch.object(api.shutil, "disk_usage", return_value=Mock(free=reserve + 299)):
+            result = self.run_import(download)
+        self.assertEqual(result, {"status": "insufficient_disk_space", "stage": "storage",
+                                  "location": "shared", "required_bytes": reserve + 300, "free_bytes": reserve + 299})
+        self.assert_empty()
+
+    def test_space_lost_after_download_discards_copy(self):
+        def download(request):
+            return httpx.Response(200, headers={"Content-Length": "5"}, stream=httpx.ByteStream(b"video"))
+
+        before = set(self.settings.data_dir.iterdir())
+        for remaining in (0, 1024**3):
+            with patch.object(api, "_search", return_value={self.query: {URI}}), \
+                    patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")), \
+                    patch.object(api.shutil, "disk_usage", side_effect=[Mock(free=1024**3), Mock(free=remaining)]), \
+                    patch.object(api.shutil, "copyfileobj", side_effect=OSError(errno.ENOSPC, "full")) as copy:
+                result = self.run_import(download)
+            self.assertEqual(result["status"], "insufficient_disk_space")
+            self.assertEqual(result["stage"], "storage")
+            self.assertEqual(copy.called, bool(remaining))
+            self.assert_empty()
+            self.assertEqual(set(self.settings.data_dir.iterdir()), before)
+
     def test_cli_progress_keeps_stdout_machine_readable(self):
         args = ["https://nvr.test", "--track", "101", "--start", self.query.start.isoformat(),
                 "--end", self.query.end.isoformat(), "--import-as", "LAB"]
@@ -132,6 +183,7 @@ class DownloadTests(unittest.TestCase):
     def test_interrupted_stream_removes_partial_files(self):
         before = set(self.settings.data_dir.iterdir())
         for error, status in [(httpx.ReadTimeout, "timeout"), (httpx.ReadError, "read_failed"),
+                              (lambda msg: OSError(errno.ENOSPC, msg), "insufficient_disk_space"),
                               (httpx.RemoteProtocolError, "incomplete_response"), (KeyboardInterrupt, "cancelled")]:
             class BrokenStream(httpx.SyncByteStream):
                 def __iter__(self):

@@ -31,6 +31,7 @@ class Settings(BaseModel):
     ffmpeg_filter_threads: Annotated[int, Field(strict=True, ge=0)] = 0
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
+    nvr_disk_reserve_mib: Annotated[int, Field(strict=True, ge=0)] = 512
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24

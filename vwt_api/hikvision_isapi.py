@@ -1,6 +1,7 @@
 """Inspect an authorized recorder, search recordings or import a selected segment."""
 
 import argparse
+import errno
 import getpass
 import json
 import shutil
@@ -33,6 +34,27 @@ MAX_XML = 1024 * 1024
 
 class ProbeError(Exception):
     pass
+
+
+class InsufficientSpace(ProbeError):
+    def __init__(self, location, required, free):
+        super().__init__("insufficient_disk_space")
+        self.details = {"location": location, "required_bytes": required, "free_bytes": free}
+
+
+def _require_space(directory: Path, location: str, required: int) -> None:
+    free = shutil.disk_usage(directory).free
+    if free < required:
+        raise InsufficientSpace(location, required, free)
+
+
+def _check_download_space(staging: Path, library: Path, size: int, reserve: int) -> None:
+    # The original, a possible remux and the library copy can coexist.
+    if staging.stat().st_dev == library.stat().st_dev:
+        _require_space(staging, "shared", 3 * size + reserve)
+    else:
+        _require_space(staging, "staging", 2 * size + reserve)
+        _require_space(library, "library", size + reserve)
 
 
 def endpoint(value):
@@ -243,6 +265,11 @@ class IsapiRecorder:
                 if not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_FILE_BYTES:
                     raise ProbeError("invalid_download_size")
                 expected = int(length)
+                self.stage = "storage"
+                reserve = self.settings.nvr_disk_reserve_mib * 1024**2
+                library = self.settings.recordings_root
+                _check_download_space(staging, library, expected, reserve)
+                self.stage = "download"
                 with raw.open("xb") as out:
                     if self.progress:
                         started = last = monotonic()
@@ -267,6 +294,7 @@ class IsapiRecorder:
             if media.size > MAX_FILE_BYTES:
                 raise ProbeError("invalid_download_size")
             self.stage = "storage"
+            _require_space(library, "library", media.size + reserve)
             with media.path.open("rb") as source:
                 shutil.copyfileobj(source, target)
             return media.size
@@ -315,6 +343,8 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         return failure("storage_unavailable")
     except httpx.RemoteProtocolError:
         return failure("incomplete_response")
+    except InsufficientSpace as exc:
+        return failure(str(exc)) | exc.details
     except ProbeError as exc:
         return failure(str(exc))
     except httpx.TimeoutException:
@@ -323,7 +353,9 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         return failure("tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed")
     except httpx.ReadError:
         return failure("read_failed")
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+            return failure("insufficient_disk_space")
         return failure("ca_unavailable" if stage == "certificate" else "storage_unavailable")
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, NotImplementedError, OverflowError):
         return failure("request_failed")

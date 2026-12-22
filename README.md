@@ -280,6 +280,16 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "
 
 账号提示和进度写入标准错误，标准输出保留给最终 JSON。使用 `--no-progress` 或将标准错误重定向到文件时，工具会关闭进度显示。
 
+工具收到文件长度后、读取视频正文前会检查可用空间。设下载大小为 S，`config.yml` 中的 `nvr_disk_reserve_mib` 为每个卷额外保留的 MiB 数，默认 512，设为 0 时仍检查文件所需空间。
+
+| 目录所在卷 | 最低可用空间估算 |
+| --- | --- |
+| `data_dir` 和 `recordings_root` 同卷 | 3 × S + 余量 |
+| 分卷时的临时目录 `data_dir` | 2 × S + 余量 |
+| 分卷时的录像库 `recordings_root` | S + 余量 |
+
+估算包含原始下载、可能的转封装副本和入库副本。入库前按实际 MP4 大小加余量复查录像库。检查不会锁定磁盘空间。预检或复查发现空间不足时返回 `insufficient_disk_space`，`location` 标明共用卷（`shared`）、临时目录（`staging`）或录像库（`library`），`required_bytes` 和 `free_bytes` 分别为本次检查所需和可用的字节数。写入过程中系统直接报告磁盘已满时也会清理本次副本，此时可能没有容量数字。
+
 只有指定 `--import-as` 才会下载。工具重新查询该时段，找不到完整匹配时返回 `exact_segment_required`，同一时段对应多个回放地址时返回 `ambiguous_recording`。工具核对回放地址的主机和轨道，将地址提交给同一台录像机的 HTTPS 下载接口，不直接连接 RTSP。
 
 首版要求设备提供 `Content-Length`，下载文件和入库 MP4 各自最多 512 MiB。下载后核对字节数并探测媒体格式，兼容的 MPEG-PS 录像先转封装。下载或校验失败时清理本次临时文件和未登记的副本。

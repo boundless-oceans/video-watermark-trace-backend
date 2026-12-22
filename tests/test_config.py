@@ -10,6 +10,13 @@ from vwt_api.config import Settings, load_settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_nvr_reserve_is_nonnegative_mib(self):
+        self.assertEqual(Settings().nvr_disk_reserve_mib, 512)
+        self.assertEqual(Settings(nvr_disk_reserve_mib=0).nvr_disk_reserve_mib, 0)
+        for invalid in (-1, True, 1.5, "512"):
+            with self.assertRaises(ValidationError):
+                Settings(nvr_disk_reserve_mib=invalid)
+
     def test_outbox_limit_is_a_positive_integer(self):
         self.assertEqual(Settings().outbox_max_reports, 10000)
         self.assertEqual(Settings(outbox_max_reports=1).outbox_max_reports, 1)

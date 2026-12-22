@@ -23,6 +23,7 @@ class Settings(BaseModel):
 
     data_dir: Path = Path("data")
     recordings_root: Path | None = None
+    hcnet_sdk_dir: Path | None = None
     playback_session_ttl_minutes: Annotated[int, Field(strict=True, ge=1, le=1440)] = 30
     ffmpeg: Annotated[str, Field(strict=True, min_length=1)] = "ffmpeg"
     ffprobe: Annotated[str, Field(strict=True, min_length=1)] = "ffprobe"
@@ -73,6 +74,7 @@ def load_settings() -> Settings:
     for key, variable in (
         ("data_dir", "VWT_DATA_DIR"), ("ffmpeg", "VWT_FFMPEG"), ("ffprobe", "VWT_FFPROBE"),
         ("videoseal_model", "VWT_VIDEOSEAL_MODEL"),
+        ("hcnet_sdk_dir", "VWT_HCNET_SDK_DIR"),
     ):
         if variable in os.environ:
             values[key] = os.environ[variable]

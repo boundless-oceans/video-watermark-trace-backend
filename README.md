@@ -238,6 +238,22 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
 
+## 海康设备网络 SDK 离线预检
+
+Windows 后端主机使用与 Python 位数一致的官方设备网络 SDK。完整解压到仓库外、普通用户不能随意替换文件的本地目录，保留依赖 DLL 和组件目录。只选择可信安装包，以下命令会执行其中的原生代码。无需录像机地址、设备密码或管理员权限。
+
+```powershell
+python -m vwt_api.hikvision_probe --sdk-dir 'D:\Hikvision\SDK\lib'
+```
+
+将示例路径换为直接包含 `HCNetSDK.dll` 的绝对目录。也可通过 `VWT_HCNET_SDK_DIR` 或 `config.yml` 的 `hcnet_sdk_dir` 指定，命令行优先。默认不配置，不会在 API 启动时加载 SDK。
+
+预检在独立子进程内初始化 SDK、读取原始构建号、检查计划使用的设备接口是否导出，然后释放资源。仅 `sdk_ready` 返回退出码 0。所有结果的 `device_verified` 均为 `false`，还需用授权测试设备核对通道、权限和下载能力。
+
+- `not_configured`、`invalid_directory`、`dll_not_found` 时检查路径和文件位置。
+- `load_failed` 时按 `winerror` 核对 Python 位数、依赖库与运行环境。缺少接口时按 `symbol` 或 `missing` 核对 SDK 版本。
+- `init_failed` 或 `cleanup_failed` 时核对厂商错误码 `sdk_error`。子进程超出 `probe_timeout_seconds` 时返回 `timeout`，异常退出时返回 `probe_failed`。
+
 ## 用本地样本模拟 NVR
 
 在后端主机执行，使用独立测试配置，先设置彼此分离的 `data_dir` 和 `recordings_root`，并创建后者。另在独立的 `test-media/mock-nvr` 目录放入已获授权的 6 秒 MP4 样本 `sample.mp4` 和 UTF-8 文件 `catalog.json`。该原型只读取本地文件，不连接录像机。

@@ -320,7 +320,15 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                 outcome = JobError(code="processing_failed", message="无法处理任务视频，请核对视频文件后重试。")
 
             if outcome is None:
-                status = finish_export(settings.data_dir, job, settings.artifact_retention_hours)
+                try:
+                    status = finish_export(settings.data_dir, job, settings.artifact_retention_hours)
+                except OSError:
+                    outcome = JobError(code="processing_failed", message="导出成品校验失败，请重新导出。")
+                    status = finish_job(settings.data_dir, job, outcome)
+                    try:
+                        export_path(settings.data_dir, job.job_id).unlink(missing_ok=True)
+                    except OSError:
+                        log_event("export_cleanup_failed", level="WARNING", job_id=job.job_id)
             else:
                 status = finish_job(settings.data_dir, job, outcome)
             error_code = outcome.code if isinstance(outcome, JobError) else None

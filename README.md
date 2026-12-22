@@ -271,6 +271,8 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 登记和签发时使用命令返回的编号替换占位符。实际操作按需运行撤销或停用命令。联调模拟终端登记时加 `--source simulation`。凭证有效期沿用 `auth_token_ttl_hours`，签发时输出明文，交给终端组件保存。
 
+调查员使用具备 `trace:read` 权限的本地个人凭证访问 `GET /api/v1/traces/{trace_id}/export-observations`，查询同一后端数据库中由 `--record-matches` 保存的命中。每页默认 20 条，使用 `limit` 和 `cursor` 翻页。已登记编号没有命中时返回空列表。命中时间仅表示发现文件的时间，多个候选编号可以共享同一事件编号。
+
 终端通过 `POST /api/v1/terminal-events` 上报绑定账号的成品写入及回读结果。调查员用个人凭证查询 `GET /api/v1/traces/{trace_id}/terminal-events`。实际写盘和回读状态由登记终端报告，卷白名单拒绝由服务端记录，浏览器下载仍单独记为服务端行为。字段和分页以 [OpenAPI](docs/openapi.json) 为准。
 
 #### Windows 受控写盘
@@ -293,11 +295,38 @@ python -m vwt_api.terminal_cli disable <terminal_id>
 
 query_failed 表示读取失败。query_complete 且候选为空只表示本次查询未匹配到写入线索，路径格式、大小写差异或日志延迟都可能造成漏检。查询范围限制不改变 Windows 对全机可移动存储的审计范围。可用 `python -m unittest discover -s tests -p 'test_audit_reader.py' -v` 离线验证过滤逻辑。
 
+**Windows 进程账号自检**　在普通 Windows 终端运行 `python -m vwt_api.process_identity --self-test`。自检仅比较当前 Python 进程和自建子进程的主令牌账号，输出中不包含 SID、账号名、路径或 PID。程序只申请进程查询、等待和令牌查询权限，无需打开安全日志或修改策略。
+
+预期 `same_account=true`、`live_check=consistent`、`after_exit=unavailable`。复查会比较 PID 和进程创建时间。创建时间变化时返回 `instance_changed`，账号变化时返回 `account_changed`，无法读取或进程已退出时返回 `unavailable`。主令牌不能证明某次写入使用的线程身份或实际操作人，因此 `attribution_verified` 始终为假。此实验尚未与资源管理器的实时文件事件关联。
+
+**复制前后复查进程账号**　在有 Kernel-File 采集权限的 Windows 终端运行 `python -m vwt_api.etw_write_probe --child-copy-test test-media/vwt-test-423db43f.mp4`，样本可替换为不超过 16 MiB 的合成 MP4。程序仅针对自建复制子进程采集，在临时目录写入和回读，不需要 U 盘。采集启用失败时不会发出复制请求。
+
+子进程刷盘并关闭目标文件后等待父进程复查。查看 `worker_identity` 判断两次采样时进程实例和账号是否一致。仅在复查一致且能读取父进程账号时，`same_account` 才给出父子进程账号是否相同，否则为 `null`。未完成复查可能显示 `not_checked`，读取失败为 `unavailable`。`capture_verified` 仍只反映文件事件覆盖和回读校验，`attribution_verified` 保持为假。此检查不适用于资源管理器或其他未受控进程。
+
+**资源管理器复制与账号复查**　在管理员 PowerShell 中运行 `python -m vwt_api.etw_write_probe --explorer-test test-media/vwt-test-423db43f.mp4`。请使用合成短片，按提示回车开始后，按住 Ctrl 将 `sample.mp4` 从 `1-source` 拖到 `2-target`。两个目录在实验结束后保留。同盘直接拖动可能只发生移动。使用 `--usb-test` 时也会复查桌面外壳账号，需单独选择并确认测试盘。
+
+`shell_identity=consistent` 表示两次采样的桌面外壳进程实例和主令牌账号一致。`same_account` 比较外壳和探针的运行账号，无法比较时为 `null`。外壳 PID 改变时返回 `shell_changed`，同一 PID 的进程创建时间改变时返回 `instance_changed`，两者均不通过采集校验。外壳可能将复制委托给其他进程。即便 `copy_verified=true`，若 `write_evidence=no_target_writes`，也只能确认文件副本存在。实验不确认实际操作人，不写入审计库。
+
+资源管理器实验使用 `FILEIO` 关键字接收关闭事件，额外事件量可能增加。先看 `capture_clean` 判断采集是否完整。`shell_events.Close` 统计收到的外壳关闭事件，关闭后旧的文件对象标识失效，独立的文件名关联仍可用。采集完整时，`filtered_writes` 可分为关联到其他路径的 `shell_other_writes`、缺少路径关联的 `shell_unknown_writes` 和关联冲突的 `shell_ambiguous_writes`。这些计数不包含路径或文件内容。
+
+采集完整时，`filtered_identifier_timing` 将被过滤的每条写入只计一次。按事件时间和序号核对同类标识，分别比较文件对象（FileObject）和文件键（FileKey）。
+
+| 字段 | 写入与目标标识的关系 |
+| --- | --- |
+| `before_first_binding` | 写入早于该标识首次关联目标路径 |
+| `after_retirement` | 写入出现在已观察到关闭或名称删除之后 |
+| `other_overlap` | 与目标共享标识，但关联有冲突、发生复用或两种标识的时序不同 |
+| `no_overlap` | 没有与目标相同的非零同类标识 |
+
+四项之和应等于 `filtered_writes`。标识可被复用，时序重合仅供排查，不能据此增加目标写入数或确认操作者。若 `capture_clean=false`，请先检查采集失败或事件丢失情况。
+
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 
 每次从盘符根目录开始监听时创建独立的 `WatchSession`，将其 `key` 传给 `file_watch.watch` 的 `session_key`。用 `match` 核对同一主机、同一连续监听时段内的创建或修改通知和审计记录。换卷、通知丢失或重启后需重新建立会话。只有盘符和完整相对路径对应、时间相差不超过默认 2 秒的记录才列为候选。路径大小写按原样匹配，设备路径和其他别名可能漏配。时间窗口尚未用真实审计延迟校准。
 
-单条候选为 `candidate`，多条不同记录为 `ambiguous`，无匹配为 `unmatched`，其他通知为 `ignored`。摘要只列状态和候选事件记录号。此步骤不确认操作人或授权状态，尚未接入实时日志采集。
+监听一级子目录时用 `WatchSession("F:", started_at, folder="VWT-Test")`。安全日志路径必须包含完全相同的目录名，剥离该层目录后再与通知中的相对路径核对。默认仍从盘符根目录匹配。
+
+单条候选为 `candidate`，多条不同记录为 `ambiguous`，无匹配为 `unmatched`，其他通知为 `ignored`。`summary()` 保留状态和事件记录号。`evidence()` 分别比较账号安全标识符（SID）和进程编号（PID）。至少两个不同的有效值返回 `multiple`，全部有效且相同返回 `single`，其余返回 `unknown`。即使只有一个 SID，也可能是共享账号或服务账号。结果不含账号名、SID 原文和路径，`attribution_verified` 始终为假。当前仅用于离线复核。
 
 **离线解析单条 4663 事件**　在后端根目录用 PowerShell 验证合成样本，无需管理员权限或启动服务。
 
@@ -319,7 +348,19 @@ Get-Content -Raw tests/fixtures/synthetic-4663.xml | python -m vwt_api.file_audi
 
 看到 `monitoring` 表示等待设备，`watching` 才表示文件监听已启动。每两秒复核卷身份，发现移除、换卷或无法确认身份时关闭原监听。设备断开也可能先触发 `watch_failed`，程序会重试。切换、启动和重试期间可能漏报。按 Ctrl+C 停止并释放句柄，再安全弹出 U 盘。此命令只向终端输出事件，不读取文件内容，不判断写入权限，不拦截复制。
 
+**随插拔匹配导出成品**　运行 `python -m vwt_api.removable_watch F: --match-exports VWT-Test`。请确保首次接入 F: 的是已授权的测试盘，根目录下已有普通文件夹 `VWT-Test`。参数只填一级目录名。看到 `watching` 后再向该目录或子目录复制新版后端登记的成品，命中时查看 `export_match` 的 `trace_ids`。匹配规则见下文。此模式只读取指定目录树内的候选文件，断开后可等待原卷重新接入同一盘符。若检测到不同卷，输出 `volume_changed` 并退出，需重新选择。缺少目录时会重试，索引不可用时退出。不会自动创建目录、补扫旧文件或拦截复制。
+
+**本地保存命中记录**　在同一台后端主机上配置已登记真实终端的环境变量 `VWT_TERMINAL_TOKEN`，运行 `python -m vwt_api.removable_watch F: --match-exports VWT-Test --record-matches`。默认关闭保存。启动和每次保存均检查终端凭证及绑定账号，模拟终端不可用。此选项需要后端数据库写权限。
+
+`export_match` 表示内容匹配，随后出现 `observation_saved` 才表示本地事务提交成功。`terminal_export_observations` 按事件编号关联本次全部候选编号，记录终端、UTC 命中时间和卷指纹前缀。命中可涉及其他账号导出的成品，无法据此确定复制人、写入结果或违规行为。记录与受控写盘回执分开，暂未接入网页。出现 `observation_failed` 时程序退出，请检查凭证或数据库后重启，失败的事件不会自动补录。
+
 **目录变化验证**　在 Windows 上运行 `python -m vwt_api.file_watch "F:\VWT-Test"`，请将示例路径换成已有的本地测试子目录。看到 `watching` 后再复制、改名或删除合成样本，按 Ctrl+C 退出。默认仅监听该目录的直接变化，不扫描已有文件，不读取文件内容，不写入审计库。请勿将输出重定向到被监测的目录。
+
+**匹配已登记的导出成品**　在后端环境运行 `python -m vwt_api.file_watch "F:\VWT-Test" --match-exports`。请指定已授权的测试子目录，并与 API 使用相同的数据目录。程序递归监听新增、改名和修改通知，先按大小查询成品索引，仅对大小符合的文件计算 SHA-256。监听期间新登记的成品可用于之后的匹配。输出 `export_match` 的 `trace_ids` 列出内容相同的全部候选编号，可交给调查员查档。文件名、路径及摘要不输出。匹配结果本身不能确定操作者或违规行为。
+
+同一监听会话内，首次命中后 2 秒内，同一路径的修改通知仍会触发内容核对。若候选编号完全相同，只输出一次 `export_match`。新建、删除、改名或核对不匹配会重置该路径的去重状态。连续覆盖相同内容且只有修改通知时，短时间内可能合并为一次命中。
+
+匹配器只读查询数据库。遇到 `export_index_unavailable` 时请核对数据目录、读取权限，并确认新版后端已初始化数据库。已登记摘要在成品过期后仍可匹配，升级前缺少摘要的旧记录跳过。启动前的文件不会主动扫描。大文件计算摘要期间可能延迟后续通知，出现 `notification_gap` 或 `match_queue_full` 时需复核。此选项与 `--match-sample` 互斥。
 
 **识别改名副本**　只在授权的测试子目录中启用以下选项。将样本路径换成已有的合成短片，最大 16 MiB。
 

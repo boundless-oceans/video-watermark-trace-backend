@@ -29,7 +29,7 @@ class WriteProbeTests(unittest.TestCase):
             self.assertEqual(list(dest.iterdir()), [])
 
     def explorer_copy(self, *, early=False, other=False, timeout=False, changed=False, records=None,
-                      move=False, edit_source=False, lost=0, usb=False, unplug=False):
+                      move=False, edit_source=False, lost=0, usb=False, unplug=False, identity="consistent"):
         folders = []
         data = b"synthetic sample"
 
@@ -43,6 +43,8 @@ class WriteProbeTests(unittest.TestCase):
                     (folders[0] / "sample.mp4").write_bytes(b"x" * len(data))
 
         def decode(event_id, version, payload, **header):
+            if event_id == 14:
+                return Event(task="Close", fields={"FileObject": payload[0]}, **header)
             if event_id in (10, 11):
                 name = str(folders[1] / "sample.mp4")
                 return Event(task="NameCreate" if event_id == 10 else "NameDelete",
@@ -73,6 +75,10 @@ class WriteProbeTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(probe.os, "startfile", lambda p: folders.append(Path(p)), create=True),
               patch.object(probe, "_shell_pid", side_effect=[321, 321, 322 if changed else 321]),
+              patch.object(probe.process_identity, "_read", side_effect=[
+                  probe.process_identity.Snapshot(321, 1, b"private-shell"),
+                  probe.process_identity.Snapshot(os.getpid(), 2, b"private-observer")]),
+              patch.object(probe.process_identity, "recheck", return_value=identity),
               patch.object(probe.audit_reader, "_mapping", return_value=None),
               patch.object(probe.etw_session, "probe", side_effect=session) as controller,
               patch.object(probe, "_enable", return_value=0) as native,
@@ -103,6 +109,32 @@ class WriteProbeTests(unittest.TestCase):
                 controller.assert_not_called()
             self.assertNotIn(tmp, str(result))
             return result
+
+    def test_shell_account_does_not_establish_writer(self):
+        result = self.explorer_copy(usb=True, records=[(30, 1)])
+        self.assertEqual(result["shell_identity"], "consistent")
+        self.assertIs(result["same_account"], False)
+        self.assertNotIn("private", str(result))
+        self.assertTrue(result["copy_verified"])
+        self.assertFalse(result["capture_verified"])
+        self.assertFalse(result["attribution_verified"])
+
+    def test_missing_initial_snapshot_cannot_be_reconstructed(self):
+        with patch.object(probe.process_identity, "recheck") as recheck:
+            self.assertEqual(probe._compare_user(None), ("unavailable", None))
+            recheck.assert_not_called()
+
+    def test_shell_identity_changes_and_unavailable_token(self):
+        for status in ("instance_changed", "account_changed", "unavailable"):
+            result = self.explorer_copy(identity=status)
+            self.assertEqual(result["shell_identity"], status)
+            self.assertIsNone(result["same_account"])
+            self.assertFalse(result["attribution_verified"])
+            self.assertTrue(result["copy_verified"])
+            if status == "instance_changed":
+                self.assertFalse(result["capture_verified"])
+        self.assertEqual(self.explorer_copy(changed=True)["shell_identity"], "shell_changed")
+        self.assertEqual(self.explorer_copy(timeout=True)["shell_identity"], "not_checked")
 
     def test_usb_copy_and_missing_writes(self):
         result = self.explorer_copy(usb=True)
@@ -188,6 +220,62 @@ class WriteProbeTests(unittest.TestCase):
             self.assertEqual(result["shell_unknown_writes"], 1)
             self.assertFalse(result["capture_verified"])
 
+    def test_filtered_identifiers_before_and_after_target_lifetime(self):
+        for bind, retire, obj in [(10, 11, 2), (12, 14, 1), (30, 14, 1)]:
+            with self.subTest(bind=bind):
+                records = [(16, obj), (bind, 1), (retire, 1), (16, obj), (16, 3)]
+                result = self.explorer_copy(records=records)
+                self.assertEqual(result["filtered_identifier_timing"], {
+                    "before_first_binding": 1, "after_retirement": 1,
+                    "other_overlap": 0, "no_overlap": 1,
+                })
+                self.assertEqual(result["target_requests"], 0)
+                self.assertFalse(result["capture_verified"])
+
+    def test_filtered_conflict_is_counted_once_without_changing_verdict(self):
+        result = self.explorer_copy(records=[(12, 2), (10, 1), (16, 2)])
+        self.assertEqual(result["filtered_identifier_timing"]["other_overlap"], 1)
+        self.assertEqual(sum(result["filtered_identifier_timing"].values()), result["filtered_writes"])
+        self.assertFalse(result["capture_verified"])
+
+    def test_mixed_timing_and_equal_numeric_ids_remain_distinct(self):
+        mixed = self.explorer_copy(records=[(12, 1), (14, 1), (16, 1), (10, 1)])
+        self.assertEqual(mixed["filtered_identifier_timing"]["other_overlap"], 1)
+        self.assertEqual(mixed["target_requests"], 0)
+        # FileObject 91 is unrelated to FileKey 91. This write uses FileKey 92.
+        events = [
+            Event(1, 1, "NameCreate", {"FileKey": 91, "FileName": "target"}),
+            Event(2, 2, "Write", {"FileObject": 91, "FileKey": 92, "ByteOffset": 0, "IOSize": 1}),
+        ]
+        rows = probe.etw_match.correlate(events)
+        self.assertEqual(probe._filtered_timing(events, rows)["no_overlap"], 1)
+
+    def test_verified_writes_do_not_enter_filtered_timing(self):
+        result = self.explorer_copy(records=[(10, 1), (12, 1), (16, 1)])
+        self.assertEqual(sum(result["filtered_identifier_timing"].values()), 0)
+        self.assertTrue(result["capture_verified"])
+
+    def test_close_retires_target_and_allows_object_reuse(self):
+        retired = self.explorer_copy(records=[(12, 1), (14, 1), (16, 1)])
+        self.assertEqual(retired["shell_events"]["Close"], 1)
+        self.assertEqual(retired["shell_unknown_writes"], 1)
+        self.assertFalse(retired["capture_verified"])
+        reused = self.explorer_copy(records=[(12, 1), (14, 1), (12, 1), (16, 1)])
+        self.assertTrue(reused["capture_verified"])
+
+    def test_close_does_not_retire_independent_file_key(self):
+        result = self.explorer_copy(records=[(10, 1), (12, 1), (14, 1), (16, 1)])
+        self.assertEqual(result["shell_events"]["Close"], 1)
+        self.assertTrue(result["capture_verified"])
+
+    def test_filter_totals_separate_other_unknown_and_conflict(self):
+        result = self.explorer_copy(records=[(16, 3), (12, 2), (16, 2), (10, 1), (16, 2), (16, 1)])
+        self.assertEqual(result["shell_other_writes"], 1)
+        self.assertEqual(result["shell_unknown_writes"], 1)
+        self.assertEqual(result["shell_ambiguous_writes"], 1)
+        self.assertEqual(result["filtered_writes"], 3)
+        self.assertEqual(result["write_records"], 1)
+
     def test_explorer_rejects_conflicting_key_and_object(self):
         result = self.explorer_copy(records=[(12, 2), (10, 1), (16, 2)])
         self.assertEqual(result["shell_ambiguous_writes"], 1)
@@ -254,14 +342,37 @@ class WriteProbeTests(unittest.TestCase):
     def test_real_worker_only_counts_its_own_events(self):
         result = self.child_copy()
         self.assertTrue(result["capture_verified"])
+        self.assertFalse(result["attribution_verified"])
+        if os.name == "nt":
+            self.assertEqual(result["worker_identity"], "consistent")
+            self.assertTrue(result["same_account"])
         self.assertEqual(result["worker_exit"], 0)
         other = self.child_copy(wrong_pid=True)
         self.assertTrue(other["sha256_matched"])
         self.assertFalse(other["capture_verified"])
+        self.assertFalse(other["attribution_verified"])
+
+    def test_worker_identity_is_independent_of_file_coverage(self):
+        with patch.object(probe.process_identity, "_read", side_effect=PermissionError()):
+            result = self.child_copy()
+        self.assertTrue(result["capture_verified"])
+        self.assertEqual(result["worker_identity"], "unavailable")
+        self.assertIsNone(result["same_account"])
+        snapshot = probe.process_identity.Snapshot(42, 1, b"private-sid")
+        for change in ("account_changed", "instance_changed", "unavailable"):
+            with (patch.object(probe.process_identity, "_read", return_value=snapshot),
+                  patch.object(probe.process_identity, "recheck", return_value=change)):
+                result = self.child_copy()
+            self.assertEqual(result["worker_identity"], change)
+            self.assertIsNone(result["same_account"])
+            self.assertNotIn("private-sid", str(result))
+            self.assertFalse(result["attribution_verified"])
 
     def test_worker_cannot_copy_before_enable(self):
         result = self.child_copy(denied=True)
         self.assertEqual(result["write_probe"], "enable_failed")
+        self.assertEqual(result["worker_identity"], "not_checked")
+        self.assertIsNone(result["same_account"])
         self.assertFalse(result["capture_verified"])
 
     def copy_sample(self, *, shifted=False, corrupt=False, clean=True):
@@ -362,6 +473,24 @@ class WriteProbeTests(unittest.TestCase):
         self.assertEqual(mixed["unexpected_ranges"], 1)
         for result in [mixed, self.simulate_paths(omit=True), self.simulate_paths(lost=1)]:
             self.assertFalse(result["capture_verified"])
+
+    def test_fileio_only_enabled_for_shell_probes(self):
+        dll = Mock()
+        with patch.object(c, "WinDLL", return_value=dll, create=True):
+            for shell in (False, True):
+                probe._enable(17, paths=True, worker_pid=321, new_file=shell)
+                mask = dll.EnableTraceEx2.call_args.args[4]
+                self.assertEqual(bool(mask & 0x20), shell)
+
+    def test_shell_requires_compatible_fileio_keyword(self):
+        metadata = {"keywords": {"WRITE": "0x200", "CREATE": "0x80", "FILEIO": "0x40"}}
+        with (patch.object(probe.sys, "platform", "win32"),
+              patch.object(probe, "snapshot", return_value=metadata),
+              patch.object(probe.etw_schema, "_read_manifest"),
+              patch.object(probe.etw_schema, "payload_decoder"),
+              patch.object(probe, "_explorer_probe") as shell):
+            self.assertEqual(probe.run(explorer=Path("sample.mp4"))["status"], "fileio_keyword_unavailable")
+            shell.assert_not_called()
 
     def test_pid_descriptor_and_no_unfiltered_retry(self):
         dll = Mock()

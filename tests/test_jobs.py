@@ -1,3 +1,4 @@
+import hashlib
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from vwt_api.cleanup import clean_expired_media
 from vwt_api.jobs import EmbedInput, ExtractInput, claim_job, finish_job, finish_export, get_job, initialize_jobs, submit_job, requeue_interrupted_jobs
 from vwt_api.config import Settings
-from vwt_api.exports import export_path
+from vwt_api.exports import artifact_digest, export_path
 from vwt_api.worker import run_worker
 from vwt_api.storage import open_database
 from vwt_watermark.engine import VideoSealEngine
@@ -110,12 +111,49 @@ class JobTests(unittest.TestCase):
         self.assertEqual(resumed.watermark_profile, first.watermark_profile)
         output = export_path(self.data_dir, resumed.job_id)
         output.parent.mkdir()
-        output.write_bytes(b"verified export fixture")
+        content = bytes(1024 * 1024) + b"verified export fixture"
+        output.write_bytes(content)
         self.assertEqual(finish_export(self.data_dir, resumed, 24), "succeeded")
+        initialize_jobs(self.data_dir)
         with open_database(self.data_dir) as db:
-            row = db.execute("SELECT watermark_profile FROM export_records WHERE job_id = ?",
+            row = db.execute("SELECT * FROM export_records WHERE job_id = ?",
                              (resumed.job_id,)).fetchone()
-        self.assertEqual(row[0], "videoseal-repeat32-v1")
+        self.assertEqual(row["watermark_profile"], "videoseal-repeat32-v1")
+        self.assertEqual(row["trace_id"], resumed.trace_id)
+        self.assertEqual(row["artifact_size_bytes"], len(content))
+        self.assertEqual(row["artifact_sha256"], hashlib.sha256(content).hexdigest())
+
+    def test_changed_artifact_is_not_registered(self):
+        self.add_asset("source", "source")
+        submit_job(self.data_dir, "owner", "changed", EmbedInput(type="embed", asset_id="source"))
+        job = claim_job(self.data_dir)
+        path = export_path(self.data_dir, job.job_id)
+        path.parent.mkdir()
+        path.write_bytes(b"verified")
+        previous = artifact_digest(path)
+        path.write_bytes(b"changed content")
+        with patch("vwt_api.jobs.artifact_digest", return_value=previous), self.assertRaises(OSError):
+            finish_export(self.data_dir, job, 24)
+        with open_database(self.data_dir) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM export_records").fetchone()[0], 0)
+
+    def test_digest_failure_cleans_up_without_publishing(self):
+        self.add_asset("source", "source")
+        accepted = submit_job(self.data_dir, "owner", "unreadable", EmbedInput(type="embed", asset_id="source"))
+        path = export_path(self.data_dir, accepted.job_id)
+        path.parent.mkdir()
+        path.write_bytes(b"verified")
+        engine = SimpleNamespace(profile_id="videoseal-repeat32-v1", embedding_device="cpu")
+        with (patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
+              patch("vwt_api.worker.shutil.which", side_effect=lambda p: p),
+              patch("vwt_api.worker.log_event"),
+              patch("vwt_api.worker.prepare_export", return_value=None),
+              patch("vwt_api.jobs.artifact_digest", side_effect=PermissionError)):
+            run_worker(Settings(data_dir=self.data_dir, videoseal_model=Path("unused")), once=True)
+        self.assertEqual(get_job(self.data_dir, "owner", accepted.job_id).status, "failed")
+        self.assertFalse(path.exists())
+        with open_database(self.data_dir) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM export_records").fetchone()[0], 0)
 
     def test_new_embed_rejects_unknown_profile_without_overwriting_existing_retry(self):
         self.add_asset('source', 'source')
@@ -152,6 +190,8 @@ class JobTests(unittest.TestCase):
         with open_database(legacy) as db:
             self.assertEqual(db.execute("SELECT watermark_profile FROM jobs").fetchone()[0], "future-format")
             self.assertEqual(db.execute("SELECT watermark_profile FROM export_records").fetchone()[0], "future-format")
+            row = db.execute("SELECT trace_id, artifact_size_bytes, artifact_sha256 FROM export_records").fetchone()
+            self.assertEqual(tuple(row), ("12345678", None, None))
 
     def test_worker_rejects_an_unavailable_profile_before_touching_media(self):
         self.add_asset("source", "source")

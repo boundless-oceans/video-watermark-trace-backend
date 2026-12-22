@@ -238,6 +238,26 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 如果数据库已经提交而终端输出失败，操作可能已生效；请查询账号/凭证列表确认，丢失的凭证按编号撤销后重发，不把重试视为同一次签发。数据库内部错误不直接输出，失败返回 stderr 提示；本阶段没有持久化失败管理事件，也不提供管理员远程管理接口。
 
+## 用本地样本模拟 NVR
+
+在后端主机执行，使用独立测试配置，先设置彼此分离的 `data_dir` 和 `recordings_root`，并创建后者。另在独立的 `test-media/mock-nvr` 目录放入已获授权的 6 秒 MP4 样本 `sample.mp4` 和 UTF-8 文件 `catalog.json`。该原型只读取本地文件，不连接录像机。
+
+```json
+[
+  {"channel":"LAB-01","start":"2026-12-19T10:00:00+08:00","end":"2026-12-19T10:00:06+08:00","file":"sample.mp4"}
+]
+```
+
+清单由操作者维护，文件路径相对清单所在目录。请填写实际录像起止时间，模拟器不解析画面时间或校验媒体时长。通道名会登记为机位代号，多台设备请使用不同前缀。
+
+```powershell
+$catalog = 'test-media/mock-nvr/catalog.json'
+python -m vwt_api.nvr search $catalog --channel LAB-01 --start 2026-12-19T09:00:00+08:00 --end 2026-12-19T11:00:00+08:00
+$entry = python -m vwt_api.nvr import $catalog --channel LAB-01 --start 2026-12-19T10:00:00+08:00 --end 2026-12-19T10:00:06+08:00 | ConvertFrom-Json
+```
+
+查询返回与指定时段相交的录像段，包含起点、不含终点。导入只接受与清单完全一致的单段时段，不自动扩展、剪辑或拼接。完整复制并核对字节数后才登记，每次成功导入都会创建新副本。拿到 `$entry.recording_id` 后，按下一节分别授权导出或调阅。水印由后续导出或调阅任务生成，导入时不改原片。
+
 ## 管理服务端录像目录
 
 在后端配置中设置 `recordings_root`，例如 `D:/video-originals`。把已封存且获准使用的录像放在该目录内，从后端目录使用与账号管理相同的配置执行以下命令。录像时段须带时区，路径相对于原片目录。

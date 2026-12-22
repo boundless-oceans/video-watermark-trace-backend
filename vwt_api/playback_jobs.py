@@ -22,6 +22,7 @@ class ClaimedPlaybackJob:
     session_id: str
     account_id: str
     trace_id: str
+    reserved_at: str
 
 
 class PlaybackState(BaseModel):
@@ -87,7 +88,7 @@ def claim_playback_job(data_dir: Path) -> ClaimedPlaybackJob | None:
         db.execute("BEGIN IMMEDIATE")
         while True:
             row = db.execute(
-                """SELECT j.job_id, j.session_id, s.account_id, r.trace_id
+                """SELECT j.job_id, j.session_id, s.account_id, r.trace_id, r.reserved_at
                    FROM playback_jobs AS j
                    JOIN playback_sessions AS s ON s.session_id = j.session_id
                    JOIN trace_reservations AS r ON r.job_id = j.job_id

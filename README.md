@@ -78,7 +78,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `videoseal_model` | `null` | 执行器加载的 `y_256b_img.jit` 文件。相对路径以执行器启动目录为基准。 |
 | `videoseal_device` | `auto` | `auto` 在执行器能运行 NVIDIA CUDA 时用 GPU 嵌入水印，其余情况用 CPU。`cpu` 强制用 CPU。 |
 | `videoseal_experimental_cpu_cache` | `false` | 为新嵌入任务选择 CPU 缓存实验版本；开启必须同时设置 `videoseal_device: cpu`。 |
-| `visible_watermark_text` | `授权调阅` | 服务端显性水印的文字。用户选择显性水印时，画面会同时显示这段文字和水印编号。 |
+| `visible_watermark_text` | `授权调阅` | 服务端显性水印首行显示这段文字和水印编号。第二行显示导出或调阅签发时间，取查档记录的 `issued_at`，按北京时间显示到秒。签发时间固定，不随录像进度变化。导出可关闭显性水印，调阅始终叠加。 |
 
 `VWT_DATA_DIR`、`VWT_FFMPEG`、`VWT_FFPROBE` 和 `VWT_VIDEOSEAL_MODEL` 优先于配置文件中的对应字段。Bearer 联调凭证继续通过环境变量提供。
 

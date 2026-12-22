@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .config import load_settings
 from .errors import ApiError
+from .observation_outbox import ObservationOutbox
 from .terminal_audit import TOKEN, ObservationReport, prepare_observations, record_observation
 from .file_watch import ERROR_NOTIFY_ENUM_DIR, ExportMatcher, _FileMatcher, _digest, watch
 from .terminal_write_client import DestinationError, _fingerprint, _request, _volume_info, server_url
@@ -42,8 +43,9 @@ def _submit(base, token, observation):
 
 
 class _RemoteMatcher(_FileMatcher):
-    def __init__(self, directory, base, token, prefix):
+    def __init__(self, directory, base, token, prefix, outbox=None):
         super().__init__(directory)
+        self.outbox = outbox
         self.base, self.token, self.prefix = base, token, prefix
 
     def _match(self, path, size):
@@ -56,6 +58,10 @@ class _RemoteMatcher(_FileMatcher):
         size, digest = result
         observation = ObservationReport(report_id=uuid4().hex, observed_at=datetime.now(timezone.utc),
                                         fingerprint_prefix=self.prefix, size_bytes=size, sha256=digest)
+        if self.outbox is not None:
+            self.outbox.enqueue(observation)
+            report(event="observation_queued", name_id=key, report_id=observation.report_id)
+            return
         _submit(self.base, self.token, observation)
         report(event="observation_accepted", name_id=key, report_id=observation.report_id)
 
@@ -79,16 +85,32 @@ def _folder(name):
     return name
 
 
-def follow(drive, report=emit, *, match_exports=None, record_matches=False, report_to=None):
+def follow(drive, report=emit, *, match_exports=None, record_matches=False, report_to=None, outbox=None):
     folder = _folder(match_exports) if match_exports is not None else None
+    if outbox is not None and report_to is None:
+        raise ValueError("An outbox requires remote reporting.")
+    base = token = data_dir = None
     if report_to is not None:
         if not folder or record_matches:
             raise ValueError("Remote reporting requires a folder and excludes local recording.")
         base = server_url(report_to)
         token = os.environ.get("VWT_TERMINAL_TOKEN", "")
-        if not TOKEN.fullmatch(token):
+        credential = TOKEN.fullmatch(token)
+        if not credential:
             report(event="observation_failed", code="invalid_terminal_token")
             return 1
+        if outbox is not None:
+            try:
+                directory = outbox.resolve(strict=True)
+                if not directory.is_dir() or _volume_info(directory)[0] != 3:
+                    raise ValueError("Expected a fixed disk directory")
+                queue = ObservationOutbox(directory, base, credential[1],
+                                          lambda item: _submit(base, token, item), report)
+            except (ApiError, OSError, ValueError, sqlite3.Error, RuntimeError) as error:
+                report(event="observation_failed", code=getattr(error, "code", "outbox_unavailable"))
+                return 1
+            with queue:
+                return _monitor(drive, report, folder, False, base, token, None, queue)
     else:
         data_dir = load_settings().data_dir if folder else None
     if record_matches:
@@ -100,10 +122,17 @@ def follow(drive, report=emit, *, match_exports=None, record_matches=False, repo
         except (ApiError, sqlite3.Error, OSError) as error:
             report(event="observation_failed", code=getattr(error, "code", "storage_unavailable"))
             return 1
+    return _monitor(drive, report, folder, record_matches, base, token, data_dir, None)
+
+
+def _monitor(drive, report, folder, record_matches, base, token, data_dir, queue):
     bound = None
     previous = None
     failed = False
     while True:
+        if queue is not None and queue.failure:
+            report(event="observation_failed", code=queue.failure)
+            return 1
         try:
             volume = mounted_volume(drive)
         except (DestinationError, OSError):
@@ -143,6 +172,8 @@ def follow(drive, report=emit, *, match_exports=None, record_matches=False, repo
 
         def changed():
             nonlocal next_check
+            if queue is not None and queue.failure:
+                return True
             now = time.monotonic()
             if now < next_check:
                 return False
@@ -162,7 +193,7 @@ def follow(drive, report=emit, *, match_exports=None, record_matches=False, repo
                         or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                     forward(event="invalid_directory")
                     return 1
-                matcher = (_RemoteMatcher(directory, base, token, prefix) if report_to is not None
+                matcher = (_RemoteMatcher(directory, base, token, prefix, queue) if base is not None
                            else ExportMatcher(directory, data_dir))
                 watch(directory, forward, recursive=True, should_stop=changed, matcher=matcher)
             else:
@@ -191,7 +222,11 @@ def main(argv=None):
                       help="Save matches in the local backend with VWT_TERMINAL_TOKEN.")
     mode.add_argument("--report-to", type=server_url, metavar="URL",
                       help="Send digests of all changed nonempty files in the selected folder to this server.")
+    parser.add_argument("--outbox", type=Path, metavar="DIRECTORY",
+                        help="Queue remote reports in an existing private directory on a fixed disk.")
     args = parser.parse_args(argv)
+    if args.outbox is not None and not args.report_to:
+        parser.error("--outbox requires --report-to")
     if (args.record_matches or args.report_to) and not args.match_exports:
         parser.error("Reporting requires --match-exports")
     if sys.platform != "win32" or not re.fullmatch("[A-Za-z]:", args.drive):
@@ -200,7 +235,7 @@ def main(argv=None):
     emit(event="monitoring", drive=drive)
     try:
         return follow(drive, match_exports=args.match_exports, record_matches=args.record_matches,
-                      report_to=args.report_to)
+                      report_to=args.report_to, outbox=args.outbox)
     except KeyboardInterrupt:
         emit(event="stopped", drive=drive)
         return 0

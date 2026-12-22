@@ -332,7 +332,18 @@ python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http:/
 
 跨机器时将地址换成可信的 HTTPS 服务根地址，不附加路径。仅回环地址允许 HTTP。远程模式与 `--record-matches` 互斥，不读取终端本地数据库。程序递归处理指定目录内新建、修改和改名的非空普通文件，包含非视频文件。程序会发送这些文件的大小和摘要等报告字段，不上传路径、文件名或文件内容。启动前已有的文件不会补扫。
 
-看到 `watching` 后再复制测试文件。`observation_accepted` 表示服务端已接收报告，命中情况请由调查员查档。网络异常或 HTTP 503 时，客户端等待 1 秒，用原始报告重试一次。失败后输出 `observation_failed` 并退出，`delivery_unconfirmed` 表示无法确认服务端是否已经入库。当前同步发送会延迟通知处理，退出后没有持久化补发。
+看到 `watching` 后再复制测试文件。`observation_accepted` 表示服务端已接收报告，命中情况请由调查员查档。默认同步发送。网络异常或 HTTP 503 时，客户端等待 1 秒，用原始报告重试一次。仍失败时输出 `observation_failed` 并退出，`delivery_unconfirmed` 表示无法确认服务端是否已经入库。
+
+**断网补发**　在固定磁盘上选择一个已有的私有目录，每个监听器独占一个目录。在后端仓库根目录可用以下命令启用。
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\data\usb-outbox
+python -m vwt_api.removable_watch F: --match-exports VWT-Test --report-to http://127.0.0.1:8000 --outbox .\data\usb-outbox
+```
+
+监听器先将报告写入终端本地的 `observations.sqlite3`，输出 `observation_queued`。后台按入队顺序发送，收到 204 后移除待发记录。网络或 503 错误在短重试后输出 `observation_deferred`，从 2 秒开始加倍等待，最长 60 秒。等待期间继续监听。程序重启时使用相同目录、服务器地址和凭证，即使尚未插盘也会补发。服务器已经入库但确认丢失时，原报告编号可避免重复登记。
+
+队列含文件摘要、观察时间、卷指纹前缀、服务器地址和凭证编号，不保存令牌、视频或文件名。请限制目录访问并留意可用空间。积压期间更换地址或凭证会拒绝启动。认证被拒、报告冲突或队列故障时监听停止，已入队的未确认报告保留。尚未入队的通知无法在重启后恢复，凭证失效后的跨凭证迁移尚未支持。
 
 **离线核对写入线索**　运行 `python -m unittest discover -s tests -p test_audit_match.py -v`。测试将合成 4663 记录与目录通知配对，Windows 上还会在临时目录生成真实文件通知。无需管理员权限，不访问安全日志或真实 U 盘。
 

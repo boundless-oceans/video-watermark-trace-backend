@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from vwt_api import accounts, terminal_audit, terminal_cli
 from vwt_api.app import create_app
 from vwt_api.exports import export_path
+from vwt_api.observation_outbox import ObservationOutbox
 from vwt_api.storage import open_database
 
 
@@ -63,6 +64,36 @@ class TerminalAuditTests(unittest.TestCase):
         token = accounts.issue_token(self.data, (person or self.investigator).account_id, ttl_hours=1, actor="test").token
         return self.client.get(f"/api/v1/traces/{trace or self.trace}/terminal-events", params=params,
                                headers={"Authorization": "Bearer " + token})
+
+    def test_outbox_replays_after_server_commit_without_ack(self):
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE export_records SET artifact_size_bytes=5, artifact_sha256=?", ("a"*64,))
+        item = terminal_audit.ObservationReport(report_id=uuid4().hex, observed_at="2026-01-01T00:00:00Z",
+                                               size_bytes=5, sha256="a"*64, fingerprint_prefix="b"*12)
+        terminal = {"Authorization": "Bearer " + self.issued["token"]}
+        responses = []
+
+        def send(report):
+            response = self.client.post("/api/v1/terminal-observations",
+                                        json=report.model_dump(mode="json"), headers=terminal)
+            responses.append(response.status_code)
+            if len(responses) == 1:
+                raise TimeoutError("lost acknowledgement")
+
+        with TemporaryDirectory() as tmp:
+            args = (Path(tmp).resolve(), "https://example.test", self.issued["credential_id"], send, lambda **e: None)
+            first = ObservationOutbox(*args)
+            first.enqueue(item)
+            with self.assertRaises(TimeoutError):
+                first._deliver_one()
+            restarted = ObservationOutbox(*args)
+            self.assertTrue(restarted._deliver_one())
+            self.assertFalse(restarted._deliver_one())
+        self.assertEqual(responses, [204, 204])
+        token = accounts.issue_token(self.data, self.investigator.account_id, ttl_hours=1, actor="test").token
+        page = self.client.get(f"/api/v1/traces/{self.trace}/export-observations",
+                               headers={"Authorization": "Bearer " + token})
+        self.assertEqual(len(page.json()["items"]), 1)
 
     def test_remote_observation_keeps_matching_private_and_retries_safe(self):
         spec = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"

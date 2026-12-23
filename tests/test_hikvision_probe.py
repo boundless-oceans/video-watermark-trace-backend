@@ -49,15 +49,29 @@ class ProbeTests(unittest.TestCase):
         self.lib.NET_DVR_Cleanup.assert_called_once_with()
 
     @patch.object(sdk.sys, "platform", "win32")
+    @patch.object(sdk.sysconfig, "get_platform", return_value="win-amd64")
     @patch.object(sdk.subprocess, "run")
-    def test_process_failures_and_config(self, run):
+    def test_process_failures_and_config(self, run, _platform):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
             self.assertEqual(sdk.probe(None, 1)["status"], "not_configured")
             self.assertEqual(sdk.probe(Path("relative"), 1)["status"], "invalid_directory")
             self.assertEqual(sdk.probe(folder, 1)["status"], "dll_not_found")
             run.assert_not_called()
-            (folder / "HCNetSDK.dll").touch()
+            main = folder / "HCNetSDK.dll"
+            core = folder / "HCCore.dll"
+            main.touch()
+            self.assertEqual(sdk.probe(folder, 1)["status"], "invalid_dll_header")
+            prefix = b"MZ".ljust(60, b"\0") + (64).to_bytes(4, "little") + b"PE\0\0"
+            main.write_bytes(prefix + b"\x64\x86")
+            self.assertEqual(sdk.probe(folder, 1), {"status": "dll_not_found", "library": "HCCore.dll"})
+            core.write_bytes(prefix + b"\x4c\x01")
+            self.assertEqual(sdk.probe(folder, 1), {
+                "status": "architecture_mismatch", "library": "HCCore.dll",
+                "python_platform": "win-amd64", "dll_platform": "win32",
+            })
+            run.assert_not_called()
+            core.write_bytes(main.read_bytes())
             run.side_effect = subprocess.TimeoutExpired("probe", 1)
             self.assertEqual(sdk.probe(folder, 1)["status"], "timeout")
             run.side_effect = None

@@ -388,9 +388,12 @@ python -m vwt_api.hikvision_probe --sdk-dir 'D:\Hikvision\SDK\lib'
 
 将示例路径换为直接包含 `HCNetSDK.dll` 的绝对目录。也可通过 `VWT_HCNET_SDK_DIR` 或 `config.yml` 的 `hcnet_sdk_dir` 指定，命令行优先。默认不配置，不会在 API 启动时加载 SDK。
 
-预检在独立子进程内初始化 SDK、读取原始构建号、检查计划使用的设备接口是否导出，然后释放资源。仅 `sdk_ready` 返回退出码 0。所有结果的 `device_verified` 均为 `false`，还需用授权测试设备核对通道、权限和下载能力。
+[海康开放平台](https://open.hikvision.com/docs/docId?productId=5cda567cf47ae80dd41a54b3)说明该 SDK 已停止版本迭代。本项目优先使用 ISAPI，仅为旧设备保留 SDK 预检。使用可信官方包并保留配套依赖目录。
+
+预检先读取同目录下 `HCNetSDK.dll` 和 `HCCore.dll` 的 PE 头，检查架构与 Python 是否一致。这一步无法验证文件来源或完整性。通过后在独立子进程内初始化 SDK、读取原始构建号、检查计划使用的设备接口是否导出，然后释放资源。仅 `sdk_ready` 返回退出码 0。所有结果的 `device_verified` 均为 `false`，还需用授权测试设备核对通道、权限和下载能力。
 
 - `not_configured`、`invalid_directory`、`dll_not_found` 时检查路径和文件位置。
+- `invalid_dll_header` 时核对 `library` 指出的文件是否完整解压。`architecture_mismatch` 时按 `python_platform` 选择对应架构的整套 SDK。
 - `load_failed` 时按 `winerror` 核对 Python 位数、依赖库与运行环境。缺少接口时按 `symbol` 或 `missing` 核对 SDK 版本。
 - `init_failed` 或 `cleanup_failed` 时核对厂商错误码 `sdk_error`。子进程超出 `probe_timeout_seconds` 时返回 `timeout`，异常退出时返回 `probe_failed`。
 

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -51,6 +52,24 @@ def _child(dll):
         return {"status": "load_failed", "winerror": getattr(exc, "winerror", None)}
 
 
+def _dll_machine(path):
+    # Read just the DOS pointer and PE signature/machine before loading native code.
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if len(header) != 64 or header[:2] != b"MZ":
+            return None
+        offset = int.from_bytes(header[60:], "little")
+        if offset < 64:
+            return None
+        stream.seek(offset)
+        prefix = stream.read(6)
+    if len(prefix) != 6 or prefix[:4] != b"PE\0\0":
+        return None
+    return {0x14C: "win32", 0x8664: "win-amd64", 0xAA64: "win-arm64"}.get(
+        int.from_bytes(prefix[4:], "little"), "unknown"
+    )
+
+
 def probe(directory, timeout):
     if directory is None:
         return {"status": "not_configured"}
@@ -60,10 +79,18 @@ def probe(directory, timeout):
         return {"status": "invalid_directory"}
     try:
         dll = directory / "HCNetSDK.dll"
-        if not dll.is_file():
-            return {"status": "dll_not_found"}
-        if dll.resolve(strict=True) != dll:
-            return {"status": "invalid_directory"}
+        platform = sysconfig.get_platform()
+        for library in (dll, directory / "HCCore.dll"):
+            if not library.is_file():
+                return {"status": "dll_not_found", "library": library.name}
+            if library.resolve(strict=True) != library:
+                return {"status": "invalid_directory"}
+            machine = _dll_machine(library)
+            if machine is None:
+                return {"status": "invalid_dll_header", "library": library.name}
+            if machine != platform:
+                return {"status": "architecture_mismatch", "library": library.name,
+                        "python_platform": platform, "dll_platform": machine}
         process = subprocess.run(
             [sys.executable, "-I", str(Path(__file__).resolve()), "--child", str(dll)],
             cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

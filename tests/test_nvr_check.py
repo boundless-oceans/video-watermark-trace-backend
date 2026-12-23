@@ -1,14 +1,34 @@
 import io
+import ssl
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+import httpx
 
 from scripts import mock_nvr, nvr_check
 from vwt_api.config import Settings
 
 
 class FieldCheckTests(unittest.TestCase):
+    def test_connection_diagnostics_stop_without_disclosing_details(self):
+        for cause, status, hint in (
+            (ssl.SSLError("private"), "tls_handshake_failed", "TLS 握手失败"),
+            (ssl.SSLCertVerificationError("private"), "tls_failed", "证书信任"),
+            (ConnectionRefusedError("private"), "connect_failed", "测试网络"),
+        ):
+            error = httpx.ConnectError("private")
+            error.__cause__ = OSError("private")
+            error.__cause__.__cause__ = cause
+            with self.subTest(status=status), patch("httpx.Client.send", side_effect=error) as send:
+                code, text = self.invoke(["1", "https://example.test", "", "operator"])
+                self.assertEqual(code, 1)
+                self.assertIn(status, text)
+                self.assertIn(hint, text)
+                self.assertNotIn("private", text)
+                send.assert_called_once()
+
     def invoke(self, answers, password="test-password"):
         with (patch("sys.stdin.isatty", return_value=True),
               patch("builtins.input", side_effect=answers),

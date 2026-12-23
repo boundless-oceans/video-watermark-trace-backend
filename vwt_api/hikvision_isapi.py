@@ -292,6 +292,18 @@ class IsapiRecorder:
             return media.size
 
 
+def _connection_status(exc: httpx.ConnectError) -> str:
+    # httpx wraps the original SSL error via httpcore.
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return "tls_failed"
+        if isinstance(cause, ssl.SSLError):
+            return "tls_handshake_failed"
+        cause = cause.__cause__
+    return "tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed"
+
+
 def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None):
     recorder = None
     stage = "certificate"
@@ -342,7 +354,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
     except httpx.TimeoutException:
         return failure("timeout")
     except httpx.ConnectError as exc:
-        return failure("tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed")
+        return failure(_connection_status(exc))
     except httpx.ReadError:
         return failure("read_failed")
     except OSError as exc:

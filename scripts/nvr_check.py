@@ -16,6 +16,7 @@ HINTS = {
     "http_403": "请停止尝试，请管理员核对该操作的授权。",
     "http_404": "请管理员确认此型号和固件是否提供该 ISAPI 接口。",
     "tls_failed": "请核对证书信任、访问主机名和本机时间，保留证书校验。",
+    "tls_handshake_failed": "TLS 握手失败，请管理员核对 HTTPS 端口和设备支持的 TLS 版本。请勿降低安全设置。",
     "ca_unavailable": "请核对本机 PEM 文件路径、格式及读取权限。",
     "connect_failed": "请管理员确认测试网络可达该设备的 HTTPS 端口。",
     "timeout": "请求超时，请管理员核对设备负载和网络连接。",
@@ -30,7 +31,7 @@ def read_window():
         return None
     if not re.fullmatch(r"[1-9][0-9]{0,9}", track):
         raise ValueError
-    text = input("已知有录像的北京时间，例如 2026-01-01 08:00:00（从此刻查 1 分钟）：").strip()
+    text = input("录像机回放时间轴上已知有录像的时间（UTC+8），例如 2026-01-01 08:00:00（查 1 分钟）：").strip()
     start = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
     return Segment(track, start, start + timedelta(minutes=1))
 

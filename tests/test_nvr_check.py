@@ -1,13 +1,14 @@
 import io
 import ssl
 import unittest
+from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
 
-from scripts import mock_nvr, nvr_check
+from scripts import mock_nvr, nvr_check, nvr_network
 from vwt_api.config import Settings
 
 
@@ -37,6 +38,36 @@ class FieldCheckTests(unittest.TestCase):
               patch("sys.stdout", new_callable=io.StringIO) as output):
             code = nvr_check.main()
         return code, output.getvalue()
+
+    def test_local_network_diagnosis(self):
+        target = IPv4Address("192.0.2.50")
+        for status, addresses, expected in (
+            ("Down", [], "有线链路未就绪"),
+            ("Up", [], "没有就绪"),
+            ("Up", ["169.254.1.2/255.255.0.0"], "仅有链路本地"),
+            ("Up", ["192.0.2.50/24"], "地址相同"),
+            ("Up", ["192.0.2.130/25"], "不在同一网段"),
+            ("Up", ["169.254.1.2/16", "192.0.2.130/255.255.255.0"], "尚未验证"),
+        ):
+            with self.subTest(addresses=addresses, status=status):
+                row = {"status": status, "addresses": addresses}
+                self.assertIn(expected, nvr_network.diagnose(row, target))
+
+    @patch("scripts.nvr_check.api.run")
+    def test_network_only_checks_selected_adapter_without_login(self, run):
+        rows = [
+            dict(name="virtual", status="Up", speed=1000000000, addresses=["192.0.2.10/24"]),
+            dict(name="以太网", status="Up", speed=100000000, addresses=["169.254.1.2/16"]),
+        ]
+        with (patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=rows),
+              patch("getpass.getpass") as password):
+            code, text = self.invoke(["3", "2", "192.0.2.50"])
+            self.assertEqual(code, 0)
+            self.assertIn("100 Mbps", text)
+            self.assertIn("仅有链路本地", text)
+            self.assertNotIn("192.0.2.50", text)
+            password.assert_not_called()
+            run.assert_not_called()
 
     def test_real_loopback_read_and_search_without_download(self):
         with TemporaryDirectory() as tmp, mock_nvr.serve(Path(tmp), b"unused") as (origin, ca):

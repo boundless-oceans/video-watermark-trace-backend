@@ -87,7 +87,11 @@ def main():
         return 1
     print("仅检查一台已获授权的设备，不下载录像、不改配置。")
     try:
-        mode = input("1 读取设备和通道信息，2 仅查询已知轨道，回车退出：").strip()
+        mode = input("1 读取设备和通道信息，2 仅查询已知轨道，3 仅检查本机有线网络，回车退出：").strip()
+        if mode == "3":
+            from scripts.nvr_network import check
+
+            return check()
         if mode not in ("1", "2"):
             return 0
         address = input("管理员提供的 HTTPS 根地址（不含账号和密码）：").strip()

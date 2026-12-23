@@ -203,8 +203,9 @@ def _download_body(uri, host, segment):
     if not uri or len(uri) > 4096 or not uri.isprintable():
         raise ProbeError("invalid_playback_uri")
     parsed = urlsplit(uri)
+    track_path = f"/streaming/tracks/{segment.channel}"
     if (parsed.scheme != "rtsp" or parsed.hostname != host or parsed.username is not None
-            or parsed.fragment or parsed.path.rstrip("/").lower() != f"/streaming/tracks/{segment.channel}"):
+            or parsed.fragment or parsed.path.rstrip("/").lower() not in (track_path, "/isapi" + track_path)):
         raise ProbeError("invalid_playback_uri")
     params = parse_qs(parsed.query, keep_blank_values=True)
     for key, instant in (("starttime", segment.start), ("endtime", segment.end)):

@@ -216,6 +216,19 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(next(self.library.iterdir()).read_bytes(), b"video")
         self.assertEqual(recordings.list_recordings(self.settings.data_dir, "other"), ())
 
+    def test_legacy_isapi_path_preserves_original_uri_and_selection(self):
+        legacy = URI.replace("/Streaming/", ":554/ISAPI/Streaming/").replace("101/?", "101?")
+        for bad in (legacy.replace("101?", "201?"), legacy.replace("nvr.test", "other.test"),
+                    legacy.replace("000006Z", "000007Z"), legacy.replace("/ISAPI/", "/other/ISAPI/")):
+            with self.subTest(uri=bad), self.assertRaises(api.ProbeError):
+                self.ingest((bad,))
+        self.assertEqual(self.downloads, 0)
+        self.assert_empty()
+        with patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")):
+            entry = self.ingest((legacy,))
+        self.assertEqual(self.downloads, 1)
+        self.assertEqual(entry.starts_at, self.query.start)
+
     def test_non_exact_or_ambiguous_never_downloaded(self):
         with self.assertRaisesRegex(api.ProbeError, "exact_segment_required"):
             self.ingest(end="2026-01-01T00:01:00Z")

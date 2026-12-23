@@ -1,0 +1,106 @@
+"""Interactive read-only check of one administrator-provided ISAPI endpoint."""
+
+import getpass
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from vwt_api import hikvision_isapi as api
+from vwt_api.config import load_settings
+from vwt_api.nvr import Segment
+
+
+HINTS = {
+    "http_401": "请停止尝试，请管理员核对专用账号及 Digest 认证方式。",
+    "http_403": "请停止尝试，请管理员核对该操作的授权。",
+    "http_404": "请管理员确认此型号和固件是否提供该 ISAPI 接口。",
+    "tls_failed": "请核对证书信任、访问主机名和本机时间，保留证书校验。",
+    "ca_unavailable": "请核对本机 PEM 文件路径、格式及读取权限。",
+    "connect_failed": "请管理员确认测试网络可达该设备的 HTTPS 端口。",
+    "timeout": "请求超时，请管理员核对设备负载和网络连接。",
+    "unexpected_response": "返回内容与预期不符，请核对设备接口和固件。",
+    "cancelled": "已取消。",
+}
+
+
+def read_window():
+    track = input("管理员确认的录像轨道号（直接回车跳过查询）：").strip()
+    if not track:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", track):
+        raise ValueError
+    text = input("已知有录像的北京时间，例如 2026-01-01 08:00:00（从此刻查 1 分钟）：").strip()
+    start = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
+    return Segment(track, start, start + timedelta(minutes=1))
+
+
+def report(result):
+    status = result["status"]
+    if status in ("read_complete", "channels_unavailable"):
+        print("设备型号", result["model"], " 固件", result["firmware"])
+    if status == "read_complete":
+        print("设备信息读取成功，已配置输入通道数", len(result["input_ids"]))
+        print("输入通道号与录像轨道号可能不同，请向管理员确认。")
+        return True
+    if status == "search_complete":
+        count = len(result["items"])
+        print("查询成功，相交录像片段数", count)
+        if not count:
+            print("请核对录像轨道号、设备时区和本地回放时段。")
+        return True
+    code = result.get("reason", status)
+    print("检查未完成，阶段", result["stage"], " 状态", status)
+    if code != status:
+        print("原因", code)
+    print(HINTS.get(code, "请记录阶段和状态，交由管理员核对设备兼容性。"))
+    return False
+
+
+def main():
+    if not sys.stdin.isatty():
+        print("请在交互终端运行。")
+        return 1
+    print("仅检查一台已获授权的设备，不下载录像、不改配置。")
+    try:
+        mode = input("1 读取设备和通道信息，2 仅查询已知轨道，回车退出：").strip()
+        if mode not in ("1", "2"):
+            return 0
+        address = input("管理员提供的 HTTPS 根地址（不含账号和密码）：").strip()
+        if not address:
+            return 0
+        try:
+            origin = api.endpoint(address)
+            timeout = load_settings().probe_timeout_seconds
+        except ValueError:
+            print("请检查后端配置和 HTTPS 根地址。只支持 HTTP 时请先与管理员确认接入方式。")
+            return 1
+        pem = input("可信 PEM 文件路径，使用系统信任直接回车：").strip().strip('"')
+        query = read_window() if mode == "2" else None
+        if mode == "2" and query is None:
+            return 0
+        username = input("设备专用账号：").strip()
+        if not username:
+            return 0
+        password = getpass.getpass("设备密码（输入时不显示）：")
+        if not password:
+            return 0
+        args = (origin, username, password, Path(pem) if pem else None, timeout)
+        if not report(api.run(*args, query)):
+            return 1
+        if mode == "1":
+            print("仅在获准查询历史录像时继续。")
+            query = read_window()
+            if query and not report(api.run(*args, query)):
+                return 1
+        return 0
+    except (KeyboardInterrupt, EOFError):
+        print("已取消。")
+        return 1
+    except (ValueError, OverflowError):
+        print("请检查轨道号和北京时间格式。")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

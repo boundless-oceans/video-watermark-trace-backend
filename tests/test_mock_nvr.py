@@ -1,0 +1,58 @@
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from scripts import mock_nvr as sim
+from vwt_api import accounts, hikvision_isapi, nvr_jobs
+from vwt_api.app import create_app
+from vwt_api.config import Settings
+
+
+class MockNvrTests(unittest.TestCase):
+    def test_loopback_search_and_import(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, clear=False):
+            root = Path(tmp).resolve()
+            with sim.serve(root, b"fixture") as (origin, ca):
+                self.assertTrue(origin.startswith("https://127.0.0.1:"))
+                wrong = hikvision_isapi.run(origin, sim.USER, "wrong", ca, 5)
+                self.assertEqual(wrong["status"], "http_401")
+                self.assertEqual(hikvision_isapi.run(origin, sim.USER, sim.PASSWORD, ca, 5)["input_ids"], [1])
+                self.check_import(root, origin, ca)
+
+    def check_import(self, root, origin, ca):
+        data = root / "data"
+        library = root / "library"
+        library.mkdir()
+        accounts.initialize_accounts(data)
+        user = accounts.create_account(data, "tester", ("exporter",), actor="test").account_id
+        token = accounts.issue_token(data, user, ttl_hours=1, actor="test")
+        track = dict(track="101", camera_id="SIM-01", search_accounts=[user], import_accounts=[user])
+        device = dict(device_id="SIM", origin=origin, ca=ca, tracks=[track])
+        settings = Settings(data_dir=data, recordings_root=library, auth_mode="local", nvr_devices=[device])
+        os.environ.pop("VWT_DEV_EXPORT_TOKEN", None)
+        os.environ.pop("VWT_DEV_INVESTIGATOR_TOKEN", None)
+        os.environ.update(VWT_NVR_SIM_USERNAME=sim.USER, VWT_NVR_SIM_PASSWORD=sim.PASSWORD)
+        with patch("vwt_api.app.load_settings", return_value=settings), TestClient(create_app()) as client:
+            client.headers["Authorization"] = "Bearer " + token.token
+            base = "/api/v1/nvr"
+            self.assertTrue(client.get(base + "/tracks").json()["tracks"][0]["can_import"])
+            query = dict(device_id="SIM", track="101", start=sim.END, end="2026-01-01T00:01:00Z")
+            self.assertEqual(client.post(base + "/search", json=query).json()["items"], [])
+            query["start"] = "2026-01-01T08:00:01+08:00"
+            matches = client.post(base + "/search", json=query).json()["items"]
+            self.assertEqual(matches, [dict(start=sim.START, end=sim.END)])
+            submitted = client.post(base + "/imports", json=query | matches[0])
+            self.assertEqual(submitted.status_code, 202)
+            path = base + "/imports/" + submitted.json()["job_id"]
+            self.assertEqual(client.get(path).json()["status"], "queued")
+            with patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")):
+                self.assertTrue(nvr_jobs.process_next(settings))
+            state = client.get(path).json()
+            self.assertEqual(state["status"], "succeeded")
+            self.assertEqual(state["received_bytes"], len(b"fixture"))
+            self.assertEqual(client.get("/api/v1/recordings").json(), {"recordings": []})
+            self.assertEqual(next(library.iterdir()).read_bytes(), b"fixture")

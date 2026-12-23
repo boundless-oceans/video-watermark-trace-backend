@@ -1,0 +1,212 @@
+"""Loopback-only ISAPI fixture. Serves one generated clip, never local recordings."""
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import ssl
+import subprocess
+import tempfile
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.request import parse_http_list, parse_keqv_list
+from xml.etree import ElementTree as ET
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from vwt_api import hikvision_isapi as api
+from vwt_api.config import Settings, load_settings
+
+
+HOST = "127.0.0.1"
+START = "2026-01-01T00:00:00Z"
+END = "2026-01-01T00:00:06Z"
+URI = f"rtsp://{HOST}/Streaming/tracks/101/?starttime={START}&endtime={END}"
+USER, PASSWORD = "demo", "demo"
+REALM = "VWT-SIM"
+
+
+def tls_context(folder):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, REALM)])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(HOST))]), False)
+            .sign(key, hashes.SHA256()))
+    ca = folder / "mock.pem"
+    ca.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    private = folder / "mock.key"
+    private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(ca, private)
+    private.unlink()
+    return context, ca
+
+
+def digest_matches(header, nonce, method, path):
+    """Exercise HTTPX's Digest challenge against fixed, public test credentials."""
+    if not header.startswith("Digest "):
+        return False
+    fields = parse_keqv_list(parse_http_list(header[7:]))
+    required = dict(username=USER, realm=REALM, nonce=nonce, uri=path, qop="auth", algorithm="SHA-256")
+    if any(fields.get(k) != v for k, v in required.items()):
+        return False
+
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    a1 = digest(f"{USER}:{REALM}:{PASSWORD}")
+    a2 = digest(f"{method}:{path}")
+    expected = digest(f"{a1}:{nonce}:{fields['nc']}:{fields['cnonce']}:auth:{a2}")
+    return hmac.compare_digest(fields.get("response", ""), expected)
+
+
+def search(body):
+    if body.tag != "CMSearchDescription":
+        raise ValueError
+    span = body.find("timeSpanList/timeSpan")
+    if span is None:
+        raise ValueError
+    start, end = (api._time(api._field(span, key)) for key in ("startTime", "endTime"))
+    if start >= end:
+        raise ValueError
+    match = (body.findtext("trackList/trackID") == "101" and body.findtext("searchResultPostion") == "0"
+             and start < api._time(END) and end > api._time(START))
+    result = ET.Element("CMSearchResult")
+    ET.SubElement(result, "searchID").text = api._field(body, "searchID")
+    ET.SubElement(result, "responseStatus").text = "true"
+    ET.SubElement(result, "responseStatusStrg").text = "OK" if match else "NO MATCHES"
+    ET.SubElement(result, "numOfMatches").text = str(int(match))
+    items = ET.SubElement(result, "matchList")
+    if match:
+        item = ET.SubElement(items, "searchMatchItem")
+        ET.SubElement(item, "trackID").text = "101"
+        interval = ET.SubElement(item, "timeSpan")
+        ET.SubElement(interval, "startTime").text = START
+        ET.SubElement(interval, "endTime").text = END
+        ET.SubElement(ET.SubElement(item, "mediaSegmentDescriptor"), "playbackURI").text = URI
+    return ET.tostring(result)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(10)
+        super().setup()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, data=b"", mime="application/xml"):
+        self.send_response(code)
+        if code == 401:
+            self.send_header("WWW-Authenticate", f'Digest realm="{REALM}", nonce="{self.server.nonce}", '
+                                                  'algorithm=SHA-256, qop="auth"')
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_request(self):
+        try:
+            if not digest_matches(self.headers.get("Authorization", ""), self.server.nonce, self.command, self.path):
+                return self.reply(401)
+            if self.command == "GET":
+                if self.path == api.INFO:
+                    return self.reply(200, b"<DeviceInfo><model>VWT-SIM</model><firmwareVersion>1.0</firmwareVersion></DeviceInfo>")
+                if self.path == api.CHANNELS:
+                    return self.reply(200, b"<InputProxyChannelList><InputProxyChannel><id>1</id></InputProxyChannel></InputProxyChannelList>")
+            else:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 16384:
+                    return self.reply(400)
+                text = self.rfile.read(size).decode("utf-8")
+                if "<!DOCTYPE" in text:
+                    return self.reply(400)
+                body = ET.fromstring(text)
+                if self.path == api.SEARCH:
+                    return self.reply(200, search(body))
+                if self.path == api.DOWNLOAD and body.findtext("{*}playbackURI") == URI:
+                    return self.reply(200, self.server.clip, "video/mp4")
+            self.reply(404)
+        except (KeyError, ValueError, OverflowError, ET.ParseError, api.ProbeError):
+            self.reply(400)
+
+    do_GET = do_POST = handle_request
+
+
+@contextmanager
+def serve(folder, clip, port=0):
+    context, ca = tls_context(folder)
+    with ThreadingHTTPServer((HOST, port), Handler) as server:
+        server.clip = clip
+        server.nonce = secrets.token_hex(16)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"https://{HOST}:{server.server_port}", ca
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def self_test(folder, origin, ca, settings):
+    library = folder / "library"
+    library.mkdir()
+    isolated = Settings(data_dir=folder / "data", recordings_root=library, ffprobe=settings.ffprobe)
+    args = (origin, USER, PASSWORD, ca, 10)
+    query = api.Segment("101", api._time(START), api._time(END))
+    for params, status in [(args, "read_complete"), ((*args, query), "search_complete")]:
+        result = api.run(*params)
+        print(json.dumps(result))
+        if result["status"] != status or (status == "search_complete" and not result["items"]):
+            return 1
+    for repeat in (False, True):
+        result = api.run(*args, query, import_settings=isolated, camera="SIM-01")
+        print(json.dumps(result))
+        if result.get("reused") is not repeat:
+            return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--port", type=int, default=9443)
+    args = parser.parse_args()
+    settings = load_settings()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            sample = folder / "sample.mp4"
+            subprocess.run([settings.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                            "testsrc2=size=640x384:rate=25:duration=6", "-c:v", "libx264", "-threads", "2",
+                            "-preset", "veryfast", "-crf", "15", str(sample)], check=True, timeout=30)
+            with serve(folder, sample.read_bytes(), 0 if args.self_test else args.port) as (origin, ca):
+                if args.self_test:
+                    return self_test(folder, origin, ca, settings)
+                print(f"模拟设备 {origin}  测试账号 demo  密码 demo  轨道 101  {START} ~ {END}")
+                print(f'python -m vwt_api.hikvision_isapi {origin} --ca "{ca}"')
+                print("按 Ctrl+C 停止。仅限合成样本，请勿输入真实设备凭证。", flush=True)
+                stop = threading.Event()
+                while not stop.wait(1):
+                    pass
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, OverflowError, subprocess.SubprocessError) as exc:
+        print(f"模拟服务启动失败，请检查 FFmpeg、端口及临时目录。{exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

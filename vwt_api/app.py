@@ -25,7 +25,9 @@ from starlette.responses import FileResponse, JSONResponse
 from .accounts import authenticate_token, initialize_accounts
 from .assets import Asset, invalid_request, parse_upload, register_asset, stage_recording
 from .audit import AccessEvent, initialize_audit, record_access
+from . import nvr_catalog
 from .config import load_settings
+from .nvr import Segment
 from .errors import ApiError
 from .exports import Permission, PlaybackTraceRecord, TraceRecord, get_artifact, get_trace
 from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
@@ -53,6 +55,37 @@ class Health(BaseModel):
 class Account(BaseModel):
     account_id: str
     permissions: list[Permission]
+
+
+class NvrTracks(BaseModel):
+    tracks: tuple[nvr_catalog.SearchableTrack, ...]
+
+
+NvrTime = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.000)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$")]
+
+
+class NvrSearch(BaseModel, extra="forbid"):
+    device_id: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,31}$")
+    track: str = Field(pattern=r"^[1-9][0-9]{0,9}$")
+    start: NvrTime
+    end: NvrTime
+
+    def segment(self) -> Segment:
+        def utc(text):
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+        return Segment(self.track, utc(self.start), utc(self.end))
+
+
+class NvrInterval(BaseModel):
+    start: str
+    end: str
+
+
+class NvrSearchResult(BaseModel):
+    device_id: str
+    track: str
+    items: list[NvrInterval]
 
 
 class RecordingCatalog(BaseModel):
@@ -217,7 +250,9 @@ def create_app() -> FastAPI:
             response = await call_next(request)
             status_code = response.status_code
             route = request.scope.get("route")
-            if getattr(route, "operation_id", None) in {"getPackageViewStatus", "readPackageMedia"}:
+            if getattr(route, "operation_id", None) in {
+                "getPackageViewStatus", "readPackageMedia", "listNvrTracks", "searchNvrRecordings",
+            }:
                 response.headers["Cache-Control"] = "private, no-store"
             return response
         finally:
@@ -329,11 +364,53 @@ def create_app() -> FastAPI:
                 pass
         raise ApiError(503, "service_unavailable", "录像目录暂不可用。")
 
-    async def recording_root(account: Account) -> Path:
+    def require_exporter(account: Account) -> None:
         require_local_account()
         if "watermark:embed" not in account.permissions:
             raise ApiError(403, "forbidden", "当前账号没有录像导出权限。")
+
+    async def recording_root(account: Account) -> Path:
+        require_exporter(account)
         return await configured_recording_root()
+
+    nvr_responses = {
+        401: {"model": UnauthorizedError, "description": "unauthorized"},
+        403: {"description": "local_account_required / forbidden"},
+        503: {"description": "service_unavailable"},
+    }
+
+    @app.get("/api/v1/nvr/tracks", operation_id="listNvrTracks", responses=nvr_responses)
+    async def nvr_tracks(account: Annotated[Account, Depends(authenticated_account)]) -> NvrTracks:
+        require_exporter(account)
+        try:
+            tracks = await run_in_threadpool(nvr_catalog.list_tracks, settings, account.account_id)
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "轨道列表暂不可用。") from None
+        return NvrTracks(tracks=tracks)
+
+    @app.post("/api/v1/nvr/search", operation_id="searchNvrRecordings", responses={
+        **nvr_responses,
+        404: {"description": "nvr_track_not_found"},
+        422: {"description": "invalid_request / nvr_search_limit"},
+        503: {"description": "service_unavailable / nvr_unavailable"},
+    })
+    async def nvr_search(body: NvrSearch, account: Annotated[Account, Depends(authenticated_account)]) -> NvrSearchResult:
+        require_exporter(account)
+        try:
+            query = body.segment()
+        except (ValueError, OverflowError):
+            raise ApiError(422, "invalid_request", "请检查开始时间、结束时间和时区。") from None
+        try:
+            result = await run_in_threadpool(nvr_catalog.search, settings, account.account_id, body.device_id, query)
+        except PermissionError:
+            raise ApiError(404, "nvr_track_not_found", "找不到可查询的轨道。") from None
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "轨道授权暂不可用。") from None
+        if result["status"] == "search_limit":
+            raise ApiError(422, "nvr_search_limit", "查询结果过多，请缩短时段。")
+        if result["status"] != "search_complete":
+            raise ApiError(503, "nvr_unavailable", "录像机查询暂不可用，请联系管理员核对设备连接和权限。")
+        return NvrSearchResult(device_id=body.device_id, track=body.track, items=result["items"])
 
     @app.get("/api/v1/playback-recordings", operation_id="listPlaybackRecordings",
              responses=AUTH_FAILURE_RESPONSES)

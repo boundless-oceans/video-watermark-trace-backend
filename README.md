@@ -242,7 +242,12 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 ### 服务端轨道查询授权
 
-后端内部的 `nvr_catalog.list_tracks` 和 `nvr_catalog.search` 使用预配置的设备与轨道。默认 `nvr_devices: []`。本节配置仅用于服务端查询，网页接口尚未开放。后面的管理员命令行仍单独输入设备凭证。
+后端提供两个只读接口，使用个人导出账号的 Bearer 凭证。默认 `nvr_devices: []`。后面的管理员命令行仍单独输入设备凭证。
+
+1. 调用 `GET /api/v1/nvr/tracks` 获取可查询的轨道。页面显示机位代号，用 `device_id` 和字符串 `track` 共同选择轨道。获取列表不连接录像机。
+2. 调用 `POST /api/v1/nvr/search`，提交上述两个字段和带时区的整秒 `start`、`end`。返回的 `items` 包含相交录像的完整 UTC 时段，页面按本地时间显示。查询不会下载录像或创建本地录像编号。
+
+仅在成功返回空数组时显示无结果。遇到 `nvr_search_limit` 请缩短时间范围，遇到 `nvr_unavailable` 请保留当前登录并检查设备连接和设备账号权限。请求与响应示例见 [OpenAPI](docs/openapi.json)。
 
 在本机私有 YAML 配置中设置以下字段，通过 `VWT_CONFIG` 指定配置文件。保留已有的数据目录和其他运行参数。请勿提交现场设备地址、账号编号或凭证。
 

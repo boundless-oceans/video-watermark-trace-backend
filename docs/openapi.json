@@ -863,6 +863,62 @@
         }
       }
     },
+    "/api/v1/nvr/tracks": {
+      "get": {
+        "operationId": "listNvrTracks",
+        "summary": "列出个人导出账号可查询的 NVR 轨道",
+        "description": "按配置顺序返回，device_id 与 track 共同标识轨道。无授权时 tracks 为空。列表不检查设备在线状态。Cache-Control: private, no-store。",
+        "responses": {
+          "200": {
+            "description": "可查询轨道",
+            "content": {"application/json": {
+              "schema": {"$ref": "#/components/schemas/NvrTracks"},
+              "example": {"tracks": [{"device_id": "LAB_A", "track": "101", "camera_id": "LAB-01"}]}
+            }}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/RecordingForbidden"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/nvr/search": {
+      "post": {
+        "operationId": "searchNvrRecordings",
+        "summary": "查询获授权轨道与指定时段相交的录像",
+        "description": "个人导出账号。起点包含，终点不含，start 必须早于 end。时间须带时区，精确到秒，可带 .000。按完整起止时间升序去重，边界可超出查询范围。仅查询，不导入、不授予播放或导出权限。Cache-Control: private, no-store。",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/NvrSearch"},
+            "example": {"device_id": "LAB_A", "track": "101", "start": "2026-01-01T08:00:00+08:00", "end": "2026-01-01T08:01:00+08:00"}
+          }}
+        },
+        "responses": {
+          "200": {
+            "description": "UTC 时间。无相交片段时 items 为空。",
+            "content": {"application/json": {
+              "schema": {"$ref": "#/components/schemas/NvrSearchResult"},
+              "example": {"device_id": "LAB_A", "track": "101", "items": [{"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:30Z"}]}
+            }}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/RecordingForbidden"},
+          "404": {
+            "description": "nvr_track_not_found，轨道未配置或无权查询",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}
+          },
+          "422": {
+            "description": "invalid_request 参数无效，nvr_search_limit 结果过多须缩短时段",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}
+          },
+          "503": {
+            "description": "service_unavailable 本地服务异常，nvr_unavailable 设备配置、连接、权限或响应异常，保留当前登录",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}
+          }
+        }
+      }
+    },
     "/api/v1/recordings": {
       "get": {
         "operationId": "listRecordings",
@@ -1939,6 +1995,50 @@
       }
     },
     "schemas": {
+      "NvrError": {
+        "type": "object", "required": ["error"],
+        "properties": {"error": {
+          "type": "object", "required": ["code", "message"],
+          "properties": {
+            "code": {"type": "string", "enum": ["nvr_track_not_found", "invalid_request", "nvr_search_limit", "service_unavailable", "nvr_unavailable"]},
+            "message": {"type": "string"}
+          }
+        }}
+      },
+      "NvrTracks": {
+        "type": "object", "required": ["tracks"],
+        "properties": {"tracks": {"type": "array", "items": {
+          "type": "object", "required": ["device_id", "track", "camera_id"],
+          "properties": {
+            "device_id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
+            "track": {"type": "string", "pattern": "^[1-9][0-9]{0,9}$"},
+            "camera_id": {"type": "string", "minLength": 1, "maxLength": 80}
+          }
+        }}}
+      },
+      "NvrTime": {
+        "type": "string", "format": "date-time",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.000)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+      },
+      "NvrSearch": {
+        "type": "object", "additionalProperties": false, "required": ["device_id", "track", "start", "end"],
+        "properties": {
+          "device_id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
+          "track": {"type": "string", "pattern": "^[1-9][0-9]{0,9}$"},
+          "start": {"$ref": "#/components/schemas/NvrTime"},
+          "end": {"$ref": "#/components/schemas/NvrTime"}
+        }
+      },
+      "NvrSearchResult": {
+        "type": "object", "required": ["device_id", "track", "items"],
+        "properties": {
+          "device_id": {"type": "string"}, "track": {"type": "string"},
+          "items": {"type": "array", "items": {
+            "type": "object", "required": ["start", "end"],
+            "properties": {"start": {"type": "string", "format": "date-time"}, "end": {"type": "string", "format": "date-time"}}
+          }}
+        }
+      },
       "ObservationBindingCheck": {
         "type": "object",
         "additionalProperties": false,

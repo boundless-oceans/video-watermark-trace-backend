@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Iterable, Protocol
 from uuid import uuid4
 
 from . import recordings
@@ -28,6 +28,20 @@ class Segment:
             raise ValueError("Time zone required")
         if self.start.astimezone(timezone.utc) >= self.end.astimezone(timezone.utc):
             raise ValueError("Invalid time range")
+
+
+def search_result(query: Segment, segments: Iterable[Segment]) -> dict:
+    """Return whole intersecting segments, without any vendor-specific metadata."""
+    def utc(value):
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    items = []
+    for segment in sorted(set(segments), key=lambda s: (s.start, s.end)):
+        if segment.channel != query.channel:
+            raise ValueError("Wrong recording track")
+        if segment.start < query.end and segment.end > query.start:
+            items.append({"start": utc(segment.start), "end": utc(segment.end)})
+    return {"status": "search_complete", "track": query.channel, "items": items}
 
 
 class Recorder(Protocol):

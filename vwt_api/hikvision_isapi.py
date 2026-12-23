@@ -19,7 +19,7 @@ from uuid import uuid4
 import httpx
 
 from .config import load_settings, nvr_endpoint as endpoint
-from .nvr import Segment, import_segment
+from .nvr import Segment, import_segment, search_result
 from . import recordings
 from .errors import ApiError
 
@@ -193,10 +193,7 @@ def _search(client, query):
 
 
 def search_recordings(client, query):
-    items = [{"start": _utc(s.start), "end": _utc(s.end)}
-             for s in sorted(_search(client, query), key=lambda s: (s.start, s.end))
-             if s.start < query.end and s.end > query.start]
-    return {"status": "search_complete", "track": query.channel, "items": items}
+    return search_result(query, _search(client, query))
 
 
 def _download_body(uri, host, segment):

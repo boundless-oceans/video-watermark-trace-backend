@@ -2,12 +2,15 @@
 
 import re
 from datetime import datetime, timezone
+from typing import Iterable
 
-from .nvr import Segment
+from .nvr import Segment, search_result
 
 
 MAX_PAGE_BYTES = 1024 * 1024
 PAGE_SIZE = 100
+MAX_RESULTS = 1000
+MAX_PAGES = 25
 _ITEM = re.compile(rb"items\[(0|[1-9][0-9]?)\]\.(.+)")
 _FIELDS = {b"Channel", b"StartTime", b"EndTime", b"Type", b"VideoStream"}
 
@@ -72,3 +75,26 @@ def parse_page(data: bytes, track: str, zone: timezone) -> list[Segment]:
         except (ValueError, OverflowError):
             raise CatalogError("invalid_time_span") from None
     return segments
+
+
+def search_pages(pages: Iterable[bytes], query: Segment, zone: timezone) -> dict:
+    """Replay a complete sequence including the final found=0 response."""
+    matches = set()
+    finished = False
+    for number, data in enumerate(pages, 1):
+        if finished:
+            raise CatalogError("unexpected_page")
+        if number > MAX_PAGES:
+            raise CatalogError("search_limit")
+        page = parse_page(data, query.channel, zone)
+        if not page:
+            finished = True
+            continue
+        if matches.issuperset(page):
+            raise CatalogError("search_stalled")
+        matches.update(page)
+        if len(matches) > MAX_RESULTS:
+            raise CatalogError("search_limit")
+    if not finished:
+        raise CatalogError("incomplete_search")
+    return search_result(query, matches)

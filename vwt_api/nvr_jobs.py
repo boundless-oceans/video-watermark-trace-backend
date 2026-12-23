@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from . import nvr_catalog
+from . import nvr_adapters, nvr_catalog
 from .config import Settings
 from .nvr import Segment
 from .storage import open_database
@@ -40,9 +40,10 @@ def _authorize(settings: Settings, owner: str, device_id: str, query: Segment):
     if settings.recordings_root is None:
         raise ValueError("Missing recording library")
     # A renamed camera or reassigned device must not redirect a queued download.
-    source = (device.origin, track.camera_id, str(settings.recordings_root.absolute()))
+    adapter = nvr_adapters.adapter_for(settings, device)
+    source = (adapter.source_id, track.camera_id, str(settings.recordings_root.absolute()))
     key = hashlib.sha256("\0".join(source).encode()).hexdigest()
-    return device, track.camera_id, key
+    return adapter, track.camera_id, key
 
 
 def submit(settings: Settings, owner: str, device_id: str, query: Segment) -> str:
@@ -105,11 +106,11 @@ def process_next(settings: Settings) -> bool:
 
     try:
         query = Segment(job["track"], datetime.fromisoformat(job["starts_at"]), datetime.fromisoformat(job["ends_at"]))
-        device, camera, key = _authorize(settings, job["owner"], job["device_id"], query)
+        adapter, camera, key = _authorize(settings, job["owner"], job["device_id"], query)
         if key != job["source_key"]:
             result = {"status": "source_changed"}
         else:
-            result = nvr_catalog.request_segment(settings, device, query, camera=camera, progress=progress)
+            result = adapter.import_segment(query, camera=camera, progress=progress)
     except PermissionError:
         result = {"status": "import_forbidden"}
     except (OSError, sqlite3.Error, ValueError):

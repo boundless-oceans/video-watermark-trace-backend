@@ -55,6 +55,7 @@ class NvrDevice(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     device_id: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,31}$")
+    adapter: Literal["hikvision_isapi"] = "hikvision_isapi"
     origin: str = Field(repr=False)
     ca: Path | None = Field(default=None, repr=False)
     tracks: tuple[NvrTrack, ...]

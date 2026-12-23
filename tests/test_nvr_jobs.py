@@ -52,6 +52,30 @@ class ImportTests(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(self.get(job)["error_code"], "import_forbidden")
 
+    def test_existing_queue_preserved_with_explicit_adapter(self):
+        job = self.submit()
+        device = self.settings.nvr_devices[0]
+        self.assertEqual(device.adapter, "hikvision_isapi")
+        explicit = Settings(data_dir=self.data, auth_mode="local", recordings_root=self.library,
+                            nvr_devices=[device.model_dump() | {"adapter": "hikvision_isapi"}])
+        self.assertEqual(nvr_jobs.submit(explicit, self.user, "A", self.query), job)
+        with patch("vwt_api.nvr_adapters.adapter_for") as select:
+            adapter = select.return_value
+            adapter.source_id = device.origin
+            adapter.import_segment.return_value = {"status": "credentials_unavailable"}
+            nvr_jobs.process_next(explicit)
+            adapter.import_segment.assert_called_once()
+            self.assertEqual(adapter.import_segment.call_args.kwargs["camera"], "LAB")
+            self.assertEqual(self.get(job)["error_code"], "credentials_unavailable")
+
+    def test_adapter_source_change_blocks_queued_download(self):
+        job = self.submit()
+        with patch("vwt_api.nvr_adapters.adapter_for") as select:
+            select.return_value.source_id = "different-source"
+            nvr_jobs.process_next(self.settings)
+            select.return_value.import_segment.assert_not_called()
+        self.assertEqual(self.get(job)["error_code"], "source_changed")
+
     def test_changed_configuration_does_not_redirect_download(self):
         for settings in (self.config(origin="https://other.test"), self.config(camera_id="OTHER")):
             job = self.submit()

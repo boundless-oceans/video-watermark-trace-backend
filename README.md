@@ -275,6 +275,7 @@ python -m scripts.mock_nvr --self-test --watermark
 auth_mode: local
 nvr_devices:
   - device_id: LAB_A
+    adapter: hikvision_isapi
     origin: https://nvr.example.test
     # ca: 'D:\certs\school-ca.pem'
     tracks:
@@ -283,6 +284,8 @@ nvr_devices:
         search_accounts: ["0123456789abcdef0123456789abcdef"]
         import_accounts: []
 ```
+
+`adapter` 由后端为每台设备指定，目前仅支持 `hikvision_isapi`。旧配置省略时默认使用该适配器，原有排队任务仍可复用。未知适配器会在加载配置时被拒绝。前端仍只提交设备代号、轨道和时段。
 
 将示例账号编号换成已启用的本地导出账号编号。每台设备的轨道号须唯一，未填写 `search_accounts` 的轨道默认不可见。查询前再次核对账号状态、角色和轨道授权。查询授权仅允许检索历史时段，调阅和导出仍需单独授权。
 

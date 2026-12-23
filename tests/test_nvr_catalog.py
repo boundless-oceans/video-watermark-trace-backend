@@ -25,7 +25,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_config_rejects_ambiguous_or_sensitive_entries(self):
         self.assertEqual(Settings().nvr_devices, ())
-        for changes in (dict(origin="http://nvr.test"), dict(origin="https://a:b@nvr.test"),
+        for changes in (dict(adapter="unknown"), dict(origin="http://nvr.test"), dict(origin="https://a:b@nvr.test"),
                         dict(origin="https://nvr.test:abc"), dict(password="private"), dict(device_id="../A"),
                         dict(tracks=[self.track, self.track]), dict(tracks=[self.track | dict(track="01")]),
                         dict(tracks=[self.track | dict(search_accounts=["*"])])):
@@ -33,6 +33,17 @@ class CatalogTests(unittest.TestCase):
                 Settings(nvr_devices=[self.device | changes])
         with self.assertRaises(ValueError):
             Settings(nvr_devices=[self.device, self.device])
+
+    @patch("vwt_api.nvr_adapters.adapter_for")
+    def test_search_selects_adapter_only_after_authorization(self, select):
+        with self.assertRaises(PermissionError):
+            catalog.search(self.settings, self.user, "LAB_A", replace(self.query, channel="201"))
+        select.assert_not_called()
+        result = catalog.search(self.settings, self.user, "LAB_A", self.query)
+        select.assert_called_once_with(self.settings, self.settings.nvr_devices[0])
+        select.return_value.search.assert_called_once_with(self.query)
+        select.return_value.import_segment.assert_not_called()
+        self.assertIs(result, select.return_value.search.return_value)
 
     @patch("vwt_api.hikvision_isapi.run")
     def test_catalog_and_search_are_account_scoped(self, run):

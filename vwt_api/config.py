@@ -35,6 +35,13 @@ class NvrTrack(BaseModel):
     track: str = Field(pattern=r"^[1-9][0-9]{0,9}$")
     camera_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
     search_accounts: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], ...] = ()
+    import_accounts: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")], ...] = ()
+
+    @model_validator(mode="after")
+    def require_search_access(self) -> "NvrTrack":
+        if not set(self.import_accounts).issubset(self.search_accounts):
+            raise ValueError("NVR import accounts must also have search access")
+        return self
 
     @field_validator("camera_id")
     @classmethod

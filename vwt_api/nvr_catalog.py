@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 
 from . import hikvision_isapi
-from .config import Settings
+from .config import NvrDevice, Settings
 from .nvr import Segment
 from .storage import open_database
 
@@ -40,10 +40,17 @@ def search(settings: Settings, account_id: str, device_id: str, query: Segment) 
     if query.start.microsecond or query.end.microsecond:
         raise ValueError("Whole seconds required")
     device = next(d for d in settings.nvr_devices if d.device_id == device_id)
+    return request_segment(settings, device, query)
+
+
+def request_segment(settings: Settings, device: NvrDevice, query: Segment, *, camera=None, progress=None) -> dict:
+    """Use the server credentials only after the caller has authorized the operation."""
+    device_id = device.device_id
     prefix = f"VWT_NVR_{device.device_id}_"
     username = os.environ.get(prefix + "USERNAME", "").strip()
     password = os.environ.get(prefix + "PASSWORD", "")
     if not username or not password:
         return {"status": "credentials_unavailable", "stage": "device"}
+    options = {} if camera is None else dict(import_settings=settings, camera=camera, progress=progress)
     return hikvision_isapi.run(device.origin, username, password, device.ca,
-                               settings.probe_timeout_seconds, query)
+                               settings.probe_timeout_seconds, query, **options)

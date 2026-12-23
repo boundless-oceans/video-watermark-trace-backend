@@ -25,7 +25,7 @@ from starlette.responses import FileResponse, JSONResponse
 from .accounts import authenticate_token, initialize_accounts
 from .assets import Asset, invalid_request, parse_upload, register_asset, stage_recording
 from .audit import AccessEvent, initialize_audit, record_access
-from . import nvr_catalog
+from . import nvr_catalog, nvr_jobs
 from .config import load_settings
 from .nvr import Segment
 from .errors import ApiError
@@ -190,6 +190,7 @@ def create_app() -> FastAPI:
     initialize_jobs(settings.data_dir)
     if settings.auth_mode == "local":
         initialize_package_issues(settings.data_dir)
+        nvr_jobs.initialize(settings.data_dir)
         initialize_terminal_audit(settings.data_dir)
     initialize_audit(settings.data_dir)
     app = FastAPI(title="Video Watermark Trace API", version="1.0.0")

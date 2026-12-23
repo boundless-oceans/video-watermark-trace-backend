@@ -261,11 +261,23 @@ nvr_devices:
       - track: "101"
         camera_id: LAB-01
         search_accounts: ["0123456789abcdef0123456789abcdef"]
+        import_accounts: []
 ```
 
 将示例账号编号换成已启用的本地导出账号编号。每台设备的轨道号须唯一，未填写 `search_accounts` 的轨道默认不可见。查询前再次核对账号状态、角色和轨道授权。查询授权仅允许检索历史时段，调阅和导出仍需单独授权。
 
 设备代号使用大写字母开头，后续可包含大写字母、数字和下划线，最多 32 个字符。服务进程从 `VWT_NVR_LAB_A_USERNAME` 和 `VWT_NVR_LAB_A_PASSWORD` 读取该设备的账号密码，其他设备替换变量名中的 `LAB_A`。缺少凭证时返回 `credentials_unavailable`，不会向设备发送请求。
+
+### NVR 后台导入任务
+
+后端内部可通过 `nvr_jobs.submit` 提交单个完整片段，使用 `nvr_jobs.get` 按提交账号查询。当前网页只开放轨道和时段查询，尚未开放提交导入和查询进度的 HTTP 接口。
+
+- 每条轨道的 `import_accounts` 默认为空。允许导入时，将个人导出账号编号同时列入该轨道的 `search_accounts` 和 `import_accounts`。导入成功后，调阅和导出仍需单独授权。
+- API 和 Worker 须使用相同的配置、数据库与录像库。查询进程和执行下载的 Worker 都需要对应设备的环境变量。调整配置文件后重启两个进程。Worker 开始处理前会重新检查账号状态、角色、轨道授权和来源配置。
+- 同一账号重复提交相同来源和时段的排队中或执行中任务时，复用任务编号。任务从 `queued` 进入 `running`，下载进度由 `received_bytes` 和 `total_bytes` 表示。收到全部字节后还要校验和登记。仅 `succeeded` 返回可用的 `recording_id` 及是否复用已有登记的 `reused`。失败时查看 `error_code`。
+- 同一个 Worker 串行处理导入、水印和调阅任务。下载期间其他任务等待。Worker 异常退出后，下次启动会将遗留的运行中任务重新排队，从头下载。主动取消的任务标为失败。
+
+可运行 `python -m unittest discover -s tests -p test_nvr_jobs.py -v`，使用模拟设备和临时录像库验证任务处理。
 
 ### 管理员命令行检查
 

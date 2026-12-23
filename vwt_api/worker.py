@@ -19,6 +19,7 @@ from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videose
 from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
 
+from . import nvr_jobs
 from .assets import prepare_media
 from .config import Settings, load_settings
 from .errors import ApiError
@@ -249,10 +250,13 @@ def run_worker(settings: Settings, *, once: bool) -> None:
         engines: dict[str, WatermarkEngine] = {default_engine.profile_id: default_engine}
         initialize_jobs(settings.data_dir)
         initialize_recordings(settings.data_dir)
+        nvr_jobs.initialize(settings.data_dir)
+        recovered_imports = nvr_jobs.recover(settings.data_dir)
         recovered = requeue_interrupted_jobs(settings.data_dir)
         recovered_playback = requeue_playback_jobs(settings.data_dir)
         log_event("ready", recovered_jobs=recovered, videoseal_device=settings.videoseal_device,
                   recovered_playback_jobs=recovered_playback,
+                  recovered_nvr_jobs=recovered_imports,
                   configured_embed_profile=settings.embed_watermark_profile,
                   embedding_device=default_engine.embedding_device,
                   supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
@@ -260,24 +264,35 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                   ffmpeg_threads=settings.ffmpeg_threads,
                   ffmpeg_filter_threads=settings.ffmpeg_filter_threads)
         prefer_playback = False
+        prefer_import = False
         while True:
+            if prefer_import and nvr_jobs.process_next(settings):
+                prefer_import = False
+                continue
             playback = claim_playback_job(settings.data_dir) if prefer_playback else None
             job = claim_job(settings.data_dir) if playback is None else None
             if job is None and playback is None and not prefer_playback:
                 playback = claim_playback_job(settings.data_dir)
             if playback is not None:
+                prefer_import = True
                 process_playback_job(playback, settings, default_engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                 if once:
                     return
                 prefer_playback = False
                 continue
             if job is None:
+                if not prefer_import and nvr_jobs.process_next(settings):
+                    if once:
+                        return
+                    continue
+                prefer_import = False
                 if once:
                     return
                 sleep(0.5)
                 continue
 
             prefer_playback = True
+            prefer_import = True
             start = perf_counter()
             log_event("job_started", job_id=job.job_id, type=job.type, status="running",
                       watermark_profile=job.watermark_profile)

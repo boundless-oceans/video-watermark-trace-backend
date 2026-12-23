@@ -37,7 +37,7 @@ class CatalogTests(unittest.TestCase):
     @patch("vwt_api.hikvision_isapi.run")
     def test_catalog_and_search_are_account_scoped(self, run):
         track, = catalog.list_tracks(self.settings, self.user)
-        self.assertEqual(asdict(track), dict(device_id="LAB_A", track="101", camera_id="LAB"))
+        self.assertEqual(asdict(track), dict(device_id="LAB_A", track="101", camera_id="LAB", can_import=False))
         other = accounts.create_account(self.data, "other", ("exporter",), actor="test").account_id
         for settings, user, device, channel in (
             (self.settings, other, "LAB_A", "101"),

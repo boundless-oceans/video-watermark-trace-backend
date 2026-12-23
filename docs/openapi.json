@@ -873,7 +873,7 @@
             "description": "可查询轨道",
             "content": {"application/json": {
               "schema": {"$ref": "#/components/schemas/NvrTracks"},
-              "example": {"tracks": [{"device_id": "LAB_A", "track": "101", "camera_id": "LAB-01"}]}
+              "example": {"tracks": [{"device_id": "LAB_A", "track": "101", "camera_id": "LAB-01", "can_import": true}]}
             }}
           },
           "401": {"$ref": "#/components/responses/Unauthorized"},
@@ -916,6 +916,47 @@
             "description": "service_unavailable 本地服务异常，nvr_unavailable 设备配置、连接、权限或响应异常，保留当前登录",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}
           }
+        }
+      }
+    },
+    "/api/v1/nvr/imports": {
+      "post": {
+        "operationId": "submitNvrImport",
+        "summary": "提交单个完整的 NVR 录像片段入库",
+        "description": "需个人导出账号和轨道导入授权。使用查询结果中的完整时段，Worker 执行时重新匹配。相同账号、来源、轨道和时段的在途任务复用编号。Cache-Control: private, no-store。",
+        "requestBody": {"required": true, "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/NvrSearch"},
+          "example": {"device_id": "LAB_A", "track": "101", "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:30Z"}
+        }}},
+        "responses": {
+          "202": {"description": "已受理，按编号查询进度", "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/NvrAccepted"},
+            "example": {"job_id": "12345678123456781234567812345678"}
+          }}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/RecordingForbidden"},
+          "404": {"description": "nvr_track_not_found 轨道不存在或无权导入", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/v1/nvr/imports/{job_id}": {
+      "get": {
+        "operationId": "getNvrImport",
+        "summary": "查询本人提交的 NVR 导入任务",
+        "description": "需个人导出账号。刷新后可凭原任务编号和同一提交账号的有效凭证继续查询。建议每秒轮询，succeeded 或 failed 后停止。收到全部字节后仍需校验入库。Worker 重启时进度可能回到零。成功不自动授予调阅或导出权限。Cache-Control: private, no-store。",
+        "parameters": [{"name": "job_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}],
+        "responses": {
+          "200": {"description": "当前任务状态，包含执行失败的任务", "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/NvrImportState"},
+            "example": {"job_id": "12345678123456781234567812345678", "status": "running", "received_bytes": 1024, "total_bytes": 4096, "recording_id": null, "reused": null, "error_code": null}
+          }}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/RecordingForbidden"},
+          "404": {"description": "nvr_import_not_found 任务不存在或不属于本人", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NvrError"}}}},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
         }
       }
     },
@@ -1995,12 +2036,28 @@
       }
     },
     "schemas": {
+      "NvrAccepted": {
+        "type": "object", "required": ["job_id"],
+        "properties": {"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}
+      },
+      "NvrImportState": {
+        "type": "object", "required": ["job_id", "status", "received_bytes", "total_bytes", "recording_id", "reused", "error_code"],
+        "properties": {
+          "job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+          "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed"]},
+          "received_bytes": {"type": "integer", "minimum": 0},
+          "total_bytes": {"type": ["integer", "null"], "minimum": 1, "description": "尚未获得下载大小时为 null"},
+          "recording_id": {"type": ["string", "null"], "description": "仅成功时有值"},
+          "reused": {"type": ["boolean", "null"], "description": "仅成功时表示是否复用已有录像登记"},
+          "error_code": {"type": ["string", "null"], "description": "仅失败时有值。未知码显示通用提示。", "enum": [null, "import_forbidden", "source_changed", "exact_segment_required", "ambiguous_recording", "insufficient_disk_space", "storage_unavailable", "previous_import_unavailable", "cancelled", "invalid_download_size", "incomplete_download", "unsupported_container", "media_probe_failed", "nvr_unavailable"]}
+        }
+      },
       "NvrError": {
         "type": "object", "required": ["error"],
         "properties": {"error": {
           "type": "object", "required": ["code", "message"],
           "properties": {
-            "code": {"type": "string", "enum": ["nvr_track_not_found", "invalid_request", "nvr_search_limit", "service_unavailable", "nvr_unavailable"]},
+            "code": {"type": "string", "enum": ["nvr_track_not_found", "nvr_import_not_found", "invalid_request", "nvr_search_limit", "service_unavailable", "nvr_unavailable"]},
             "message": {"type": "string"}
           }
         }}
@@ -2008,11 +2065,12 @@
       "NvrTracks": {
         "type": "object", "required": ["tracks"],
         "properties": {"tracks": {"type": "array", "items": {
-          "type": "object", "required": ["device_id", "track", "camera_id"],
+          "type": "object", "required": ["device_id", "track", "camera_id", "can_import"],
           "properties": {
             "device_id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
             "track": {"type": "string", "pattern": "^[1-9][0-9]{0,9}$"},
-            "camera_id": {"type": "string", "minLength": 1, "maxLength": 80}
+            "camera_id": {"type": "string", "minLength": 1, "maxLength": 80},
+            "can_import": {"type": "boolean", "description": "当前账号具备此轨道的导入授权，旧版本缺失时按 false 处理"}
           }
         }}}
       },

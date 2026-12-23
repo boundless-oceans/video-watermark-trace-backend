@@ -14,6 +14,7 @@ class SearchableTrack:
     device_id: str
     track: str
     camera_id: str
+    can_import: bool
 
 
 def list_tracks(settings: Settings, account_id: str) -> tuple[SearchableTrack, ...]:
@@ -27,7 +28,7 @@ def list_tracks(settings: Settings, account_id: str) -> tuple[SearchableTrack, .
     if not allowed:
         return ()
     return tuple(
-        SearchableTrack(device.device_id, track.track, track.camera_id)
+        SearchableTrack(device.device_id, track.track, track.camera_id, account_id in track.import_accounts)
         for device in settings.nvr_devices for track in device.tracks
         if account_id in track.search_accounts
     )

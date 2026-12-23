@@ -74,7 +74,23 @@ class NvrSearch(BaseModel, extra="forbid"):
         def utc(text):
             return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
 
-        return Segment(self.track, utc(self.start), utc(self.end))
+        try:
+            return Segment(self.track, utc(self.start), utc(self.end))
+        except (ValueError, OverflowError):
+            raise ApiError(422, "invalid_request", "请检查开始时间、结束时间和时区。") from None
+
+
+class NvrAccepted(BaseModel):
+    job_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class NvrImportState(NvrAccepted):
+    status: Literal["queued", "running", "succeeded", "failed"]
+    received_bytes: int
+    total_bytes: int | None
+    recording_id: str | None
+    reused: bool | None
+    error_code: str | None
 
 
 class NvrInterval(BaseModel):
@@ -253,6 +269,7 @@ def create_app() -> FastAPI:
             route = request.scope.get("route")
             if getattr(route, "operation_id", None) in {
                 "getPackageViewStatus", "readPackageMedia", "listNvrTracks", "searchNvrRecordings",
+                "submitNvrImport", "getNvrImport",
             }:
                 response.headers["Cache-Control"] = "private, no-store"
             return response
@@ -397,10 +414,7 @@ def create_app() -> FastAPI:
     })
     async def nvr_search(body: NvrSearch, account: Annotated[Account, Depends(authenticated_account)]) -> NvrSearchResult:
         require_exporter(account)
-        try:
-            query = body.segment()
-        except (ValueError, OverflowError):
-            raise ApiError(422, "invalid_request", "请检查开始时间、结束时间和时区。") from None
+        query = body.segment()
         try:
             result = await run_in_threadpool(nvr_catalog.search, settings, account.account_id, body.device_id, query)
         except PermissionError:
@@ -412,6 +426,42 @@ def create_app() -> FastAPI:
         if result["status"] != "search_complete":
             raise ApiError(503, "nvr_unavailable", "录像机查询暂不可用，请联系管理员核对设备连接和权限。")
         return NvrSearchResult(device_id=body.device_id, track=body.track, items=result["items"])
+
+    @app.post("/api/v1/nvr/imports", operation_id="submitNvrImport", status_code=202, responses={
+        **nvr_responses, 404: {"description": "nvr_track_not_found"}, 422: {"description": "invalid_request"},
+    })
+    async def submit_nvr_import(body: NvrSearch, account: Annotated[Account, Depends(authenticated_account)]) -> NvrAccepted:
+        require_exporter(account)
+        query = body.segment()
+        try:
+            job_id = await run_in_threadpool(nvr_jobs.submit, settings, account.account_id, body.device_id, query)
+        except PermissionError:
+            raise ApiError(404, "nvr_track_not_found", "找不到可导入的轨道。") from None
+        except (OSError, ValueError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像导入服务暂不可用。") from None
+        return NvrAccepted(job_id=job_id)
+
+    @app.get("/api/v1/nvr/imports/{job_id}", operation_id="getNvrImport", responses={
+        **nvr_responses, 404: {"description": "nvr_import_not_found"}, 422: {"description": "invalid_request"},
+    })
+    async def get_nvr_import(
+        job_id: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{32}$")],
+        account: Annotated[Account, Depends(authenticated_account)],
+    ) -> NvrImportState:
+        require_exporter(account)
+        try:
+            state = await run_in_threadpool(nvr_jobs.get, settings.data_dir, account.account_id, job_id)
+        except (OSError, sqlite3.Error):
+            raise ApiError(503, "service_unavailable", "录像导入任务暂不可查。") from None
+        if state is None:
+            raise ApiError(404, "nvr_import_not_found", "找不到该导入任务。")
+        if state["error_code"] not in {
+            None, "import_forbidden", "source_changed", "exact_segment_required", "ambiguous_recording",
+            "insufficient_disk_space", "storage_unavailable", "previous_import_unavailable", "cancelled",
+            "invalid_download_size", "incomplete_download", "unsupported_container", "media_probe_failed",
+        }:
+            state["error_code"] = "nvr_unavailable"
+        return NvrImportState(**state)
 
     @app.get("/api/v1/playback-recordings", operation_id="listPlaybackRecordings",
              responses=AUTH_FAILURE_RESPONSES)

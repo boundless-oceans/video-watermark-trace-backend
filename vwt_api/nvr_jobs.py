@@ -32,13 +32,11 @@ def initialize(data_dir: Path) -> None:
 
 
 def _authorize(settings: Settings, owner: str, device_id: str, query: Segment):
-    if not any(t.device_id == device_id and t.track == query.channel
+    if not any(t.device_id == device_id and t.track == query.channel and t.can_import
                for t in nvr_catalog.list_tracks(settings, owner)):
         raise PermissionError("NVR import unavailable")
     device = next(d for d in settings.nvr_devices if d.device_id == device_id)
     track = next(t for t in device.tracks if t.track == query.channel)
-    if owner not in track.import_accounts:
-        raise PermissionError("NVR import unavailable")
     if settings.recordings_root is None:
         raise ValueError("Missing recording library")
     # A renamed camera or reassigned device must not redirect a queued download.

@@ -270,7 +270,9 @@ nvr_devices:
 
 ### NVR 后台导入任务
 
-后端内部可通过 `nvr_jobs.submit` 提交单个完整片段，使用 `nvr_jobs.get` 按提交账号查询。当前网页只开放轨道和时段查询，尚未开放提交导入和查询进度的 HTTP 接口。
+1. 检查轨道的 `can_import`，仅在值为 `true` 时启用导入。将查询结果中一条完整片段的 `start`、`end` 和原始 `device_id`、`track` 提交至 `POST /api/v1/nvr/imports`。返回 `202` 和 `job_id` 表示任务已受理。无需提交设备地址、账号或回放链接。
+2. 用提交账号每秒查询一次 `GET /api/v1/nvr/imports/{job_id}`。页面刷新后可以用原编号恢复查询，切换账号时须隔离编号。任务不存在或属于其他账号时均返回 404。下载总量未知时显示等待，字节达到 100% 后仍须等待入库结果。
+3. 任务进入 `succeeded` 或 `failed` 时停止轮询。成功后显示录像编号，`reused` 仅表示复用已有录像登记。导入完成后若需要水印成品，还须获得录像导出授权并另行提交水印任务。失败时查看 `error_code`。完整字段见 [OpenAPI](docs/openapi.json)。
 
 - 每条轨道的 `import_accounts` 默认为空。允许导入时，将个人导出账号编号同时列入该轨道的 `search_accounts` 和 `import_accounts`。导入成功后，调阅和导出仍需单独授权。
 - API 和 Worker 须使用相同的配置、数据库与录像库。查询进程和执行下载的 Worker 都需要对应设备的环境变量。调整配置文件后重启两个进程。Worker 开始处理前会重新检查账号状态、角色、轨道授权和来源配置。

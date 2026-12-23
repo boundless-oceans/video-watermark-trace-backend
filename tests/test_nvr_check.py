@@ -62,6 +62,30 @@ class FieldCheckTests(unittest.TestCase):
         self.assertEqual(nvr_check.api._utc(query.end), "2026-01-01T00:00:45Z")
         self.assertFalse(run.call_args.kwargs)
 
+    def test_clock_offset_crosses_midnight_in_both_directions(self):
+        for phone, recorder, event, expected in (
+            ("2026-01-01 23:30:00", "2026-01-02 00:37:00", "2026-01-01 23:00:00", "2026-01-01T16:07:00Z"),
+            ("2026-01-02 00:00:10", "2026-01-01 23:59:55", "2026-01-02 00:00:00", "2026-01-01T15:59:45Z"),
+        ):
+            with self.subTest(event=event), patch("scripts.nvr_check.api.run") as run:
+                run.return_value = {"status": "search_complete", "items": []}
+                code, text = self.invoke(["2", "https://example.test", "", "101", "T",
+                                          phone, recorder, event, "y", "operator"])
+                self.assertEqual(code, 0, text)
+                run.assert_called_once()
+                query = run.call_args.args[-1]
+                self.assertEqual(nvr_check.api._utc(query.start), expected)
+                self.assertEqual((query.end - query.start).total_seconds(), 60)
+
+    @patch("scripts.nvr_check.api.run")
+    def test_cancel_estimate_before_login(self, run):
+        code, text = self.invoke(["2", "https://example.test", "", "101", "T",
+                                  "2026-01-01 09:00:00", "2026-01-01 10:07:00",
+                                  "2026-01-01 08:00:00", ""])
+        self.assertEqual(code, 0)
+        self.assertIn("2026-01-01 09:07:00", text)
+        run.assert_not_called()
+
     @patch("scripts.nvr_check.api.run")
     def test_denied_stops_without_retry(self, run):
         run.return_value = dict(status="channels_unavailable", reason="http_403", stage="channels",

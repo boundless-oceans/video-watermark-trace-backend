@@ -25,14 +25,36 @@ HINTS = {
 }
 
 
+def _beijing_time(text):
+    return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
+
+
+def _estimate_playback_time():
+    print("请使用同一时刻的两次读数，均为北京时间，包含日期和秒。")
+    print("若录像期间发生过校时或偏差不稳定，请直接使用本地回放时间轴。")
+    phone = _beijing_time(input("对照时刻的手机时间：").strip())
+    recorder = _beijing_time(input("同一时刻的录像机系统时间：").strip())
+    event = _beijing_time(input("要查的事件实际发生时间：").strip())
+    offset = recorder - phone
+    start = event + offset
+    end = start + timedelta(minutes=1)
+    print(f"录像机相对手机偏差 {int(offset.total_seconds()):+d} 秒。")
+    print(f"预计回放查询范围（UTC+8）{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}")
+    if input("核对日期和时段后输入 Y 继续，其他输入取消：").strip().upper() == "Y":
+        return start
+    return None
+
+
 def read_window():
     track = input("管理员确认的录像轨道号（直接回车跳过查询）：").strip()
     if not track:
         return None
     if not re.fullmatch(r"[1-9][0-9]{0,9}", track):
         raise ValueError
-    text = input("录像机回放时间轴上已知有录像的时间（UTC+8），例如 2026-01-01 08:00:00（查 1 分钟）：").strip()
-    start = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
+    text = input("回放时间轴起点（UTC+8），例如 2026-01-01 08:00:00，或输入 T 按手机时间换算（查 1 分钟）：").strip()
+    start = _estimate_playback_time() if text.upper() == "T" else _beijing_time(text)
+    if start is None:
+        return None
     return Segment(track, start, start + timedelta(minutes=1))
 
 

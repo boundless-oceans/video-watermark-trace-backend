@@ -52,6 +52,36 @@ class MockNvrTests(unittest.TestCase):
                 self.assertEqual(len({row["recording_id"] for row in results[-3:]}), 1)
                 self.assertEqual(len(list((root / "library").iterdir())), 1)
 
+    def test_chunked_loopback_import(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, clear=False):
+            root = Path(tmp).resolve()
+            with sim.serve(root, b"fixture", chunked=True) as (origin, ca):
+                self.check_import(root, origin, ca)
+
+    def test_missing_final_chunk_does_not_register_partial_media(self):
+        reply = sim.Handler.reply
+
+        def truncated(handler, code, data=b"", mime="application/xml"):
+            if mime != "video/mp4":
+                return reply(handler, code, data, mime)
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                b"10000\r\n" + b"x" * 65536 + b"\r\n")
+            handler.close_connection = True
+
+        with TemporaryDirectory() as tmp, patch.object(sim.Handler, "reply", truncated):
+            root = Path(tmp).resolve()
+            library = root / "library"
+            library.mkdir()
+            settings = Settings(data_dir=root / "data", recordings_root=library)
+            query = hikvision_isapi.Segment("101", hikvision_isapi._time(sim.START), hikvision_isapi._time(sim.END))
+            with sim.serve(root, b"fixture") as (origin, ca), patch("vwt_api.assets.probe_video") as probe:
+                result = hikvision_isapi.run(origin, sim.USER, sim.PASSWORD, ca, 5, query,
+                                             import_settings=settings, camera="SIM-01")
+                self.assertEqual(result, {"stage": "download", "status": "incomplete_response"})
+                probe.assert_not_called()
+                self.assertEqual(list(library.iterdir()), [])
+                self.assertFalse(any(item.is_dir() for item in settings.data_dir.iterdir()))
+
     def test_loopback_search_and_import(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, clear=False):
             root = Path(tmp).resolve()
@@ -93,5 +123,6 @@ class MockNvrTests(unittest.TestCase):
             state = client.get(path).json()
             self.assertEqual(state["status"], "succeeded")
             self.assertEqual(state["received_bytes"], len(b"fixture"))
+            self.assertEqual(state["total_bytes"], len(b"fixture"))
             self.assertEqual(client.get("/api/v1/recordings").json(), {"recordings": []})
             self.assertEqual(next(library.iterdir()).read_bytes(), b"fixture")

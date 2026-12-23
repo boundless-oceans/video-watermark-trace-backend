@@ -217,11 +217,30 @@ def _download_body(uri, host, segment):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def _show_progress(received: int, total: int, elapsed: float) -> None:
+def _download_length(headers, limit: int) -> int | None:
+    length = headers.get("content-length")
+    transfer = headers.get("transfer-encoding")
+    if transfer is not None:
+        # httpx verifies the terminating chunk. A bare disconnect cannot prove completion.
+        if transfer.strip().lower() == "chunked" and length is None:
+            return None
+        raise ProbeError("invalid_download_size")
+    if not length or not length.isascii() or not length.isdecimal() or len(length) > 20:
+        raise ProbeError("invalid_download_size")
+    size = int(length)
+    if not 0 < size <= limit:
+        raise ProbeError("invalid_download_size")
+    return size
+
+
+def _show_progress(received: int, total: int | None, elapsed: float) -> None:
     mib = 1024 * 1024
     speed = f"{received / mib / elapsed:.2f}" if elapsed > 0 else "--"
-    percent = received * 100 // total
-    line = f"下载 {percent:3d}%  {received / mib:.2f} / {total / mib:.2f} MiB  平均 {speed} MiB/s"
+    if total is None:
+        line = f"下载 {received / mib:.2f} MiB  总大小未知  平均 {speed} MiB/s"
+    else:
+        percent = received * 100 // total
+        line = f"下载 {percent:3d}%  {received / mib:.2f} / {total / mib:.2f} MiB  平均 {speed} MiB/s"
     print(f"\r{line:<62}", file=sys.stderr, end="", flush=True)
     if received == total:
         print("\n下载完成，正在校验并登记录像…", file=sys.stderr, flush=True)
@@ -261,32 +280,32 @@ class IsapiRecorder:
             with self.client.stream("POST", DOWNLOAD, content=body, headers=headers) as response:
                 if response.status_code != 200:
                     raise ProbeError(f"http_{response.status_code}")
-                length = response.headers.get("content-length", "")
-                if not length.isascii() or not length.isdecimal() or not 0 < int(length) <= MAX_FILE_BYTES:
-                    raise ProbeError("invalid_download_size")
-                expected = int(length)
+                expected = _download_length(response.headers, MAX_FILE_BYTES)
                 self.stage = "storage"
                 reserve = self.settings.nvr_disk_reserve_mib * 1024**2
                 library = self.settings.recordings_root
-                _check_download_space(staging, library, expected, reserve)
+                _check_download_space(staging, library, expected or MAX_FILE_BYTES, reserve)
                 self.stage = "download"
                 with raw.open("xb") as out:
                     if self.progress:
                         started = last = monotonic()
                         self.progress(0, expected, 0.0)
                     for chunk in response.iter_raw(chunk_size=65536):
-                        if out.tell() + len(chunk) > expected:
+                        if expected is None and out.tell() + len(chunk) > MAX_FILE_BYTES:
+                            raise ProbeError("invalid_download_size")
+                        if expected is not None and out.tell() + len(chunk) > expected:
                             raise ProbeError("incomplete_download")
                         out.write(chunk)
-                        if self.progress and out.tell() < expected:
+                        if self.progress and (expected is None or out.tell() < expected):
                             now = monotonic()
                             if now - last >= 0.5:
                                 self.progress(out.tell(), expected, now - started)
                                 last = now
-                    if out.tell() != expected:
+                    received = out.tell()
+                    if not received or (expected is not None and received != expected):
                         raise ProbeError("incomplete_download")
             if self.progress:
-                self.progress(expected, expected, monotonic() - started)
+                self.progress(received, received, monotonic() - started)
             self.stage = "media"
             media = prepare_staged_media(raw, self.settings)
             if media.container != "mp4":

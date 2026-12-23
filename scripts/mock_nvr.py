@@ -111,11 +111,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, code, data=b"", mime="application/xml"):
+        chunked = self.server.chunked and mime == "video/mp4"
+        if chunked:
+            self.protocol_version = "HTTP/1.1"
         self.send_response(code)
         if code == 401:
             self.send_header("WWW-Authenticate", f'Digest realm="{REALM}", nonce="{self.server.nonce}", '
                                                   'algorithm=SHA-256, qop="auth"')
         self.send_header("Content-Type", mime)
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for offset in range(0, len(data), 16384):
+                part = data[offset:offset + 16384]
+                self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            return
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -153,10 +165,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(folder, clip, port=0):
+def serve(folder, clip, port=0, *, chunked=False):
     context, ca = tls_context(folder)
     with ThreadingHTTPServer((HOST, port), Handler) as server:
         server.clip = clip
+        server.chunked = chunked
         server.nonce = secrets.token_hex(16)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -306,6 +319,7 @@ def self_test(folder, origin, ca, settings, *, watermark=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--chunked", action="store_true", help="模拟未提供总长度的分块录像下载")
     parser.add_argument("--watermark", action="store_true", help="自检后用本地 VideoSeal 模型验证导出和溯源")
     parser.add_argument("--port", type=int, default=9443)
     args = parser.parse_args()
@@ -321,7 +335,8 @@ def main():
             subprocess.run([settings.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
                             "testsrc2=size=640x384:rate=25:duration=6", "-c:v", "libx264", "-threads", "2",
                             "-preset", "veryfast", "-crf", "15", str(sample)], check=True, timeout=30)
-            with serve(folder, sample.read_bytes(), 0 if args.self_test else args.port) as (origin, ca):
+            with serve(folder, sample.read_bytes(), 0 if args.self_test else args.port,
+                       chunked=args.chunked) as (origin, ca):
                 if args.self_test:
                     return self_test(folder, origin, ca, settings, watermark=args.watermark)
                 print(f"模拟设备 {origin}  测试账号 demo  密码 demo  轨道 101  {START} ~ {END}")

@@ -79,6 +79,43 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result["status"], "import_complete")
         self.assertEqual(updates, [(0, size, 0), (131072, size, 0.5), (size, size, 1)])
 
+    def test_chunked_progress_only_sets_total_after_completion(self):
+        def download(request):
+            return httpx.Response(200, headers={"Transfer-Encoding": "Chunked"}, stream=httpx.ByteStream(b"video"))
+
+        updates = []
+        with (patch.object(api, "_search", return_value={self.query: {URI}}),
+              patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+              patch("vwt_api.assets.MAX_FILE_BYTES", 5),
+              patch.object(api, "_check_download_space") as check,
+              patch.object(api, "monotonic", side_effect=[10, 10.5, 11])):
+            result = self.run_import(download, lambda *args: updates.append(args))
+        self.assertEqual(result["status"], "import_complete")
+        self.assertEqual(check.call_args.args[2], 5)
+        self.assertEqual(updates, [(0, None, 0), (5, None, 0.5), (5, 5, 1)])
+        with patch("sys.stderr", new_callable=io.StringIO) as output:
+            api._show_progress(5, None, 0.5)
+            self.assertNotIn("%", output.getvalue())
+
+    def test_reject_unframed_conflicting_empty_or_oversize_download(self):
+        chunked = {"Transfer-Encoding": "chunked"}
+        before = set(self.settings.data_dir.iterdir())
+        for headers, data, status in (
+            ({}, b"video", "invalid_download_size"),
+            (chunked | {"Content-Length": "5"}, b"video", "invalid_download_size"),
+            (chunked, b"", "incomplete_download"),
+            (chunked, b"video!", "invalid_download_size"),
+        ):
+            def download(request):
+                return httpx.Response(200, headers=headers, stream=httpx.ByteStream(data))
+
+            with (self.subTest(headers=headers, size=len(data)),
+                  patch.object(api, "_search", return_value={self.query: {URI}}),
+                  patch("vwt_api.assets.MAX_FILE_BYTES", 5)):
+                self.assertEqual(self.run_import(download), {"stage": "download", "status": status})
+                self.assert_empty()
+                self.assertEqual(set(self.settings.data_dir.iterdir()), before)
+
     def test_disk_budget_shared_and_separate_volumes(self):
         staging, library = Mock(), Mock()
         staging.stat.return_value.st_dev = 1

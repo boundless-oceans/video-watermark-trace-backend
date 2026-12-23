@@ -359,7 +359,9 @@ python -m vwt_api.hikvision_isapi https://nvr.example.test --track 101 --start "
 
 兼容 `/Streaming/tracks/{轨道号}` 和 `/ISAPI/Streaming/tracks/{轨道号}` 两种回放路径。校验通过后原样提交设备返回的回放地址，保留设备附带的文件定位参数。
 
-首版要求设备提供 `Content-Length`，回放地址里的 `size` 不能替代响应长度。下载文件和入库 MP4 各自最多 512 MiB。下载后核对字节数并探测媒体格式，兼容的 MPEG-PS 录像先转封装。下载或校验失败时清理本次临时文件和未登记的副本。
+支持 `Content-Length` 定长下载和 `Transfer-Encoding: chunked` 分块下载。定长下载核对实际字节数。分块下载按 512 MiB 上限预检磁盘空间，传输中显示已收大小和平均速度，收到结束块后才确定总量。可用 `python -m scripts.mock_nvr --self-test --chunked` 在本机验证。
+
+若两种长度标记同时出现、均缺失或传输中断，停止导入。回放地址里的 `size` 不能替代响应长度。下载文件和入库 MP4 各自最多 512 MiB。下载后探测媒体格式，兼容的 MPEG-PS 录像先转封装。下载或校验失败时清理本次临时文件和未登记的副本。
 
 成功时 `import_complete` 返回 `recording_id`。入库保留原始画面，调阅与导出须分别使用 `recording_cli grant-playback` 和 `recording_cli grant` 授权，生成成品时再嵌入水印。
 

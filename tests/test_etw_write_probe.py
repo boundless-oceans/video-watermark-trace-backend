@@ -85,16 +85,18 @@ class WriteProbeTests(unittest.TestCase):
               patch("builtins.print"), patch("builtins.input", side_effect=lambda _: paste() if early else ""),
               patch.object(probe.time, "monotonic", side_effect=[0, 0, 31 if timeout else 1, 32]),
               patch.object(probe.time, "sleep")):
-            source = Path(tmp) / "original.mp4"
+            # Match the probe's resolved paths even when Windows supplies a short TEMP alias.
+            root = Path(tmp).resolve()
+            source = root / "original.mp4"
             source.write_bytes(data)
             if usb:
-                drive = Path(tmp) / "usb"
+                drive = root / "usb"
                 drive.mkdir()
 
                 def volume(path):
-                    if path == source.parent:
+                    if path == root:
                         return 3, "fixed"
-                    if unplug and folders and (folders[1] / "sample.mp4").exists():
+                    if unplug and len(folders) == 2 and (folders[1] / "sample.mp4").exists():
                         return None
                     return 2, "removable"
 
@@ -102,11 +104,13 @@ class WriteProbeTests(unittest.TestCase):
                       patch.object(probe, "_volume", side_effect=volume),
                       patch("builtins.input", side_effect=["F", "Y", ""])):
                     result = probe._explorer_probe(decode, source, usb=True)
+                self.assertEqual(len(folders), 2, result.get("status"))
                 self.assertEqual(folders[1].parent, drive)
             else:
                 result = probe._explorer_probe(decode, source)
             if early:
                 controller.assert_not_called()
+            self.assertNotIn(str(root), str(result))
             self.assertNotIn(tmp, str(result))
             return result
 

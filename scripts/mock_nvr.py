@@ -11,6 +11,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -167,7 +168,52 @@ def serve(folder, clip, port=0):
             thread.join()
 
 
-def check_api(folder, origin, ca, settings, expected_id):
+def verify_export(client, settings, user, recording_id):
+    """Grant only the temporary export account, then investigate the downloaded bytes."""
+    from vwt_api import accounts, recordings
+    from vwt_api.worker import run_worker
+
+    def post(path, **kwargs):
+        headers = {"Idempotency-Key": secrets.token_hex(16)}
+        return client.post("/api/v1" + path, headers=headers, **kwargs).raise_for_status()
+
+    def process(kind, asset_id):
+        start = time.monotonic()
+        accepted = post("/jobs", json={"type": kind, "asset_id": asset_id})
+        run_worker(settings, once=True)
+        state = client.get(accepted.headers["location"]).raise_for_status().json()
+        print(json.dumps({"step": kind, "status": state["status"],
+                          "seconds": round(time.monotonic() - start, 2)}), flush=True)
+        if state["status"] != "succeeded":
+            raise WatermarkFailure((state.get("error") or {}).get("code", kind + "_failed"))
+        return state["result"]
+
+    recordings.set_recording_access(settings.data_dir, recording_id, user, allowed=True)
+    asset = post(f"/recordings/{recording_id}/assets").json()
+    exported = process("embed", asset["asset_id"])
+    video = client.get("/api/v1/artifacts/" + exported["artifact_id"]).raise_for_status().content
+    investigator = accounts.create_account(settings.data_dir, "review", ("investigator",), actor="self-test")
+    token = accounts.issue_token(settings.data_dir, investigator.account_id, ttl_hours=1, actor="self-test")
+    client.headers["Authorization"] = "Bearer " + token.token
+    sample = post("/assets", data={"purpose": "sample"}, files={"file": ("sample.mp4", video, "video/mp4")})
+    found = process("extract", sample.json()["asset_id"])
+    if [m["trace_id"] for m in found["matches"]] != [exported["trace_id"]]:
+        return "trace_mismatch"
+    trace_id = found["matches"][0]["trace_id"]
+    trace = client.get("/api/v1/traces/" + trace_id).raise_for_status().json()
+    source = trace.get("recording_source") or {}
+    if (trace["requested_by"]["account_id"] != user or source.get("recording_id") != recording_id
+            or source.get("camera_id") != "SIM-01"):
+        return "source_mismatch"
+    print(json.dumps({"status": "watermark_verified", "trace_id": trace_id, "recording_id": recording_id}))
+    return None
+
+
+class WatermarkFailure(Exception):
+    pass
+
+
+def check_api(folder, origin, ca, settings, expected_id, *, watermark=False):
     """Run the HTTP routes and the worker's import handler against a private database."""
     from fastapi.testclient import TestClient
     from vwt_api import accounts, nvr_jobs
@@ -179,10 +225,13 @@ def check_api(folder, origin, ca, settings, expected_id):
     device = dict(device_id="SIM", origin=origin, ca=str(ca), tracks=[track])
     config = folder / "simulation.json"
     config.write_text(json.dumps(dict(auth_mode="local", recordings_root=str(settings.recordings_root),
-                                      nvr_devices=[device], ffprobe=settings.ffprobe)), encoding="utf-8")
+                                      nvr_devices=[device], ffprobe=settings.ffprobe, ffmpeg=settings.ffmpeg,
+                                      ffmpeg_threads=2, ffmpeg_filter_threads=1, videoseal_device="cpu")), encoding="utf-8")
     env = dict(VWT_CONFIG=str(config), VWT_DATA_DIR=str(settings.data_dir),
                VWT_NVR_SIM_USERNAME=USER, VWT_NVR_SIM_PASSWORD=PASSWORD)
     with patch.dict(os.environ, env):
+        if watermark:
+            os.environ["VWT_VIDEOSEAL_MODEL"] = str(settings.videoseal_model)
         for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN"):
             os.environ.pop(name, None)
         with TestClient(create_app()) as client:
@@ -211,13 +260,18 @@ def check_api(folder, origin, ca, settings, expected_id):
                 return "progress"
             if client.get("/api/v1/recordings").raise_for_status().json()["recordings"]:
                 return "unexpected_grant"
+            print(json.dumps({"status": "api_check_complete", "recording_id": expected_id,
+                              "export_granted": False}), flush=True)
+            if watermark:
+                return verify_export(client, load_settings(), user, expected_id)
     return None
 
 
-def self_test(folder, origin, ca, settings):
+def self_test(folder, origin, ca, settings, *, watermark=False):
     library = folder / "library"
     library.mkdir()
-    isolated = Settings(data_dir=folder / "data", recordings_root=library, ffprobe=settings.ffprobe)
+    isolated = Settings(data_dir=folder / "data", recordings_root=library, ffprobe=settings.ffprobe,
+                        ffmpeg=settings.ffmpeg, videoseal_model=settings.videoseal_model)
     args = (origin, USER, PASSWORD, ca, 10)
     query = api.Segment("101", api._time(START), api._time(END))
     for params, status in [(args, "read_complete"), ((*args, query), "search_complete")]:
@@ -233,22 +287,33 @@ def self_test(folder, origin, ca, settings):
             return 1
         recording_id = result["recording_id"]
     try:
-        error = check_api(folder, origin, ca, isolated, recording_id)
+        error = check_api(folder, origin, ca, isolated, recording_id, watermark=watermark)
     except httpx.HTTPStatusError as exc:
         error = f"{exc.request.url.path}_http_{exc.response.status_code}"
+    except WatermarkFailure as exc:
+        error = str(exc)
+    except (ImportError, RuntimeError) as exc:
+        if not watermark:
+            raise
+        print("请检查水印依赖和本地模型文件。", type(exc).__name__)
+        return 1
     if error:
         print(json.dumps({"status": "api_check_failed", "reason": error}))
         return 1
-    print(json.dumps({"status": "api_check_complete", "recording_id": recording_id, "export_granted": False}))
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--watermark", action="store_true", help="自检后用本地 VideoSeal 模型验证导出和溯源")
     parser.add_argument("--port", type=int, default=9443)
     args = parser.parse_args()
     settings = load_settings()
+    if args.watermark and not args.self_test:
+        parser.error("--watermark 需要配合 --self-test 使用")
+    if args.watermark and not (settings.videoseal_model and settings.videoseal_model.is_file()):
+        parser.error("请先配置本地 VWT_VIDEOSEAL_MODEL 模型文件")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
@@ -258,7 +323,7 @@ def main():
                             "-preset", "veryfast", "-crf", "15", str(sample)], check=True, timeout=30)
             with serve(folder, sample.read_bytes(), 0 if args.self_test else args.port) as (origin, ca):
                 if args.self_test:
-                    return self_test(folder, origin, ca, settings)
+                    return self_test(folder, origin, ca, settings, watermark=args.watermark)
                 print(f"模拟设备 {origin}  测试账号 demo  密码 demo  轨道 101  {START} ~ {END}")
                 print(f'python -m vwt_api.hikvision_isapi {origin} --ca "{ca}"')
                 print("按 Ctrl+C 停止。仅限合成样本，请勿输入真实设备凭证。", flush=True)

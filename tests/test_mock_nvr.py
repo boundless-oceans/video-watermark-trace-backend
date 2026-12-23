@@ -15,6 +15,24 @@ from vwt_api.config import Settings
 
 
 class MockNvrTests(unittest.TestCase):
+    def test_watermark_failure_is_not_reported_as_success(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            settings = Settings(data_dir=root / "untouched", videoseal_model=root / "fixture.jit")
+            with (sim.serve(root, b"fixture") as (origin, ca),
+                  patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+                  patch.object(sim, "verify_export", return_value="trace_mismatch") as verify,
+                  patch("sys.stdout", new_callable=io.StringIO) as output):
+                result = sim.self_test(root, origin, ca, settings, watermark=True)
+            self.assertEqual(result, 1)
+            isolated = verify.call_args.args[1]
+            self.assertEqual(isolated.data_dir, root / "data")
+            self.assertEqual(isolated.videoseal_model, settings.videoseal_model)
+            self.assertEqual(isolated.videoseal_device, "cpu")
+            self.assertFalse(settings.data_dir.exists())
+            self.assertIn("trace_mismatch", output.getvalue())
+            self.assertNotIn("watermark_verified", output.getvalue())
+
     def test_self_test_isolated_from_existing_configuration(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

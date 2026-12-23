@@ -246,6 +246,14 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 随后自检使用临时个人账号，通过 FastAPI TestClient 查询轨道、搜索时段、提交任务、调用 Worker 的导入处理函数并读取结果。末行 `api_check_complete` 应携带相同录像编号和 `export_granted: false`。设备地址末尾的斜杠不影响复用，旧版无斜杠登记也可识别。测试退出后清理临时证书、数据库和视频，不使用正式录像库，不启动浏览器或独立 Worker，不加载水印模型。
 
+如需继续验证授权导出和溯源，在已安装水印依赖、配置本地 `videoseal_model` 或 `VWT_VIDEOSEAL_MODEL` 的环境中运行：
+
+```powershell
+python -m scripts.mock_nvr --self-test --watermark
+```
+
+完整自检先确认入库未自动授权，再给临时导出账号授权，使用 CPU 和真实 VideoSeal 模型嵌入隐形水印。下载成品后换用临时调查账号上传成品、独立提取并查档。只有唯一提取编号与导出编号相同，且导出账号、原录像编号、机位均匹配时，末行才显示 `watermark_verified`。中途的 `api_check_complete` 仅表示导入检查通过。两次任务分别调用一次 Worker，`seconds` 含模型加载、任务执行和状态查询，不能直接当作常驻 Worker 的处理耗时。所有成品和登记仅在本轮临时目录中存在。
+
 联调时用 `python -m scripts.mock_nvr` 持续运行，默认仅监听 `127.0.0.1:9443`，端口被占用时加 `--port 9444`。另开终端执行启动时打印的设备读取命令。模拟账号和密码均为 `demo`。轨道号 `101`，片段从北京时间 2026-01-01 08:00:00 到 08:00:06。按 Ctrl+C 停止。每次启动生成新的临时 PEM，仅在本次模拟中使用。
 
 使用下文的轨道配置进行网页联调时，在独立测试配置中将 `origin` 和 `ca` 分别设为模拟服务打印的根地址和 PEM 路径，使用测试账号编号，给 API 和 Worker 设置对应模拟设备的环境变量。启动模拟服务后再启动 API 和 Worker。模拟器只提供固定样本的设备信息、通道、查询和下载，不能证明现场型号兼容。

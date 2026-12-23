@@ -73,6 +73,8 @@ python -m vwt_api.hikvision_isapi $nvr @tlsArgs --track $track --start $start --
 | --- | --- |
 | `search_complete` 且有片段 | 记录片段数量和时段是否相符。 |
 | `items: []` | 先核对时区、录像轨道号及该时段是否确有录像。 |
+| `missing_time_zone` | 设备返回的片段时间未标明时区。暂停导入，核对固件返回的是 UTC 还是本地时间。向导的 T 换算仅处理时钟偏差。 |
+| `search_id_mismatch` | 返回的查询编号与请求不符，停止使用该页结果。编号允许大小写变化或外层一对花括号。 |
 | `channels_unavailable` | 保留型号、固件和 `reason`，请管理员核对通道读取权限。 |
 | `http_401`、`http_403` | 停止尝试，记录 `stage`，由管理员确认认证方式和权限。 |
 | `connect_failed`、`timeout` | 请管理员核对测试网络与指定端口的可达性。 |

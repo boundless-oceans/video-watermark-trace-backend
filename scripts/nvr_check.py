@@ -21,6 +21,7 @@ HINTS = {
     "connect_failed": "请管理员确认测试网络可达该设备的 HTTPS 端口。",
     "timeout": "请求超时，请管理员核对设备负载和网络连接。",
     "unexpected_response": "返回内容与预期不符，请核对设备接口和固件。",
+    "missing_time_zone": "录像机返回的片段时间缺少时区，请核对固件的时间格式。手机时间换算无法补全时区。",
     "cancelled": "已取消。",
 }
 

@@ -111,10 +111,14 @@ def inspect_device(client, *, on_channels=None):
     return {**result, "status": "read_complete", "input_ids": sorted(ids)}
 
 
+class MissingTimeZone(ValueError):
+    pass
+
+
 def _time(value):
     parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     if parsed.utcoffset() is None:
-        raise ValueError("Missing time zone")
+        raise MissingTimeZone("Missing time zone")
     return parsed.astimezone(timezone.utc)
 
 
@@ -136,7 +140,8 @@ def _search_body(query, search_id, offset):
 
 
 def _page(root, search_id, track):
-    if _field(root, "searchID").lower() != search_id:
+    # Older RaCM examples wrap the UUID in one pair of braces.
+    if _field(root, "searchID").lower() not in (search_id, "{" + search_id + "}"):
         raise ProbeError("search_id_mismatch")
     status = _field(root, "responseStatusStrg").upper()
     count = _field(root, "numOfMatches")
@@ -157,6 +162,8 @@ def _page(root, search_id, track):
         try:
             segments.append(Segment(track, _time(_field(spans[0], "startTime")),
                                     _time(_field(spans[0], "endTime"))))
+        except MissingTimeZone:
+            raise ProbeError("missing_time_zone") from None
         except (ValueError, OverflowError):
             raise ProbeError("invalid_time_span") from None
     return segments, status == "MORE"

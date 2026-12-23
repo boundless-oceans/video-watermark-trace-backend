@@ -20,7 +20,7 @@ B = match("2026-01-01T08:01:00+08:00", "2026-01-01T08:02:00+08:00")
 
 
 class SearchTests(unittest.TestCase):
-    def search(self, pages):
+    def search(self, pages, *, id_format="{}"):
         self.requests = []
 
         def respond(request):
@@ -37,7 +37,7 @@ class SearchTests(unittest.TestCase):
                 return httpx.Response(page)
             status, items = page
             return httpx.Response(200, text=(
-                f'<CMSearchResult xmlns="urn:test"><searchID>{sid.upper()}</searchID>'
+                f'<CMSearchResult xmlns="urn:test"><searchID>{id_format.format(sid.upper())}</searchID>'
                 f'<responseStatus>true</responseStatus><responseStatusStrg>{status}</responseStatusStrg>'
                 f'<numOfMatches>{len(items)}</numOfMatches><matchList>{"".join(items)}</matchList>'
                 '</CMSearchResult>'))
@@ -54,6 +54,17 @@ class SearchTests(unittest.TestCase):
             {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:00Z"},
             {"start": "2026-01-01T00:01:00Z", "end": "2026-01-01T00:02:00Z"},
         ]})
+
+    def test_braced_response_id_still_requires_exact_request_id(self):
+        result = self.search([("MORE", [A]), ("OK", [B])], id_format="{{{}}}")
+        self.assertEqual(len(result["items"]), 2)
+        for pattern in ("{{{}", "{}}}", "{{{{{}}}}}", "{{00000000-0000-0000-0000-000000000000}}"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(api.ProbeError, "search_id_mismatch"):
+                self.search([("OK", [A])], id_format=pattern)
+
+    def test_missing_response_timezone_rejects_whole_page(self):
+        with self.assertRaisesRegex(api.ProbeError, "missing_time_zone"):
+            self.search([("OK", [B, A.replace("Z", "", 1)])])
 
     def test_no_matches_and_rejected_request(self):
         self.assertEqual(self.search([("NO MATCHES", [])])["items"], [])

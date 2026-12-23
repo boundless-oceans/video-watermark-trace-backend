@@ -1,0 +1,13 @@
+found=2
+items[0].Channel=0
+items[0].Type=dav
+items[0].VideoStream=Main
+items[0].StartTime=2026-1-1 07:59:59
+items[0].EndTime=2026-1-1 08:00:05
+items[0].FilePath=/synthetic/first.dav
+items[1].Channel=0
+items[1].Type=dav
+items[1].VideoStream=Main
+items[1].StartTime=2026-1-1 08:00:05
+items[1].EndTime=2026-1-1 08:00:10
+items[1].FilePath=/synthetic/second.dav

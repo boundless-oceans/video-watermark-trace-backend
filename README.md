@@ -404,6 +404,18 @@ python -m vwt_api.hikvision_probe --sdk-dir 'D:\Hikvision\SDK\lib'
 - `load_failed` 时按 `winerror` 核对 Python 位数、依赖库与运行环境。缺少接口时按 `symbol` 或 `missing` 核对 SDK 版本。
 - `init_failed` 或 `cleanup_failed` 时核对厂商错误码 `sdk_error`。子进程超出 `probe_timeout_seconds` 时返回 `timeout`，异常退出时返回 `probe_failed`。
 
+## 离线核对大华录像索引
+
+下面的命令仅解析合成的主码流 DAV 索引页，不登录设备、不打开录像、不写数据库。生产配置仍仅支持海康 ISAPI。
+
+```powershell
+python -m scripts.dahua_replay tests/fixtures/dahua-synthetic.txt tests/fixtures/dahua-end.txt --track 1 --device-offset=+08:00 --start 2026-01-01T00:00:00Z --end 2026-01-01T00:00:08Z
+```
+
+预期返回 `source=dahua_offline` 和两个完整片段，UTC 起点分别为前一天 23:59:59 和当天 00:00:05。参考[大华 HTTP API 公开副本表 4-181](https://www.scribd.com/document/1054256174/Dahua-Http-API)，该格式中查询通道 1 对应响应 Channel 0。请按实际固件核对。设备偏移指录像时间的固定时区，无法修正设备走时误差或跨夏令时变化。
+
+使用授权样本时，每页单独保存在被忽略的 `test-media/` 下，按顺序传入，最后一页需包含 `found=0`。每页最多 100 条、1 MiB，每次最多 25 页（含结束页）、1000 个不重复时段。缺页尾、重复整页或通道不符时不输出部分结果。文件路径和事件明细不进入结果。
+
 ## 用本地样本模拟 NVR
 
 在后端主机执行，使用独立测试配置，先设置彼此分离的 `data_dir` 和 `recordings_root`，并创建后者。另在独立的 `test-media/mock-nvr` 目录放入已获授权的 6 秒 MP4 样本 `sample.mp4` 和 UTF-8 文件 `catalog.json`。该原型只读取本地文件，不连接录像机。

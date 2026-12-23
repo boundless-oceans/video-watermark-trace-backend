@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import secrets
 import ssl
 import subprocess
@@ -14,9 +15,11 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import parse_http_list, parse_keqv_list
 from xml.etree import ElementTree as ET
 
+import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -118,6 +121,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         try:
+            if self.command == "POST":
+                # Consume the first Digest request before closing the HTTP/1.0 connection.
+                # Otherwise Windows may reset the socket while the client sends its XML.
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 16384:
+                    return self.reply(400)
+                payload = self.rfile.read(size)
             if not digest_matches(self.headers.get("Authorization", ""), self.server.nonce, self.command, self.path):
                 return self.reply(401)
             if self.command == "GET":
@@ -126,10 +136,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == api.CHANNELS:
                     return self.reply(200, b"<InputProxyChannelList><InputProxyChannel><id>1</id></InputProxyChannel></InputProxyChannelList>")
             else:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 16384:
-                    return self.reply(400)
-                text = self.rfile.read(size).decode("utf-8")
+                text = payload.decode("utf-8")
                 if "<!DOCTYPE" in text:
                     return self.reply(400)
                 body = ET.fromstring(text)
@@ -160,6 +167,53 @@ def serve(folder, clip, port=0):
             thread.join()
 
 
+def check_api(folder, origin, ca, settings, expected_id):
+    """Run the HTTP routes and the worker's import handler against a private database."""
+    from fastapi.testclient import TestClient
+    from vwt_api import accounts, nvr_jobs
+    from vwt_api.app import create_app
+
+    user = accounts.create_account(settings.data_dir, "simulation", ("exporter",), actor="self-test").account_id
+    token = accounts.issue_token(settings.data_dir, user, ttl_hours=1, actor="self-test")
+    track = dict(track="101", camera_id="SIM-01", search_accounts=[user], import_accounts=[user])
+    device = dict(device_id="SIM", origin=origin, ca=str(ca), tracks=[track])
+    config = folder / "simulation.json"
+    config.write_text(json.dumps(dict(auth_mode="local", recordings_root=str(settings.recordings_root),
+                                      nvr_devices=[device], ffprobe=settings.ffprobe)), encoding="utf-8")
+    env = dict(VWT_CONFIG=str(config), VWT_DATA_DIR=str(settings.data_dir),
+               VWT_NVR_SIM_USERNAME=USER, VWT_NVR_SIM_PASSWORD=PASSWORD)
+    with patch.dict(os.environ, env):
+        for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN"):
+            os.environ.pop(name, None)
+        with TestClient(create_app()) as client:
+            client.headers["Authorization"] = "Bearer " + token.token
+            base = "/api/v1/nvr"
+            tracks = client.get(base + "/tracks").raise_for_status().json()["tracks"]
+            if tracks != [dict(device_id="SIM", track="101", camera_id="SIM-01", can_import=True)]:
+                return "tracks"
+            query = dict(device_id="SIM", track="101", start="2026-01-01T08:00:01+08:00", end=END)
+            items = client.post(base + "/search", json=query).raise_for_status().json()["items"]
+            if items != [dict(start=START, end=END)]:
+                return "search"
+            path = base + "/imports"
+            job = client.post(path, json=query | items[0]).raise_for_status().json()["job_id"]
+            status = path + "/" + job
+            if client.get(status).raise_for_status().json()["status"] != "queued":
+                return "queue"
+            if not nvr_jobs.process_next(load_settings()):
+                return "worker"
+            state = client.get(status).raise_for_status().json()
+            if state["status"] != "succeeded":
+                return state["error_code"] or "import"
+            if state["recording_id"] != expected_id or state["reused"] is not True:
+                return "deduplication"
+            if not state["total_bytes"] or state["received_bytes"] != state["total_bytes"]:
+                return "progress"
+            if client.get("/api/v1/recordings").raise_for_status().json()["recordings"]:
+                return "unexpected_grant"
+    return None
+
+
 def self_test(folder, origin, ca, settings):
     library = folder / "library"
     library.mkdir()
@@ -171,11 +225,21 @@ def self_test(folder, origin, ca, settings):
         print(json.dumps(result))
         if result["status"] != status or (status == "search_complete" and not result["items"]):
             return 1
+    recording_id = None
     for repeat in (False, True):
         result = api.run(*args, query, import_settings=isolated, camera="SIM-01")
         print(json.dumps(result))
-        if result.get("reused") is not repeat:
+        if result.get("reused") is not repeat or (repeat and result["recording_id"] != recording_id):
             return 1
+        recording_id = result["recording_id"]
+    try:
+        error = check_api(folder, origin, ca, isolated, recording_id)
+    except httpx.HTTPStatusError as exc:
+        error = f"{exc.request.url.path}_http_{exc.response.status_code}"
+    if error:
+        print(json.dumps({"status": "api_check_failed", "reason": error}))
+        return 1
+    print(json.dumps({"status": "api_check_complete", "recording_id": recording_id, "export_granted": False}))
     return 0
 
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from vwt_api import accounts, nvr, recordings
+from vwt_api.storage import open_database
 
 
 class NvrTests(unittest.TestCase):
@@ -44,6 +46,18 @@ class NvrTests(unittest.TestCase):
             results = list(pool.map(lambda _: ingest(), range(2)))
         self.assertEqual(results[0][0], results[1][0])
         self.assertCountEqual([reused for _, reused in results], [True, False])
+        self.assertEqual(len(list(self.root.iterdir())), 1)
+
+    def test_legacy_slashless_device_key_reuses_original(self):
+        entry = nvr.import_segment(self.device, self.query, self.data, self.root, origin="https://a")
+        fields = ["https://a", self.query.channel, entry.camera_id, entry.starts_at.isoformat(),
+                  entry.ends_at.isoformat(), hashlib.sha256(b"fixture").hexdigest()]
+        legacy = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+        with open_database(self.data) as db, db:
+            db.execute("UPDATE nvr_imports SET import_key=? WHERE recording_id=?", (legacy, entry.recording_id))
+        with self.assertRaises(recordings.AlreadyImported) as duplicate:
+            nvr.import_segment(self.device, self.query, self.data, self.root, origin="https://a/")
+        self.assertEqual(duplicate.exception.recording, entry)
         self.assertEqual(len(list(self.root.iterdir())), 1)
 
     def test_source_time_camera_and_content_are_independent(self):

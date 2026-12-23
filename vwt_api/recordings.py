@@ -194,8 +194,12 @@ def register_recording(data_dir: Path, root: Path, relative_path: str, camera_id
         with _checked_source(data_dir, root, relative_path) as (stream, version):
             if nvr_source is not None:
                 digest = _content_digest(stream)
-                fields = [*nvr_source, camera, start.isoformat(), end.isoformat(), digest]
-                key = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+                # Older CLI imports could omit the trailing slash on the same HTTPS origin.
+                origin, channel = nvr_source
+                base = origin.rstrip("/")
+                fields = [channel, camera, start.isoformat(), end.isoformat(), digest]
+                key, legacy = (hashlib.sha256(json.dumps([url, *fields]).encode()).hexdigest()
+                               for url in (base + "/", base))
     except (OSError, RuntimeError):
         raise ValueError("Recording source is unavailable.") from None
     recording_id = uuid4().hex
@@ -206,8 +210,9 @@ def register_recording(data_dir: Path, root: Path, relative_path: str, camera_id
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("""
                 SELECT r.* FROM nvr_imports AS i JOIN recordings AS r USING (recording_id)
-                WHERE i.import_key = ?
-            """, (key,)).fetchone()
+                WHERE i.import_key IN (?, ?)
+                ORDER BY (i.import_key = ?) DESC LIMIT 1
+            """, (key, legacy, key)).fetchone()
         if existing is None:
             db.execute("INSERT INTO recordings VALUES (?, ?, ?, ?, ?, ?)",
                        (recording_id, camera, start.isoformat(timespec="microseconds"),

@@ -242,7 +242,9 @@ $vwtAccount = (& $vwtPython -m vwt_api.account_cli create --name '演示导出�
 
 ### 本机模拟与现场准备
 
-在后端仓库使用已安装 `requirements-dev.txt`、FFmpeg 和 FFprobe 的环境。运行 `python -m scripts.mock_nvr --self-test` 会生成 6 秒无声合成视频，在回环地址的临时端口启动 HTTPS 服务，执行设备读取、查询、下载入库和重复导入。最后两条 `import_complete` 应返回相同编号，`reused` 依次为 false、true。退出后清理临时证书、数据库和视频，不使用正式录像库。该测试不加载水印模型。
+在后端仓库使用已安装 `requirements-dev.txt`、FFmpeg 和 FFprobe 的环境。运行 `python -m scripts.mock_nvr --self-test` 会生成 6 秒无声合成视频，在回环地址的临时端口启动 HTTPS 服务，执行设备读取、查询、下载入库和重复导入。两条 `import_complete` 应返回相同编号，`reused` 依次为 false、true。
+
+随后自检使用临时个人账号，通过 FastAPI TestClient 查询轨道、搜索时段、提交任务、调用 Worker 的导入处理函数并读取结果。末行 `api_check_complete` 应携带相同录像编号和 `export_granted: false`。设备地址末尾的斜杠不影响复用，旧版无斜杠登记也可识别。测试退出后清理临时证书、数据库和视频，不使用正式录像库，不启动浏览器或独立 Worker，不加载水印模型。
 
 联调时用 `python -m scripts.mock_nvr` 持续运行，默认仅监听 `127.0.0.1:9443`，端口被占用时加 `--port 9444`。另开终端执行启动时打印的设备读取命令。模拟账号和密码均为 `demo`。轨道号 `101`，片段从北京时间 2026-01-01 08:00:00 到 08:00:06。按 Ctrl+C 停止。每次启动生成新的临时 PEM，仅在本次模拟中使用。
 

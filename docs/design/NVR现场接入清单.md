@@ -11,7 +11,7 @@ conda activate vwt
 python -m scripts.mock_nvr --self-test
 ```
 
-正常输出依次为 `read_complete`、`search_complete`、两次 `import_complete`。最后两次录像编号相同。模拟账号和临时证书只在本机使用。
+正常输出依次为 `read_complete`、`search_complete`、两次 `import_complete` 和 `api_check_complete`。最后三次录像编号相同。`export_granted: false` 表示测试账号入库后仍需单独授权，符合预期。模拟账号和临时证书只在本机使用。
 
 ## 现场只能查看菜单
 

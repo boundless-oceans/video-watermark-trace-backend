@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import unittest
 from pathlib import Path
@@ -13,6 +15,25 @@ from vwt_api.config import Settings
 
 
 class MockNvrTests(unittest.TestCase):
+    def test_self_test_isolated_from_existing_configuration(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_data = root / "must-not-touch"
+            env = {"VWT_DATA_DIR": str(real_data), "VWT_DEV_EXPORT_TOKEN": "sentinel",
+                   "VWT_NVR_SIM_PASSWORD": "sentinel"}
+            with (sim.serve(root, b"fixture") as (origin, ca), patch.dict(os.environ, env),
+                  patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
+                  patch("sys.stdout", new_callable=io.StringIO) as output):
+                result = sim.self_test(root, origin, ca, Settings(data_dir=real_data))
+                self.assertEqual(result, 0, output.getvalue())
+                self.assertFalse(real_data.exists())
+                self.assertEqual({k: os.environ[k] for k in env}, env)
+                results = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual(results[-1]["status"], "api_check_complete")
+                self.assertFalse(results[-1]["export_granted"])
+                self.assertEqual(len({row["recording_id"] for row in results[-3:]}), 1)
+                self.assertEqual(len(list((root / "library").iterdir())), 1)
+
     def test_loopback_search_and_import(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, clear=False):
             root = Path(tmp).resolve()

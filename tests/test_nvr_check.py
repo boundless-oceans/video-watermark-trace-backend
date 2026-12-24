@@ -53,6 +53,27 @@ class FieldCheckTests(unittest.TestCase):
                 row = {"status": status, "addresses": addresses}
                 self.assertIn(expected, nvr_network.diagnose(row, target))
 
+    def test_wifi_lease_and_gateway_do_not_imply_connectivity(self):
+        row = dict(name="WLAN", wifi=True, leased=True, gateway=True,
+                   status="Up", speed=866000000, addresses=["192.0.2.3/24"])
+        with patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=[row]):
+            code, text = self.invoke(["3", "1", "192.0.2.50"])
+            self.assertEqual(code, 0)
+            for part in ("Wi-Fi", "DHCP 来源的 IPv4 地址 有", "IPv4 默认网关 有", "尚未验证"):
+                self.assertIn(part, text)
+            self.assertNotIn("192.0.2.", text)
+            row.update(status="Down", addresses=[])
+            self.assertIn("无线链路未就绪", self.invoke(["3", "1"])[1])
+
+    def test_overlapping_networks_and_invalid_target(self):
+        rows = [dict(name=name, status="Up", speed=100000000, addresses=[address])
+                for name, address in (("wired", "192.0.2.4/24"), ("other", "192.0.2.55/25"))]
+        with patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=rows):
+            self.assertIn("多张网卡", self.invoke(["3", "1", "192.0.2.50"])[1])
+            self.assertIn("尚未验证", self.invoke(["3", "1", "192.0.2.160"])[1])
+            for invalid in ("127.0.0.1", "0.0.0.0", "https://example.test", "224.0.0.5"):
+                self.assertEqual(self.invoke(["3", "1", invalid])[0], 1)
+
     @patch("scripts.nvr_check.api.run")
     def test_network_only_checks_selected_adapter_without_login(self, run):
         rows = [

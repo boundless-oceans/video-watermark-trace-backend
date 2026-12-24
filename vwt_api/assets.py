@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import subprocess
 from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, nullcontext
@@ -92,7 +93,8 @@ async def parse_upload(request: Request) -> FormData:
         raise invalid_request() from error
 
 
-def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: bool = False) -> tuple[str, str]:
+def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: bool = False,
+                expected_seconds: float | None = None) -> tuple[str, str]:
     formats_allowed = "mov,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg,mp3,wav,flac"
     if allow_dhav:
         formats_allowed += ",dhav"
@@ -101,7 +103,7 @@ def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: b
             [ffprobe, "-v", "error", "-protocol_whitelist", "file",
              "-format_whitelist", formats_allowed,
              "-select_streams", "V", "-show_entries",
-             "stream=codec_name:format=format_name:format_tags=major_brand",
+             "stream=codec_name,duration:format=format_name,duration:format_tags=major_brand",
              "-of", "json", "-i", str(path)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_seconds,
         )
@@ -137,6 +139,16 @@ def probe_video(path: Path, ffprobe: str, timeout_seconds: int, *, allow_dhav: b
         container = formats[0]
     if container is None or codec not in {"h264", "hevc"}:
         raise ApiError(415, "unsupported_media", "请选择 MP4、MOV 或 MKV 容器的 H.264 或 H.265 视频。")
+    if expected_seconds is not None and container == "mp4":
+        # Check the final MP4, including remuxed PS. Container duration can hide a short video track.
+        tolerance = min(1.0, expected_seconds * 0.05)
+        for info in (media_format, *streams):
+            try:
+                seconds = float(info["duration"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ApiError(422, "media_probe_failed", "无法确认录像时长。") from exc
+            if not math.isfinite(seconds) or abs(seconds - expected_seconds) > tolerance + 1e-6:
+                raise ApiError(422, "media_probe_failed", "录像时长与申请时段不符。")
     return container, codec
 
 
@@ -189,16 +201,18 @@ def prepare_media(
 
 
 def prepare_staged_media(staged: Path, settings: Settings, recording: Recording | None = None,
-                         source_sha256: str | None = None) -> PreparedMedia:
+                         source_sha256: str | None = None, *, expected_seconds: float | None = None) -> PreparedMedia:
     """Probe a complete, size-checked file in its private staging directory."""
     container, codec = probe_video(
         staged, settings.ffprobe, settings.probe_timeout_seconds, allow_dhav=recording is not None,
+        expected_seconds=expected_seconds,
     )
     if container in {"mpeg", "dhav"}:
         normalized = staged.parent / "normalized.mp4"
         remux_recording(staged, normalized, settings, input_format=container)
         normalized_container, normalized_codec = probe_video(
             normalized, settings.ffprobe, settings.probe_timeout_seconds,
+            expected_seconds=expected_seconds,
         )
         if (normalized_container, normalized_codec) != ("mp4", codec):
             raise ApiError(422, "media_probe_failed", "转封装结果无法作为保留原视频编码的 MP4 使用。")

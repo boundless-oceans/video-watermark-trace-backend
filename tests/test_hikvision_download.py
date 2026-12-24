@@ -287,6 +287,39 @@ class DownloadTests(unittest.TestCase):
                 self.ingest(status=code)
         self.assert_empty()
 
+    @staticmethod
+    def probe_result(video, container, fmt="mov,mp4"):
+        stream = {"codec_name": "h264"}
+        if video is not None:
+            stream["duration"] = video
+        return Mock(returncode=0, stdout=json.dumps({
+            "streams": [stream],
+            "format": {"format_name": fmt, "duration": container, "tags": {"major_brand": "isom"}},
+        }))
+
+    def test_wrong_or_unknown_duration_discards_download(self):
+        for video, container in (("4200", "4200"), ("3", "6"), ("6", "8"), (None, "6"),
+                                 ("NaN", "6"), ("6", "N/A"), ("6.301", "6.301")):
+            with (self.subTest(video=video, container=container),
+                  patch("vwt_api.assets.subprocess.run", return_value=self.probe_result(video, container)),
+                  self.assertRaises(ApiError) as error):
+                self.ingest()
+            self.assertEqual(error.exception.code, "media_probe_failed")
+            self.assert_empty()
+
+    def test_duration_tolerance_uses_existing_probe(self):
+        with patch("vwt_api.assets.subprocess.run", return_value=self.probe_result("5.7", "6.3")) as probe:
+            self.ingest()
+        probe.assert_called_once()
+
+    def test_remux_checks_final_duration(self):
+        with (patch("vwt_api.assets.subprocess.run", side_effect=[
+                  self.probe_result(None, None, "mpeg"), self.probe_result("4200", "4200")]),
+              patch("vwt_api.assets.remux_recording") as remux, self.assertRaises(ApiError)):
+            self.ingest()
+        remux.assert_called_once()
+        self.assert_empty()
+
     def test_invalid_media_never_registered(self):
         with patch("vwt_api.assets.probe_video", side_effect=ApiError(422, "media_probe_failed", "invalid")):
             with self.assertRaises(ApiError):

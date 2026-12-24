@@ -305,7 +305,8 @@ class IsapiRecorder:
             if self.progress:
                 self.progress(received, received, monotonic() - started)
             self.stage = "media"
-            media = prepare_staged_media(raw, self.settings)
+            media = prepare_staged_media(raw, self.settings,
+                                         expected_seconds=(segment.end - segment.start).total_seconds())
             if media.container != "mp4":
                 raise ProbeError("unsupported_container")
             if media.size > MAX_FILE_BYTES:

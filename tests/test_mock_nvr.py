@@ -15,6 +15,27 @@ from vwt_api.config import Settings
 
 
 class MockNvrTests(unittest.TestCase):
+    def test_trace_requires_both_recording_boundaries(self):
+        source = dict(starts_at="2026-01-01T08:00:00+08:00", ends_at=sim.END)
+        self.assertTrue(sim.matches_window(source, sim.START, sim.END))
+        for change in (dict(starts_at=sim.END), dict(ends_at=sim.START),
+                       dict(ends_at=None), dict(starts_at="2026-01-01T08:00:00")):
+            with self.subTest(change=change):
+                self.assertFalse(sim.matches_window(source | change, sim.START, sim.END))
+
+    def test_missing_torch_stops_before_generating_video(self):
+        settings = Settings(videoseal_model=Path(__file__).resolve())
+        with (patch("sys.argv", ["mock_nvr", "--self-test", "--watermark", "--visible"]),
+              patch.object(sim, "load_settings", return_value=settings),
+              patch.object(sim.subprocess, "run") as run,
+              patch("sys.stderr", new_callable=io.StringIO) as output,
+              patch.dict("sys.modules", {"torch": None}),
+              self.assertRaises(SystemExit) as error):
+            sim.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("PyTorch", output.getvalue())
+        run.assert_not_called()
+
     def test_watermark_failure_is_not_reported_as_success(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -23,7 +44,8 @@ class MockNvrTests(unittest.TestCase):
                   patch("vwt_api.assets.probe_video", return_value=("mp4", "h264")),
                   patch.object(sim, "verify_export", return_value="trace_mismatch") as verify,
                   patch("sys.stdout", new_callable=io.StringIO) as output):
-                result = sim.self_test(root, origin, ca, settings, watermark=True)
+                result = sim.self_test(root, origin, ca, settings, watermark=True, visible=True)
+            self.assertTrue(verify.call_args.kwargs["visible"])
             self.assertEqual(result, 1)
             isolated = verify.call_args.args[1]
             self.assertEqual(isolated.data_dir, root / "data")

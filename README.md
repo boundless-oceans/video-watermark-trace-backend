@@ -254,6 +254,8 @@ python -m scripts.mock_nvr --self-test --watermark
 python -m scripts.mock_nvr --self-test --watermark --visible
 ```
 
+在已配置本地模型、PyTorch 和 Tk 的 Windows 环境中，可运行 `python -m scripts.nvr_demo` 打开中文演示窗口。点击“开始演示”，核验通过后点击“播放成品”。窗口只连接本机模拟设备，使用水印自检的 `--demo-dir` 选项将合成 MP4 单独保留在 `test-media/nvr-demo/`。每次成功会新增一个文件，临时账号和查档库随自检退出清理。
+
 完整自检先确认入库未自动授权，再给临时导出账号授权，使用 CPU 和真实 VideoSeal 模型嵌入隐形水印。下载成品后换用临时调查账号上传成品、独立提取并查档。只有唯一提取编号与导出编号相同，且导出账号、原录像编号、机位和录像起止时间均匹配时，末行才显示 `watermark_verified`。时间按 UTC 比较，`visible_requested` 记录显性水印开关，文字显示效果仍需人工检查。中途的 `api_check_complete` 仅表示导入检查通过。两次任务分别调用一次 Worker，`seconds` 含模型加载、任务执行和状态查询，不能直接当作常驻 Worker 的处理耗时。所有成品和登记仅在本轮临时目录中存在。
 
 联调时用 `python -m scripts.mock_nvr` 持续运行，默认仅监听 `127.0.0.1:9443`，端口被占用时加 `--port 9444`。另开终端执行启动时打印的设备读取命令。模拟账号和密码均为 `demo`。轨道号 `101`，片段从北京时间 2026-01-01 08:00:00 到 08:00:06。按 Ctrl+C 停止。每次启动生成新的临时 PEM，仅在本次模拟中使用。

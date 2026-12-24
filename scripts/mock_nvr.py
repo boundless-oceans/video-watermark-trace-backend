@@ -191,7 +191,7 @@ def matches_window(source, start, end):
         return False
 
 
-def verify_export(client, settings, user, recording_id, *, visible=False):
+def verify_export(client, settings, user, recording_id, *, visible=False, demo_dir=None):
     """Grant only the temporary export account, then investigate the downloaded bytes."""
     from vwt_api import accounts, recordings
     from vwt_api.worker import run_worker
@@ -233,6 +233,12 @@ def verify_export(client, settings, user, recording_id, *, visible=False):
         return "source_mismatch"
     if not matches_window(source, START, END):
         return "recording_time_mismatch"
+    if demo_dir is not None:
+        try:
+            with (demo_dir / f"demo-{trace_id}.mp4").open("xb") as output:
+                output.write(video)
+        except OSError:
+            return "demo_save_failed"
     print(json.dumps({"status": "watermark_verified", "trace_id": trace_id, "recording_id": recording_id,
                       "visible_requested": visible, "start": START, "end": END}))
     return None
@@ -242,7 +248,7 @@ class WatermarkFailure(Exception):
     pass
 
 
-def check_api(folder, origin, ca, settings, expected_id, *, watermark=False, visible=False):
+def check_api(folder, origin, ca, settings, expected_id, *, watermark=False, visible=False, demo_dir=None):
     """Run the HTTP routes and the worker's import handler against a private database."""
     from fastapi.testclient import TestClient
     from vwt_api import accounts, nvr_jobs
@@ -292,11 +298,11 @@ def check_api(folder, origin, ca, settings, expected_id, *, watermark=False, vis
             print(json.dumps({"status": "api_check_complete", "recording_id": expected_id,
                               "export_granted": False}), flush=True)
             if watermark:
-                return verify_export(client, load_settings(), user, expected_id, visible=visible)
+                return verify_export(client, load_settings(), user, expected_id, visible=visible, demo_dir=demo_dir)
     return None
 
 
-def self_test(folder, origin, ca, settings, *, watermark=False, visible=False):
+def self_test(folder, origin, ca, settings, *, watermark=False, visible=False, demo_dir=None):
     library = folder / "library"
     library.mkdir()
     isolated = Settings(data_dir=folder / "data", recordings_root=library, ffprobe=settings.ffprobe,
@@ -316,7 +322,8 @@ def self_test(folder, origin, ca, settings, *, watermark=False, visible=False):
             return 1
         recording_id = result["recording_id"]
     try:
-        error = check_api(folder, origin, ca, isolated, recording_id, watermark=watermark, visible=visible)
+        error = check_api(folder, origin, ca, isolated, recording_id, watermark=watermark,
+                          visible=visible, demo_dir=demo_dir)
     except httpx.HTTPStatusError as exc:
         error = f"{exc.request.url.path}_http_{exc.response.status_code}"
     except WatermarkFailure as exc:
@@ -338,8 +345,11 @@ def main():
     parser.add_argument("--chunked", action="store_true", help="模拟未提供总长度的分块录像下载")
     parser.add_argument("--watermark", action="store_true", help="自检后用本地 VideoSeal 模型验证导出和溯源")
     parser.add_argument("--visible", action="store_true", help="在水印自检的导出任务中同时开启显性水印")
+    parser.add_argument("--demo-dir", type=Path, help="将通过溯源验证的合成成品保留到已有目录")
     parser.add_argument("--port", type=int, default=9443)
     args = parser.parse_args()
+    if args.demo_dir is not None and (not args.watermark or not args.demo_dir.is_dir()):
+        parser.error("--demo-dir 需要水印自检和已存在的输出目录")
     settings = load_settings()
     if args.visible and not args.watermark:
         parser.error("--visible 需要配合 --self-test --watermark 使用")
@@ -362,7 +372,8 @@ def main():
             with serve(folder, sample.read_bytes(), 0 if args.self_test else args.port,
                        chunked=args.chunked) as (origin, ca):
                 if args.self_test:
-                    return self_test(folder, origin, ca, settings, watermark=args.watermark, visible=args.visible)
+                    return self_test(folder, origin, ca, settings, watermark=args.watermark,
+                                     visible=args.visible, demo_dir=args.demo_dir)
                 print(f"模拟设备 {origin}  测试账号 demo  密码 demo  轨道 101  {START} ~ {END}")
                 print(f'python -m vwt_api.hikvision_isapi {origin} --ca "{ca}"')
                 print("按 Ctrl+C 停止。仅限合成样本，请勿输入真实设备凭证。", flush=True)

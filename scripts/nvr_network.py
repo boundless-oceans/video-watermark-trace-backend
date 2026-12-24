@@ -68,6 +68,14 @@ def check():
     if sys.platform != "win32":
         print("本机网络检查仅支持 Windows。")
         return 1
+    while True:
+        result = _check_once()
+        if result is not None:
+            return result
+
+
+def _check_once() -> int | None:
+    """None asks for a fresh list. Never reuse an index after a network change."""
     try:
         rows = adapters()
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -80,7 +88,9 @@ def check():
         speed = f" {row['speed'] / 1_000_000:g} Mbps" if row["status"] == "Up" and row["speed"] > 0 else ""
         kind = "Wi-Fi" if row.get("wifi") else "以太网"
         print(f"{index}  {row['name']}  [{kind}]  {row['status']}{speed}")
-    choice = input("选择接入实验室网络的网卡序号，避开虚拟网卡，回车退出：").strip()
+    choice = input("选择实际接入的网卡序号，避开虚拟网卡。R 刷新，回车退出：").strip()
+    if choice.upper() == "R":
+        return None
     if not choice:
         return 0
     if choice not in {str(i) for i in range(1, len(rows) + 1)}:
@@ -99,4 +109,6 @@ def check():
     except ValueError:
         print("请核对 IPv4 地址和子网掩码。")
         return 1
+    if input("输入 R 重新读取网络状态，直接回车退出：").strip().upper() == "R":
+        return None
     return 0

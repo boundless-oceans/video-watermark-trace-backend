@@ -57,20 +57,20 @@ class FieldCheckTests(unittest.TestCase):
         row = dict(name="WLAN", wifi=True, leased=True, gateway=True,
                    status="Up", speed=866000000, addresses=["192.0.2.3/24"])
         with patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=[row]):
-            code, text = self.invoke(["3", "1", "192.0.2.50"])
+            code, text = self.invoke(["3", "1", "192.0.2.50", ""])
             self.assertEqual(code, 0)
             for part in ("Wi-Fi", "DHCP 来源的 IPv4 地址 有", "IPv4 默认网关 有", "尚未验证"):
                 self.assertIn(part, text)
             self.assertNotIn("192.0.2.", text)
             row.update(status="Down", addresses=[])
-            self.assertIn("无线链路未就绪", self.invoke(["3", "1"])[1])
+            self.assertIn("无线链路未就绪", self.invoke(["3", "1", ""])[1])
 
     def test_overlapping_networks_and_invalid_target(self):
         rows = [dict(name=name, status="Up", speed=100000000, addresses=[address])
                 for name, address in (("wired", "192.0.2.4/24"), ("other", "192.0.2.55/25"))]
         with patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=rows):
-            self.assertIn("多张网卡", self.invoke(["3", "1", "192.0.2.50"])[1])
-            self.assertIn("尚未验证", self.invoke(["3", "1", "192.0.2.160"])[1])
+            self.assertIn("多张网卡", self.invoke(["3", "1", "192.0.2.50", ""])[1])
+            self.assertIn("尚未验证", self.invoke(["3", "1", "192.0.2.160", ""])[1])
             for invalid in ("127.0.0.1", "0.0.0.0", "https://example.test", "224.0.0.5"):
                 self.assertEqual(self.invoke(["3", "1", invalid])[0], 1)
 
@@ -82,7 +82,7 @@ class FieldCheckTests(unittest.TestCase):
         ]
         with (patch("sys.platform", "win32"), patch.object(nvr_network, "adapters", return_value=rows),
               patch("getpass.getpass") as password):
-            code, text = self.invoke(["3", "2", "192.0.2.50"])
+            code, text = self.invoke(["3", "2", "192.0.2.50", ""])
             self.assertEqual(code, 0)
             self.assertIn("100 Mbps", text)
             self.assertIn("仅有链路本地", text)
@@ -103,6 +103,30 @@ class FieldCheckTests(unittest.TestCase):
                 download.assert_not_called()
                 for private in (origin, str(ca), mock_nvr.PASSWORD, mock_nvr.START, mock_nvr.URI):
                     self.assertNotIn(private, text)
+
+    def test_refresh_reloads_adapters_without_contacting_device(self):
+        down = dict(name="wired", status="Down", speed=0, addresses=[])
+        up = dict(name="wired", status="Up", speed=100000000, addresses=["192.0.2.7/24"], leased=True)
+        with (patch("sys.platform", "win32"), patch("scripts.nvr_check.api.run") as run,
+              patch.object(nvr_network, "adapters", side_effect=[[down], [down], [down, up]]) as read):
+            code, text = self.invoke(["3", "r", "1", "R", "2", "192.0.2.50", ""])
+            self.assertEqual(code, 0)
+            self.assertEqual(read.call_count, 3)
+            self.assertIn("有线链路未就绪", text)
+            self.assertIn("尚未验证", text)
+            run.assert_not_called()
+
+    def test_invalid_ca_stops_before_credentials(self):
+        with TemporaryDirectory() as tmp, patch("scripts.nvr_check.api.run") as run:
+            bad = Path(tmp) / "untrusted.pem"
+            for exists in (False, True):
+                if exists:
+                    bad.write_bytes(b"not a certificate")
+                code, text = self.invoke(["1", "https://example.test", str(bad)])
+                self.assertEqual(code, 1)
+                self.assertIn("ca_unavailable", text)
+                self.assertNotIn(str(bad), text)
+            run.assert_not_called()
 
     def test_loopback_certificate_and_login_errors_do_not_continue(self):
         with TemporaryDirectory() as tmp, mock_nvr.serve(Path(tmp), b"unused") as (origin, ca):

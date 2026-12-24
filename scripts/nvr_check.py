@@ -2,6 +2,7 @@
 
 import getpass
 import re
+import ssl
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -126,6 +127,15 @@ def main():
             print("请检查后端配置和 HTTPS 根地址。只支持 HTTP 时请先与管理员确认接入方式。")
             return 1
         pem = input("可信 PEM 文件路径，使用系统信任直接回车：").strip().strip('"')
+        ca = Path(pem) if pem else None
+        if ca is not None:
+            try:
+                if ca.drive.startswith("\\\\") or not ca.is_file():
+                    raise ValueError
+                ssl.create_default_context(cafile=ca)
+            except (OSError, ValueError):
+                report({"stage": "certificate", "status": "ca_unavailable"})
+                return 1
         query = read_window() if mode == "2" else None
         if mode == "2" and query is None:
             return 0
@@ -135,7 +145,7 @@ def main():
         password = getpass.getpass("设备密码（输入时不显示）：")
         if not password:
             return 0
-        args = (origin, username, password, Path(pem) if pem else None, timeout)
+        args = (origin, username, password, ca, timeout)
         if not report(api.run(*args, query), query):
             return 1
         if mode == "1":

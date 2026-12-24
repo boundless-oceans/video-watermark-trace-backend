@@ -98,9 +98,34 @@ class FieldCheckTests(unittest.TestCase):
                 self.assertEqual(code, 0, text)
                 self.assertIn("VWT-SIM", text)
                 self.assertIn("相交录像片段数 1", text)
+                self.assertIn("录像索引覆盖 6 / 60 秒", text)
+                self.assertIn("只覆盖部分时段", text)
                 download.assert_not_called()
                 for private in (origin, str(ca), mock_nvr.PASSWORD, mock_nvr.START, mock_nvr.URI):
                     self.assertNotIn(private, text)
+
+    def test_loopback_certificate_and_login_errors_do_not_continue(self):
+        with TemporaryDirectory() as tmp, mock_nvr.serve(Path(tmp), b"unused") as (origin, ca):
+            for pem, expected in (("", "tls_failed"), (str(ca), "http_401")):
+                with self.subTest(expected=expected):
+                    code, text = self.invoke(["1", origin, pem, mock_nvr.USER], "wrong-password")
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected, text)
+                    for private in (origin, str(ca), "wrong-password"):
+                        self.assertNotIn(private, text)
+
+    @patch("scripts.nvr_check.api.run")
+    def test_coverage_clips_merges_and_preserves_gaps(self, run):
+        first = dict(start="2025-12-31T23:59:00Z", end="2026-01-01T00:00:15Z")
+        middle = dict(start="2026-01-01T00:00:10Z", end="2026-01-01T00:00:30Z")
+        last = dict(start="2026-01-01T00:00:40Z", end="2026-01-01T00:02:00Z")
+        for finish, expected in ((last, "50 / 60"), (dict(last, start=middle["end"]), "60 / 60")):
+            run.return_value = {"status": "search_complete", "items": [finish, middle, first, first]}
+            code, text = self.invoke(["2", "https://example.test", "", "101", "2026-01-01 08:00:00", "operator"])
+            self.assertEqual(code, 0)
+            self.assertIn(expected, text)
+            self.assertEqual("覆盖整个查询时段" in text, finish != last)
+            self.assertNotIn("2026-01-01", text)
 
     @patch("scripts.nvr_check.api.run")
     def test_search_only_converts_beijing_time(self, run):

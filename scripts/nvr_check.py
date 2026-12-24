@@ -59,7 +59,20 @@ def read_window():
     return Segment(track, start, start + timedelta(minutes=1))
 
 
-def report(result):
+def index_coverage(query, items):
+    """Count the union of indexed intervals clipped to the requested window."""
+    spans = sorted((api._time(item["start"]), api._time(item["end"])) for item in items)
+    cursor = query.start
+    covered = timedelta()
+    for start, end in spans:
+        left, right = max(cursor, start), min(query.end, end)
+        if left < right:
+            covered += right - left
+            cursor = right
+    return covered
+
+
+def report(result, query=None):
     status = result["status"]
     if status in ("read_complete", "channels_unavailable"):
         print("设备型号", result["model"], " 固件", result["firmware"])
@@ -72,6 +85,15 @@ def report(result):
         print("查询成功，相交录像片段数", count)
         if not count:
             print("请核对录像轨道号、设备时区和本地回放时段。")
+        elif query is not None:
+            covered = index_coverage(query, result["items"])
+            duration = query.end - query.start
+            seconds = str(covered.total_seconds()).removesuffix(".0")
+            print(f"录像索引覆盖 {seconds} / {int(duration.total_seconds())} 秒。")
+            if covered < duration:
+                print("索引只覆盖部分时段，请对照录像机本地回放核实。")
+            else:
+                print("索引覆盖整个查询时段，尚未验证实际画面连续性。")
         return True
     code = result.get("reason", status)
     print("检查未完成，阶段", result["stage"], " 状态", status)
@@ -114,12 +136,12 @@ def main():
         if not password:
             return 0
         args = (origin, username, password, Path(pem) if pem else None, timeout)
-        if not report(api.run(*args, query)):
+        if not report(api.run(*args, query), query):
             return 1
         if mode == "1":
             print("仅在获准查询历史录像时继续。")
             query = read_window()
-            if query and not report(api.run(*args, query)):
+            if query and not report(api.run(*args, query), query):
                 return 1
         return 0
     except (KeyboardInterrupt, EOFError):

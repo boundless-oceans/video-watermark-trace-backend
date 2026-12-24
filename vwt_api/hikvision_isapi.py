@@ -22,6 +22,7 @@ from .config import load_settings, nvr_endpoint as endpoint
 from .nvr import Segment, import_segment, search_result
 from . import recordings
 from .errors import ApiError
+from .nvr_tls import client_context
 
 INFO = "/ISAPI/System/deviceInfo"
 CHANNELS = "/ISAPI/ContentMgmt/InputProxy/channels"
@@ -340,7 +341,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         stage = "channels"
 
     try:
-        context = ssl.create_default_context(cafile=ca)
+        context = client_context(origin, ca)
         stage = "device" if query is None else "search"
         with httpx.Client(base_url=origin, auth=httpx.DigestAuth(username, password), verify=context,
                           timeout=timeout, trust_env=False, follow_redirects=False) as client:

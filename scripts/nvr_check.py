@@ -2,14 +2,17 @@
 
 import getpass
 import re
+import socket
 import ssl
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from vwt_api import hikvision_isapi as api
 from vwt_api.config import load_settings
 from vwt_api.nvr import Segment
+from vwt_api.nvr_tls import client_context
 
 
 HINTS = {
@@ -132,10 +135,24 @@ def main():
             try:
                 if ca.drive.startswith("\\\\") or not ca.is_file():
                     raise ValueError
-                ssl.create_default_context(cafile=ca)
+                context = client_context(origin, ca)
             except (OSError, ValueError):
                 report({"stage": "certificate", "status": "ca_unavailable"})
                 return 1
+            if ca.name.lower().endswith(".pin.pem"):
+                target = urlsplit(str(origin))
+                try:
+                    with socket.create_connection((target.hostname, target.port or 443), timeout) as sock:
+                        with context.wrap_socket(sock, server_hostname=target.hostname):
+                            print("证书指纹、有效期和设备 IP 校验通过。")
+                except ssl.SSLCertVerificationError as exc:
+                    print({9: "证书尚未生效，请核对证书生效时间和电脑时间。",
+                           10: "证书已过期，请更新证书。"}.get(
+                               getattr(exc, "verify_code", None), "设备证书校验失败，请核对证书和设备 IP。"))
+                    return 1
+                except OSError:
+                    print("无法完成 HTTPS 握手，请核对网络和设备设置。")
+                    return 1
         query = read_window() if mode == "2" else None
         if mode == "2" and query is None:
             return 0

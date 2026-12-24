@@ -10,6 +10,12 @@ from vwt_api.config import Settings, load_settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_nvr_download_limit_is_bounded(self):
+        self.assertEqual(Settings().nvr_download_limit_mib, 512)
+        for invalid in (True, 0, -1, 513, "32"):
+            with self.assertRaises(ValueError):
+                Settings(nvr_download_limit_mib=invalid)
+
     def test_nvr_reserve_is_nonnegative_mib(self):
         self.assertEqual(Settings().nvr_disk_reserve_mib, 512)
         self.assertEqual(Settings(nvr_disk_reserve_mib=0).nvr_disk_reserve_mib, 0)

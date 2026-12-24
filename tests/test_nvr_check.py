@@ -149,6 +149,7 @@ class FieldCheckTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn(expected, text)
             self.assertEqual("覆盖整个查询时段" in text, finish != last)
+            self.assertEqual("没有起止完全一致的单段" in text, finish != last)
             self.assertNotIn("2026-01-01", text)
 
     @patch("scripts.nvr_check.api.run")

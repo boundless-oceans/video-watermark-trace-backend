@@ -6,6 +6,8 @@
 
 ## 出发前
 
+短片联调可临时将 `config.yml` 的 `nvr_download_limit_mib` 调低，例如 32，重启执行导入的进程。默认 512，取值 1 到 512 的整数，仅限制 ISAPI 下载响应体。超过限制的 Content-Length 会在读取正文前被拒绝，分块响应在读到超限块时停止并清理，错误码沿用 `invalid_download_size`。网页列表中的大小不参与判断。
+
 在后端仓库打开 PowerShell，普通权限即可。
 
 ```powershell

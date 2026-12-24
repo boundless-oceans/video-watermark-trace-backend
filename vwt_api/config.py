@@ -89,6 +89,7 @@ class Settings(BaseModel):
     probe_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 30
     import_remux_timeout_seconds: Annotated[int, Field(strict=True, gt=0)] = 60
     nvr_disk_reserve_mib: Annotated[int, Field(strict=True, ge=0)] = 512
+    nvr_download_limit_mib: Annotated[int, Field(strict=True, ge=1, le=512)] = 512
     nvr_devices: tuple[NvrDevice, ...] = ()
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24

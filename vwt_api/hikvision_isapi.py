@@ -263,6 +263,8 @@ class IsapiRecorder:
     def download(self, segment, target):
         from .assets import MAX_FILE_BYTES, prepare_staged_media
 
+        limit = min(MAX_FILE_BYTES, self.settings.nvr_download_limit_mib * 1024**2)
+
         self.stage = "selection"
         candidates = self.matches.get(segment, set())
         if len(candidates) != 1:
@@ -278,18 +280,18 @@ class IsapiRecorder:
             with self.client.stream("POST", DOWNLOAD, content=body, headers=headers) as response:
                 if response.status_code != 200:
                     raise ProbeError(f"http_{response.status_code}")
-                expected = _download_length(response.headers, MAX_FILE_BYTES)
+                expected = _download_length(response.headers, limit)
                 self.stage = "storage"
                 reserve = self.settings.nvr_disk_reserve_mib * 1024**2
                 library = self.settings.recordings_root
-                _check_download_space(staging, library, expected or MAX_FILE_BYTES, reserve)
+                _check_download_space(staging, library, expected or limit, reserve)
                 self.stage = "download"
                 with raw.open("xb") as out:
                     if self.progress:
                         started = last = monotonic()
                         self.progress(0, expected, 0.0)
                     for chunk in response.iter_raw(chunk_size=65536):
-                        if expected is None and out.tell() + len(chunk) > MAX_FILE_BYTES:
+                        if expected is None and out.tell() + len(chunk) > limit:
                             raise ProbeError("invalid_download_size")
                         if expected is not None and out.tell() + len(chunk) > expected:
                             raise ProbeError("incomplete_download")

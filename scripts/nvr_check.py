@@ -98,6 +98,9 @@ def report(result, query=None):
                 print("索引只覆盖部分时段，请对照录像机本地回放核实。")
             else:
                 print("索引覆盖整个查询时段，尚未验证实际画面连续性。")
+                if not any(api._time(i["start"]) == query.start and api._time(i["end"]) == query.end
+                           for i in result["items"]):
+                    print("没有起止完全一致的单段，当前导入会拒绝。请勿扩大申请范围。")
         return True
     code = result.get("reason", status)
     print("检查未完成，阶段", result["stage"], " 状态", status)

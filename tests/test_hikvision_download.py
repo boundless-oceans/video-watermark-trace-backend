@@ -79,6 +79,33 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result["status"], "import_complete")
         self.assertEqual(updates, [(0, size, 0), (131072, size, 0.5), (size, size, 1)])
 
+    def test_short_clip_limit_rejects_large_header_before_reading(self):
+        self.settings = self.settings.model_copy(update={"nvr_download_limit_mib": 1})
+
+        def unexpected_body():
+            self.fail("Oversized response body must not be consumed")
+            yield b""
+
+        with patch.object(api, "_search", return_value={self.query: {URI}}):
+            result = self.run_import(lambda _: httpx.Response(
+                200, headers={"Content-Length": "1048577"}, content=unexpected_body()))
+        self.assertEqual(result, {"stage": "download", "status": "invalid_download_size"})
+        self.assert_empty()
+
+    def test_chunked_download_limit_stops_at_first_excess_and_cleans_up(self):
+        self.settings = self.settings.model_copy(update={"nvr_download_limit_mib": 1})
+
+        def chunks():
+            yield b"x" * (1024 * 1024)
+            yield b"x" * 65536
+            self.fail("Read past first excess chunk")
+
+        with patch.object(api, "_search", return_value={self.query: {URI}}):
+            result = self.run_import(lambda _: httpx.Response(200, content=chunks()))
+        self.assertEqual(result, {"stage": "download", "status": "invalid_download_size"})
+        self.assert_empty()
+        self.assertFalse(any(p.is_dir() for p in self.settings.data_dir.iterdir()))
+
     def test_chunked_progress_only_sets_total_after_completion(self):
         def download(request):
             return httpx.Response(200, headers={"Transfer-Encoding": "Chunked"}, stream=httpx.ByteStream(b"video"))

@@ -305,6 +305,24 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(self.downloads, 0)
         self.assert_empty()
 
+    def test_selection_only_never_downloads_or_exposes_uri(self):
+        for candidates, expected in (
+            (None, "exact_segment_required"),
+            ({URI, URI + "&name=other"}, "ambiguous_recording"),
+            ({""}, "invalid_playback_uri"),
+            ({URI.replace("101/", "102/")}, "invalid_playback_uri"),
+            ({URI.replace("000006Z", "000008Z")}, "playback_time_mismatch"),
+            ({URI}, "ready"),
+        ):
+            matches = {} if candidates is None else {self.query: candidates}
+            with (self.subTest(expected=expected), patch.object(api, "_search", return_value=matches),
+                  patch.object(httpx.Client, "send", side_effect=AssertionError("unexpected download"))):
+                result = api.run("https://nvr.test", "test", "secret", None, 5, self.query, selection_only=True)
+                self.assertEqual(result["selection"], expected)
+                self.assertNotIn("rtsp", json.dumps(result))
+                self.assertNotIn("secret", json.dumps(result))
+        self.assert_empty()
+
     def test_size_mismatch_or_http_error_discards_copy(self):
         for size in ("", "0", "4", "6", "9999999999"):
             with self.assertRaises(api.ProbeError):

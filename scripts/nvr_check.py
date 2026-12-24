@@ -16,6 +16,17 @@ from vwt_api.nvr_tls import client_context
 
 
 HINTS = {
+    "exact_segment_required": "请核对录像索引是否存在起止完全一致的单段。",
+    "ambiguous_recording": "同一时段对应多个下载地址，无法唯一选择。",
+    "invalid_playback_uri": "下载地址缺失或设备、轨道、地址格式不匹配。请勿发送原始地址。",
+    "playback_time_mismatch": "下载地址中的时间与查询时段不符，已停止。",
+    "invalid_download_size": "响应长度或传输方式异常，或已超过大小限制。请先核对短片范围。",
+    "incomplete_download": "实际接收字节与声明长度不符，未登记。",
+    "incomplete_response": "传输中断或分块响应不完整，未登记。",
+    "insufficient_disk_space": "本地暂存目录或录像库可用空间不足。",
+    "storage_unavailable": "请检查本地库目录、数据库和写入权限。",
+    "media_probe_failed": "请核对视频格式、转封装结果及实际时长与申请时长。",
+    "unsupported_container": "当前无法将返回的录像作为 MP4 入库。",
     "http_401": "请停止尝试，请管理员核对专用账号及 Digest 认证方式。",
     "http_403": "请停止尝试，请管理员核对该操作的授权。",
     "http_404": "请管理员确认此型号和固件是否提供该 ISAPI 接口。",

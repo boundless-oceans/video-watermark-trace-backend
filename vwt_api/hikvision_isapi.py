@@ -197,6 +197,31 @@ def search_recordings(client, query):
     return search_result(query, _search(client, query))
 
 
+def _selected_body(matches, host, segment):
+    if segment not in matches:
+        raise ProbeError("exact_segment_required")
+    candidates = matches[segment]
+    if len(candidates) != 1:
+        raise ProbeError("ambiguous_recording")
+    uri, = candidates
+    return _download_body(uri, host, segment)
+
+
+def check_selection(client, query):
+    """Inspect the index only. Never return playback URLs or send a download request."""
+    matches = _search(client, query)
+    result = search_result(query, matches)
+    try:
+        _selected_body(matches, client.base_url.host, query)
+    except ProbeError as exc:
+        result["selection"] = str(exc)
+    except ValueError:
+        result["selection"] = "invalid_playback_uri"
+    else:
+        result["selection"] = "ready"
+    return result
+
+
 def _download_body(uri, host, segment):
     if not uri or len(uri) > 4096 or not uri.isprintable():
         raise ProbeError("invalid_playback_uri")
@@ -266,11 +291,7 @@ class IsapiRecorder:
         limit = min(MAX_FILE_BYTES, self.settings.nvr_download_limit_mib * 1024**2)
 
         self.stage = "selection"
-        candidates = self.matches.get(segment, set())
-        if len(candidates) != 1:
-            raise ProbeError("ambiguous_recording")
-        uri, = candidates
-        body = _download_body(uri, self.client.base_url.host, segment)
+        body = _selected_body(self.matches, self.client.base_url.host, segment)
         headers = {"Content-Type": "application/xml", "Accept-Encoding": "identity"}
         self.stage = "storage"
         with TemporaryDirectory(dir=self.settings.data_dir) as tmp:
@@ -332,7 +353,8 @@ def _connection_status(exc: httpx.ConnectError) -> str:
     return "tls_failed" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "connect_failed"
 
 
-def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None):
+def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None,
+        selection_only=False):
     recorder = None
     stage = "certificate"
 
@@ -348,6 +370,10 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         stage = "device" if query is None else "search"
         with httpx.Client(base_url=origin, auth=httpx.DigestAuth(username, password), verify=context,
                           timeout=timeout, trust_env=False, follow_redirects=False) as client:
+            if selection_only:
+                if query is None or import_settings is not None:
+                    return failure("invalid_request")
+                return check_selection(client, query)
             if import_settings is None:
                 if query is None:
                     return inspect_device(client, on_channels=reading_channels)

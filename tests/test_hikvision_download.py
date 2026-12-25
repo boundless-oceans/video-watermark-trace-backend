@@ -72,7 +72,7 @@ class DownloadTests(unittest.TestCase):
         sent = []
 
         def download(request):
-            sent.append(ET.fromstring(request.content).findtext("{*}playbackURI"))
+            sent.append((request.method, ET.fromstring(request.content).findtext("{*}playbackURI")))
             return httpx.Response(200, headers={"Content-Length": "1064678060"}, stream=httpx.ByteStream(b""))
 
         with patch.object(api, "_search", return_value={self.query: {file_uri}}):
@@ -81,7 +81,38 @@ class DownloadTests(unittest.TestCase):
                 self.assertEqual(result["size_reason"], "declared_over_limit")
                 self.assertEqual(result["limit_bytes"], 33554432)
                 self.assert_empty()
-        self.assertEqual(sent, [file_uri, URI])
+        self.assertEqual(sent, [("POST", file_uri), ("GET", URI)])
+
+    def test_capabilities_are_read_only_and_missing_is_unknown(self):
+        def respond(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.path, api.DOWNLOAD + "/capabilities")
+            return httpx.Response(200, text=xml)
+
+        with httpx.Client(base_url="https://nvr.test", transport=httpx.MockTransport(respond)) as client:
+            for fields, expected in [
+                ("", (None, None)),
+                ("<isSupportDownloadbyTime>false</isSupportDownloadbyTime>"
+                 "<isSupportDownloadbyFileName>true</isSupportDownloadbyFileName>", (False, True)),
+                ("<isSupportDownloadByTime>1</isSupportDownloadByTime>", (True, None)),
+            ]:
+                xml = f'<DownloadAbility xmlns="urn:test">{fields}</DownloadAbility>'
+                self.assertEqual(api.download_capabilities(client), expected)
+
+    def test_time_only_rejection_is_bounded_and_redacted(self):
+        for body, details in [
+            (b'<ResponseStatus xmlns="urn:test"><statusCode>6</statusCode>'
+             b'<subStatusCode>badXmlContent</subStatusCode><statusString>secret</statusString>'
+             b'</ResponseStatus>', {"device_status": 6, "device_reason": "badXmlContent"}),
+            (b"<ResponseStatus><subStatusCode>secret</subStatusCode></ResponseStatus>", {}),
+            (b"<ResponseStatus><statusCode>6</statusCode>" + b" " * 8192 + b"</ResponseStatus>", {}),
+            (b"not XML", {}),
+        ]:
+            with patch.object(api, "_search", return_value={self.query: {URI + "&size=123"}}):
+                result = self.run_import(lambda _: httpx.Response(400, stream=httpx.ByteStream(body)),
+                                         diagnostics=True, time_only=True)
+                self.assertEqual(result, {"status": "http_400", "stage": "download"} | details)
+                self.assert_empty()
 
     def test_time_only_never_relaxes_selection_or_repeats_identical_request(self):
         for candidates, reason in [

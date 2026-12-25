@@ -117,6 +117,8 @@ def report(result, query=None):
         return True
     code = result.get("reason", status)
     print("检查未完成，阶段", result["stage"], " 状态", status)
+    if "device_status" in result or "device_reason" in result:
+        print("设备状态码", result.get("device_status", "未知"), "原因", result.get("device_reason", "未识别"))
     if status == "invalid_download_size" and result.get("size_reason"):
         hints = {
             "conflicting_headers": "设备同时返回长度和传输编码，无法确定下载边界。",

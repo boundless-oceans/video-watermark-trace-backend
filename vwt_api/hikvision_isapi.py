@@ -37,6 +37,37 @@ class ProbeError(Exception):
     pass
 
 
+class DownloadRejected(ProbeError):
+    def __init__(self, response):
+        super().__init__(f"http_{response.status_code}")
+        self.details = {}
+        if response.status_code != 400:
+            return
+        try:
+            # Bound error reads and never log arbitrary device text or playback URLs.
+            data = bytearray()
+            for chunk in response.iter_raw():
+                if len(data) + len(chunk) > 8192:
+                    return
+                data.extend(chunk)
+            text = data.decode("utf-8-sig")
+            if "<!DOCTYPE" in text or "\x00" in text:
+                return
+            root = ET.fromstring(text)
+            if root.tag.split("}")[-1] != "ResponseStatus":
+                return
+            code = (root.findtext("{*}statusCode") or "").strip()
+            if code.isascii() and code.isdecimal() and len(code) <= 3:
+                self.details["device_status"] = int(code)
+            sub = (root.findtext("{*}subStatusCode") or "").strip()
+            if sub in {"notSupport", "badXmlContent", "badXmlFormat", "invalidOperation",
+                       "badParameters", "invalidParam", "invalidXMLContent", "invalidXMLFormat",
+                       "methodNotAllowed", "noRecord", "notFound", "deviceBusy", "badRequest"}:
+                self.details["device_reason"] = sub
+        except (httpx.HTTPError, httpx.StreamError, UnicodeError, ET.ParseError, ValueError):
+            return
+
+
 class DownloadSizeError(ProbeError):
     def __init__(self, reason, limit, declared=None):
         super().__init__("invalid_download_size")
@@ -98,6 +129,19 @@ def _field(root, name):
     if not value or len(value) > 128 or not value.isprintable():
         raise ProbeError("invalid_fields")
     return value
+
+
+def download_capabilities(client):
+    root = _read(client, DOWNLOAD + "/capabilities", "DownloadAbility")
+
+    def supported(key):
+        values = [(node.text or "").strip().lower() for node in root
+                  if node.tag.split("}")[-1].lower() == key.lower()]
+        if len(values) != 1:
+            return None
+        return {"true": True, "false": False, "1": True, "0": False}.get(values[0])
+
+    return supported("isSupportDownloadbyTime"), supported("isSupportDownloadbyFileName")
 
 
 def inspect_device(client, *, on_channels=None):
@@ -324,8 +368,11 @@ class IsapiRecorder:
             staging = Path(tmp)
             raw = staging / "download.bin"
             self.stage = "download"
-            with self.client.stream("POST", DOWNLOAD, content=body, headers=headers) as response:
+            method = "GET" if self.time_only else "POST"
+            with self.client.stream(method, DOWNLOAD, content=body, headers=headers) as response:
                 if response.status_code != 200:
+                    if self.time_only:
+                        raise DownloadRejected(response)
                     raise ProbeError(f"http_{response.status_code}")
                 expected = _download_length(response.headers, limit)
                 self.stage = "storage"
@@ -429,7 +476,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         return failure("incomplete_response")
     except InsufficientSpace as exc:
         return failure(str(exc)) | exc.details
-    except DownloadSizeError as exc:
+    except (DownloadSizeError, DownloadRejected) as exc:
         return failure(str(exc)) | (exc.details if diagnostics else {})
     except ProbeError as exc:
         return failure(str(exc))

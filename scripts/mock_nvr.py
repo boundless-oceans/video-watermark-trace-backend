@@ -191,7 +191,7 @@ def matches_window(source, start, end):
         return False
 
 
-def verify_export(client, settings, user, recording_id, *, visible=False, demo_dir=None):
+def verify_export(client, settings, user, recording_id, *, visible=False, demo_dir=None, wait_job=None):
     """Grant only the temporary export account, then investigate the downloaded bytes."""
     from vwt_api import accounts, recordings
     from vwt_api.worker import run_worker
@@ -206,7 +206,10 @@ def verify_export(client, settings, user, recording_id, *, visible=False, demo_d
         if kind == "embed":
             payload["visible_watermark"] = visible
         accepted = post("/jobs", json=payload)
-        run_worker(settings, once=True)
+        if wait_job is None:
+            run_worker(settings, once=True)
+        else:
+            wait_job(kind, accepted.headers["location"])
         state = client.get(accepted.headers["location"]).raise_for_status().json()
         print(json.dumps({"step": kind, "status": state["status"],
                           "seconds": round(time.monotonic() - start, 2)}), flush=True)

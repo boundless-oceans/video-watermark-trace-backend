@@ -47,3 +47,24 @@ python -m scripts.mock_nvr --self-test --watermark --visible --demo-dir test-med
 - 历史录像按原始时间戳编码，FFmpeg 6 使用 -filter_script:v 读取时间轴文件，新版本沿用 -/filter:v。字体配置同时作用于 Worker 导出和调阅。改配置后重启 Worker。
 - 以末行 watermark_verified 为准。模拟账号先获授权，再导出成品，调查账号上传成品、提取唯一编号并核对档案。打开保存的 MP4，人工检查左下角中文、编号及签发时间。签发时间与录像拍摄时间分开核对。
 - 首轮双水印样片编号 8e694f8a，抽帧确认中文可读。加入预检后复测编号 5b1c5234，查档通过。每次运行会生成新编号。下一步仍需在学校服务器验证常驻服务、重启恢复、性能和真实设备导入。
+
+## Linux 进程重启验收
+
+沿用上节的模型、中文字体和线程环境变量。在后端根目录用同一个 Python 环境执行下面一条命令。
+
+~~~bash
+python -m scripts.linux_restart_check
+~~~
+
+脚本在 /tmp 创建独立目录，生成六秒合成视频、临时证书、账号和数据库。模拟 NVR 只监听本机回环地址，Uvicorn 使用临时 Unix 套接字，Worker 在单独进程运行。脚本只停止本轮启动的进程组，正常退出或检查失败后清理临时目录。现有服务与学校设备均不参与。
+
+| 输出标记 | 验收动作 |
+| --- | --- |
+| queued_import_recovered | 入队后重启 API，再次提交同一时段仍返回原任务。启动 Worker 完成首次入库，未授权暂存返回 404。 |
+| interrupted_export_recovered | 单独授权，提交双水印任务。任务进入 running 后停止 Worker，确认任务仍处于 running，再启动 Worker。原任务成功后重启 API，再查原任务。 |
+| recording_and_grant_reused | 再次导入同一时段，新任务复用原录像编号，授权目录仅显示这一条。 |
+| watermark_verified | 下载成品，切换调查账号上传提取并核对唯一编号、账号、机位和录像时段。 |
+
+只有末行核验成功且进程退出码为 0 才算完成。中断后 Worker 重新处理原任务，耗时包含重启和复查。该测试覆盖进程级恢复，尚需在目标服务器单独验证开机自启、备份恢复和断电场景。
+
+WSL Ubuntu 22.04 实测通过。第二轮 Worker 报告恢复 1 项，重复导入与授权复查通过，溯源编号 98fcca57。

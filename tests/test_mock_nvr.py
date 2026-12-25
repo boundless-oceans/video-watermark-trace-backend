@@ -23,6 +23,18 @@ class MockNvrTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(sim.matches_window(source | change, sim.START, sim.END))
 
+    def test_incompatible_ffmpeg_stops_before_serving(self):
+        settings = Settings(videoseal_model=Path(__file__).resolve())
+        with (patch("sys.argv", ["mock_nvr", "--self-test", "--watermark"]),
+              patch.object(sim, "load_settings", return_value=settings),
+              patch.object(sim.subprocess, "run") as run, patch.object(sim, "serve") as serve,
+              patch("sys.stdout", new_callable=io.StringIO) as output,
+              patch.dict("sys.modules", {"torch": object()})):
+            run.return_value.returncode = 1
+            self.assertEqual(sim.main(), 1)
+            self.assertIn("-fps_mode", output.getvalue())
+            serve.assert_not_called()
+
     def test_missing_torch_stops_before_generating_video(self):
         settings = Settings(videoseal_model=Path(__file__).resolve())
         with (patch("sys.argv", ["mock_nvr", "--self-test", "--watermark", "--visible"]),

@@ -267,6 +267,8 @@ def check_api(folder, origin, ca, settings, expected_id, *, watermark=False, vis
     with patch.dict(os.environ, env):
         if watermark:
             os.environ["VWT_VIDEOSEAL_MODEL"] = str(settings.videoseal_model)
+            if settings.visible_watermark_font:
+                os.environ["VWT_VISIBLE_WATERMARK_FONT"] = str(settings.visible_watermark_font)
         for name in ("VWT_DEV_EXPORT_TOKEN", "VWT_DEV_INVESTIGATOR_TOKEN"):
             os.environ.pop(name, None)
         with TestClient(create_app()) as client:
@@ -306,7 +308,8 @@ def self_test(folder, origin, ca, settings, *, watermark=False, visible=False, d
     library = folder / "library"
     library.mkdir()
     isolated = Settings(data_dir=folder / "data", recordings_root=library, ffprobe=settings.ffprobe,
-                        ffmpeg=settings.ffmpeg, videoseal_model=settings.videoseal_model)
+                        ffmpeg=settings.ffmpeg, videoseal_model=settings.videoseal_model,
+                        visible_watermark_font=settings.visible_watermark_font)
     args = (origin, USER, PASSWORD, ca, 10)
     query = api.Segment("101", api._time(START), api._time(END))
     for params, status in [(args, "read_complete"), ((*args, query), "search_complete")]:
@@ -357,6 +360,8 @@ def main():
         parser.error("--watermark 需要配合 --self-test 使用")
     if args.watermark and not (settings.videoseal_model and settings.videoseal_model.is_file()):
         parser.error("请先配置本地 VWT_VIDEOSEAL_MODEL 模型文件")
+    if args.visible and settings.visible_watermark_font and not settings.visible_watermark_font.is_file():
+        parser.error("显性水印字体文件不存在，请检查 visible_watermark_font")
     if args.watermark:
         try:
             importlib.import_module("torch")
@@ -365,6 +370,19 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
+            if args.watermark:
+                # Check the actual binary. Some static builds omit drawtext.
+                filters = []
+                if args.visible:
+                    from vwt_watermark.embed import visible_filter
+                    filters = ["-vf", visible_filter(folder, "签发 VWT", settings.visible_watermark_font)]
+                check = subprocess.run([settings.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi",
+                                        "-i", "color=s=320x240:d=0.1", *filters, "-fps_mode", "passthrough",
+                                        "-frames:v", "1", "-f", "null", "-"], cwd=folder, capture_output=True, timeout=10)
+                if check.returncode:
+                    print("FFmpeg 水印预检失败，请检查 -fps_mode 支持" +
+                          ("和 drawtext 字体滤镜" if args.visible else ""))
+                    return 1
             sample = folder / "sample.mp4"
             subprocess.run([settings.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
                             "testsrc2=size=640x384:rate=25:duration=6", "-c:v", "libx264", "-threads", "2",

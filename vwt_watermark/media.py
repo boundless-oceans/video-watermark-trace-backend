@@ -139,6 +139,15 @@ def frame_decoder(
             "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", *limit, "-"]
 
 
+def clock_filter_option(ffmpeg: str) -> str:
+    """FFmpeg 6 reads the timeline from a file using the older option."""
+    version = subprocess.run([ffmpeg, "-version"], capture_output=True, check=True,
+                             timeout=10).stdout.split()
+    if len(version) >= 3 and version[2].lstrip(b"n").startswith((b"5.", b"6.")):
+        return "-filter_script:v"
+    return "-/filter:v"
+
+
 def video_encoder(
     ffmpeg: str, source: Path, output: Path, video: VideoInfo, *, threads: int = 0, filter_threads: int = 0,
     timeline: VideoTimeline | None = None,
@@ -160,7 +169,7 @@ def video_encoder(
     if timeline is not None:
         clock = output.parent / "frame-clock.txt"
         timeline.write_filter(clock, video.sample_aspect_ratio)
-        filters = ["-/filter:v", clock.name]
+        filters = [clock_filter_option(ffmpeg), clock.name]
         input_options = ["-copyts"]
         # Without B frames the final encoded packet is the last displayed frame.
         final_frame = len(timeline.timestamps) - 1

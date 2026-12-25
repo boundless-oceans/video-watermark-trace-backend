@@ -20,4 +20,5 @@ outbox_max_reports: 10000
 videoseal_model: null
 videoseal_device: auto
 videoseal_experimental_cpu_cache: false
+visible_watermark_font: null
 visible_watermark_text: 授权调阅

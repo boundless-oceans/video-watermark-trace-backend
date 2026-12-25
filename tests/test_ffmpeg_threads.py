@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from vwt_api.config import Settings
 from vwt_api.worker import run_worker
 from vwt_watermark.engine import VideoSealEngine
-from vwt_watermark.media import VideoInfo, frame_decoder, video_encoder
+from vwt_watermark.media import VideoInfo, clock_filter_option, frame_decoder, video_encoder
 from vwt_watermark.timeline import VideoTimeline
 
 
@@ -51,7 +51,15 @@ class ThreadTests(unittest.TestCase):
                 with self.subTest(key=key,value=value),self.assertRaises(ValidationError):
                     Settings(**{key:value})
 
-    def test_historical_matroska_aac_is_decoded_before_reencoding(self):
+    def test_clock_option_matches_ffmpeg_release(self):
+        for version, expected in [(b"6.0-static", "-filter_script:v"), (b"n6.1", "-filter_script:v"),
+                                  (b"7.0.2", "-/filter:v"), (b"8.0", "-/filter:v")]:
+            with self.subTest(version=version), patch("vwt_watermark.media.subprocess.run") as run:
+                run.return_value.stdout = b"ffmpeg version " + version
+                self.assertEqual(clock_filter_option("ffmpeg"), expected)
+
+    @patch("vwt_watermark.media.clock_filter_option", return_value="-/filter:v")
+    def test_historical_matroska_aac_is_decoded_before_reencoding(self, _option):
         with TemporaryDirectory() as directory:
             output = Path(directory) / "output.mp4"
             timeline = VideoTimeline(1000, (0, 42), 42)

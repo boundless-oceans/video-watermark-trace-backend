@@ -30,3 +30,20 @@ Windows 的 U 盘监听、ETW 和设备 SDK 探针保留在终端侧。Linux 服
 ## 首轮验证记录
 
 2026-12-25 在 WSL Ubuntu 22.04、Python 3.10.12 临时副本中运行 543 项，515 项通过，28 项跳过。另用临时 Linux 版 FFmpeg 和 FFprobe 执行上述两轮合成录像自检，均通过，未自动授予导出权限。Windows 上复测 ETW 写入和海康 SDK 探针相关 44 项均通过。尚待验证 GitHub 托管环境、Linux 真实模型及学校服务器。
+
+## Linux CPU 双水印验证
+
+已在 WSL Ubuntu 22.04 x86_64 临时副本中验证 Python 3.10、PyTorch 2.8.0+cpu、VideoSeal y_256b_img.jit、FFmpeg 和 FFprobe 6.0 静态版、Noto Sans CJK。使用六秒合成录像，验证的是模拟设备和真实水印引擎。运行前按 README 准备 Python 依赖、CPU 版 PyTorch 和模型。下面的示例假定已安装 fonts-noto-cjk，媒体工具位于 PATH。
+
+~~~bash
+export VWT_VIDEOSEAL_MODEL="$PWD/test-media/videoseal-smoke/y_256b_img.jit"
+export VWT_VISIBLE_WATERMARK_FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+mkdir -p test-media/linux-demo
+python -m scripts.mock_nvr --self-test --watermark --visible --demo-dir test-media/linux-demo
+~~~
+
+- 水印自检会先试处理一帧，再启动模拟设备。若提示预检失败，检查工具是否支持 -fps_mode 和 drawtext。旧版 4.1 在本次环境中无法完成导出，另一个 7.0.2 静态构建缺少 drawtext。仅通过普通导入自检无法确认水印能力。
+- 历史录像按原始时间戳编码，FFmpeg 6 使用 -filter_script:v 读取时间轴文件，新版本沿用 -/filter:v。字体配置同时作用于 Worker 导出和调阅。改配置后重启 Worker。
+- 以末行 watermark_verified 为准。模拟账号先获授权，再导出成品，调查账号上传成品、提取唯一编号并核对档案。打开保存的 MP4，人工检查左下角中文、编号及签发时间。签发时间与录像拍摄时间分开核对。
+- 首轮双水印样片编号 8e694f8a，抽帧确认中文可读。加入预检后复测编号 5b1c5234，查档通过。每次运行会生成新编号。下一步仍需在学校服务器验证常驻服务、重启恢复、性能和真实设备导入。

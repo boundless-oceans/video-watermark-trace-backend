@@ -100,6 +100,7 @@ class Settings(BaseModel):
     videoseal_model: Path | None = None
     videoseal_device: Literal["auto", "cpu"] = "auto"
     videoseal_experimental_cpu_cache: Annotated[bool, Field(strict=True)] = False
+    visible_watermark_font: Path | None = None
     visible_watermark_text: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)] = "授权调阅"
 
     @field_validator("nvr_devices")
@@ -141,6 +142,7 @@ def load_settings() -> Settings:
     for key, variable in (
         ("data_dir", "VWT_DATA_DIR"), ("ffmpeg", "VWT_FFMPEG"), ("ffprobe", "VWT_FFPROBE"),
         ("videoseal_model", "VWT_VIDEOSEAL_MODEL"),
+        ("visible_watermark_font", "VWT_VISIBLE_WATERMARK_FONT"),
         ("hcnet_sdk_dir", "VWT_HCNET_SDK_DIR"),
     ):
         if variable in os.environ:

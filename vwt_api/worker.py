@@ -103,6 +103,7 @@ def prepare_export(
         engine.embed(
             job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
+            font_file=settings.visible_watermark_font if visible else None,
             probe_timeout_seconds=settings.probe_timeout_seconds,
             preserve_timestamps=job.historical_recording,
         )
@@ -144,6 +145,7 @@ def prepare_playback_copy(
         output = staging / "marked.mp4"
         started = perf_counter()
         engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                     font_file=settings.visible_watermark_font,
                      visible_text=visible_stamp(settings.visible_watermark_text, trace_id, reserved_at, "调阅"),
                      probe_timeout_seconds=settings.probe_timeout_seconds, preserve_timestamps=True)
         log_event("playback_embedding_finished", session_id=session_id,

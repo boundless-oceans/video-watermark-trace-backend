@@ -66,6 +66,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `playback_session_ttl_minutes` | `30` | 调阅会话自申请起的有效分钟数，取值 1 至 1440。 |
 | `ffmpeg` | `ffmpeg` | 执行器解码和导出视频用的工具，可写绝对路径或 PATH 上的命令名。 |
 | `ffprobe` | `ffprobe` | 探测工具，可写绝对路径，也可使用 PATH 上的命令名。 |
+| `visible_watermark_font` | `null` | 导出和调阅的显性水印字体文件，建议填写支持中文的绝对路径。可用 `VWT_VISIBLE_WATERMARK_FONT` 覆盖。留空沿用平台默认选择。详见 [Linux 验收](docs/design/Linux部署与验收计划.md)。 |
 | `ffmpeg_threads` | `0` | 水印导出及提取使用的视频编解码线程数；`0` 沿用 FFmpeg 自动行为，正整数限制视频编解码线程。 |
 | `ffmpeg_filter_threads` | `0` | 水印处理简单滤镜的线程数；`0` 沿用 FFmpeg 自动行为，正整数限制滤镜线程。 |
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |

@@ -37,6 +37,7 @@ class WorkerReadbackTests(unittest.TestCase):
         def embed(input_path, output_path, *args, **kwargs):
             self.assertEqual(input_path, source)
             self.assertEqual(kwargs["preserve_timestamps"], historical)
+            self.assertEqual(kwargs["font_file"], data_dir / "test.ttf" if visible else None)
             self.assertEqual(kwargs["visible_text"], "授权调阅 | 31f4e1bf\n导出签发 2027-01-01 00:01:02 北京时间"
                              if visible else None)
             output_path.write_bytes(b"encoded video")
@@ -46,7 +47,8 @@ class WorkerReadbackTests(unittest.TestCase):
             patch("vwt_watermark.media.probe_video", return_value=SimpleNamespace(duration_seconds=seconds)),
         ):
             outcome = prepare_export(
-                job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum), engine,
+                job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum,
+                              visible_watermark_font=data_dir / "test.ttf"), engine,
                 ffmpeg="ffmpeg", ffprobe="ffprobe",
             )
         windows = [call.kwargs.get("time_span") for call in extract.call_args_list]

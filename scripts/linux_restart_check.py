@@ -56,6 +56,8 @@ def exercise(root, settings, origin, ca):
         visible_watermark_font=str(settings.visible_watermark_font))), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("VWT_")}
     env.update(VWT_CONFIG=str(config), VWT_NVR_SIM_USERNAME=sim.USER, VWT_NVR_SIM_PASSWORD=sim.PASSWORD)
+    for role in ("api", "worker"):
+        subprocess.run([sys.executable, "-m", "scripts.linux_preflight", role], env=env, check=True, timeout=60)
     sock = root / "api.sock"
     with ExitStack() as stack:
         def launch(module, *args):

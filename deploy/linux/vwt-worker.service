@@ -1,0 +1,25 @@
+[Unit]
+Description=Video Watermark Trace Worker
+After=network.target
+
+[Service]
+Type=exec
+User=vwt
+Group=vwt
+WorkingDirectory=/opt/vwt
+Environment=VWT_CONFIG=/etc/vwt/config.yml
+EnvironmentFile=-/etc/vwt/secrets.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/opt/vwt/.venv/bin/python -m scripts.linux_preflight worker
+ExecStart=/opt/vwt/.venv/bin/python -m vwt_api.worker
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vwt
+
+[Install]
+WantedBy=multi-user.target

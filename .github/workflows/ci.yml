@@ -27,6 +27,13 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Run regression tests
         run: python -m unittest discover -s tests -v
+      - name: Verify systemd templates with the runner Python
+        if: runner.os == 'Linux'
+        run: |
+          units=$(mktemp -d)
+          cp deploy/linux/*.service "$units/"
+          sed -i "s|/opt/vwt/.venv/bin/python|$(command -v python)|g" "$units"/*.service
+          systemd-analyze verify "$units"/*.service
       - name: Verify synthetic NVR import on Linux
         if: runner.os == 'Linux'
         run: |

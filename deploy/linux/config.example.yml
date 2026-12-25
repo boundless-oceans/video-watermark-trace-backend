@@ -1,0 +1,12 @@
+# Example for the two systemd units. Install outside the checkout.
+auth_mode: local
+data_dir: /var/lib/vwt/data
+recordings_root: /var/lib/vwt/recordings
+videoseal_device: cpu
+videoseal_model: /opt/vwt/models/y_256b_img.jit
+visible_watermark_font: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+ffmpeg: /usr/bin/ffmpeg
+ffprobe: /usr/bin/ffprobe
+ffmpeg_threads: 2
+ffmpeg_filter_threads: 1
+nvr_devices: []

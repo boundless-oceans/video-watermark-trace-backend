@@ -68,3 +68,44 @@ python -m scripts.linux_restart_check
 只有末行核验成功且进程退出码为 0 才算完成。中断后 Worker 重新处理原任务，耗时包含重启和复查。该测试覆盖进程级恢复，尚需在目标服务器单独验证开机自启、备份恢复和断电场景。
 
 WSL Ubuntu 22.04 实测通过。第二轮 Worker 报告恢复 1 项，重复导入与授权复查通过，溯源编号 98fcca57。
+
+## 使用 systemd 管理 API 和 Worker
+
+模板位于 [deploy/linux](../../deploy/linux)。适用于使用 systemd 的 Linux CPU 服务器。API 默认仅监听本机 127.0.0.1 的 8000 端口。两个服务可独立重启，每个数据目录只启动一个 Worker。以下步骤在目标服务器执行。当前 WSL 使用 init，已用 systemd 249 替换临时副本的 Python 路径做静态校验，独立进程预检和恢复验收通过，编号 955c95ca。开机自启与异常自动拉起留待实际服务器验证。
+
+### 首次安装
+
+1. 将干净的后端副本放在 /opt/vwt，在该目录准备 .venv、Python 依赖及 models/y_256b_img.jit。按前文验证 CPU 版 PyTorch、FFmpeg、FFprobe 与中文字体。程序、虚拟环境和模型应允许服务账号读取并执行所需程序。
+2. 若尚无 vwt 服务用户，可用下面的命令创建。首次安装配置，已有配置先保留。
+
+~~~bash
+cd /opt/vwt
+sudo useradd --system --user-group --home-dir /var/lib/vwt --shell /usr/sbin/nologin vwt
+sudo install -d -m 0750 -o root -g vwt /etc/vwt
+sudo install -d -m 0700 -o vwt -g vwt /var/lib/vwt /var/lib/vwt/data /var/lib/vwt/recordings
+sudo install -m 0640 -o root -g vwt deploy/linux/config.example.yml /etc/vwt/config.yml
+~~~
+
+3. 按实际安装位置编辑 /etc/vwt/config.yml。模板只允许写入 /var/lib/vwt 和服务私有临时目录，录像库与数据目录应保持分离。模型与字体放在 /home 之外。设备列表初始为空。接入时按后端说明填写设备与轨道，凭证仅存放在 /etc/vwt/secrets.env，每行一个环境变量赋值，由 root 管理，权限 0600。该文件只放凭证，避免覆盖 VWT_CONFIG、数据目录或模型路径。
+4. 在 /opt/vwt 下运行预检。首次部署还需按 README 创建本地个人账号，使用同一个服务用户和配置。预检会短暂创建并清理空目录，Worker 另用一帧合成视频测试中文叠字与编码。模型权重由正式 Worker 启动时加载。
+
+~~~bash
+sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight api
+sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight worker
+sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m vwt_api.account_cli
+sudo install -m 0644 deploy/linux/vwt-{api,worker}.service /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/vwt-{api,worker}.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vwt-api vwt-worker
+~~~
+
+### 日常检查与停用
+
+~~~bash
+systemctl is-enabled vwt-api vwt-worker
+systemctl is-active vwt-api vwt-worker
+curl --fail http://127.0.0.1:8000/api/v1/health
+sudo journalctl -u vwt-api -u vwt-worker -n 50 --no-pager
+~~~
+
+同时核对 API 健康响应和 Worker 的 ready 日志。两个服务异常退出时等待五秒重启，手动停止后保持停止。若预检持续失败，先停用有问题的服务、核对日志并修正配置。改配置后用 sudo systemctl restart vwt-api vwt-worker 重启，更新单元文件后先执行 sudo systemctl daemon-reload。计划停机前等待在途任务结束。撤销自启并停止可用 sudo systemctl disable --now vwt-api vwt-worker，数据与录像保留。

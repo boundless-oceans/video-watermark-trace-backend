@@ -59,11 +59,32 @@ class DownloadTests(unittest.TestCase):
         with open_database(self.settings.data_dir) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 0)
 
-    def run_import(self, handler, progress=None):
+    def run_import(self, handler, progress=None, diagnostics=False):
         client = httpx.Client(base_url="https://nvr.test", transport=httpx.MockTransport(handler))
         with patch.object(httpx, "Client", return_value=client):
             return api.run("https://nvr.test", "test", "secret", None, 5, self.query,
-                           import_settings=self.settings, camera="LAB-01", progress=progress)
+                           import_settings=self.settings, camera="LAB-01", progress=progress, diagnostics=diagnostics)
+
+    def test_diagnostics_reject_bad_headers_without_reading_or_echoing_them(self):
+        def unread():
+            self.fail("unexpected body read")
+            yield b""
+
+        for headers, reason in [
+            ({}, "missing_length"),
+            ({"Connection": "Close"}, "close_delimited"),
+            ({"Content-Length": "secret"}, "malformed_length"),
+            ({"Content-Length": "0"}, "empty"),
+            ({"Content-Length": "999999999999"}, "declared_over_limit"),
+            ({"Transfer-Encoding": "secret"}, "unsupported_transfer"),
+            ({"Transfer-Encoding": "chunked", "Content-Length": "1"}, "conflicting_headers"),
+        ]:
+            with self.subTest(reason=reason), patch.object(api, "_search", return_value={self.query: {URI}}):
+                result = self.run_import(lambda _: httpx.Response(
+                    200, headers=headers, stream=httpx.ByteStream(unread())), diagnostics=True)
+                self.assertEqual(result["size_reason"], reason)
+                self.assertNotIn("secret", str(result))
+                self.assert_empty()
 
     def test_progress_counts_bytes_and_limits_refresh(self):
         size = 3 * 65536

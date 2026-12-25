@@ -37,6 +37,14 @@ class ProbeError(Exception):
     pass
 
 
+class DownloadSizeError(ProbeError):
+    def __init__(self, reason, limit, declared=None):
+        super().__init__("invalid_download_size")
+        self.details = {"size_reason": reason, "limit_bytes": limit}
+        if declared is not None:
+            self.details["declared_bytes"] = declared
+
+
 class InsufficientSpace(ProbeError):
     def __init__(self, location, required, free):
         super().__init__("insufficient_disk_space")
@@ -247,12 +255,15 @@ def _download_length(headers, limit: int) -> int | None:
         # httpx verifies the terminating chunk. A bare disconnect cannot prove completion.
         if transfer.strip().lower() == "chunked" and length is None:
             return None
-        raise ProbeError("invalid_download_size")
+        raise DownloadSizeError("conflicting_headers" if length is not None else "unsupported_transfer", limit)
+    if length is None:
+        close = "close" in [v.strip().lower() for v in headers.get("connection", "").split(",")]
+        raise DownloadSizeError("close_delimited" if close else "missing_length", limit)
     if not length or not length.isascii() or not length.isdecimal() or len(length) > 20:
-        raise ProbeError("invalid_download_size")
+        raise DownloadSizeError("malformed_length", limit)
     size = int(length)
     if not 0 < size <= limit:
-        raise ProbeError("invalid_download_size")
+        raise DownloadSizeError("empty" if size == 0 else "declared_over_limit", limit, size)
     return size
 
 
@@ -313,7 +324,7 @@ class IsapiRecorder:
                         self.progress(0, expected, 0.0)
                     for chunk in response.iter_raw(chunk_size=65536):
                         if expected is None and out.tell() + len(chunk) > limit:
-                            raise ProbeError("invalid_download_size")
+                            raise DownloadSizeError("stream_over_limit", limit)
                         if expected is not None and out.tell() + len(chunk) > expected:
                             raise ProbeError("incomplete_download")
                         out.write(chunk)
@@ -354,7 +365,7 @@ def _connection_status(exc: httpx.ConnectError) -> str:
 
 
 def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None,
-        selection_only=False):
+        selection_only=False, diagnostics=False):
     recorder = None
     stage = "certificate"
 
@@ -403,6 +414,8 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         return failure("incomplete_response")
     except InsufficientSpace as exc:
         return failure(str(exc)) | exc.details
+    except DownloadSizeError as exc:
+        return failure(str(exc)) | (exc.details if diagnostics else {})
     except ProbeError as exc:
         return failure(str(exc))
     except httpx.TimeoutException:

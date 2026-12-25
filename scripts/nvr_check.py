@@ -115,6 +115,23 @@ def report(result, query=None):
         return True
     code = result.get("reason", status)
     print("检查未完成，阶段", result["stage"], " 状态", status)
+    if status == "invalid_download_size" and result.get("size_reason"):
+        hints = {
+            "conflicting_headers": "设备同时返回长度和传输编码，无法确定下载边界。",
+            "unsupported_transfer": "设备使用了暂不支持的传输编码。",
+            "close_delimited": "设备标记关闭连接，未提供长度或分块结束标记。",
+            "missing_length": "设备未提供长度或分块传输标记。",
+            "malformed_length": "设备返回的长度格式无效。",
+            "empty": "设备声明录像长度为零。",
+            "declared_over_limit": "设备声明的文件超过上限，已在读取正文前停止。",
+            "stream_over_limit": "分块数据超过上限，已中止接收。",
+        }
+        reason = result["size_reason"]
+        print(hints.get(reason, HINTS[status]), reason)
+        if "declared_bytes" in result:
+            print("声明字节数", result["declared_bytes"], "上限", result["limit_bytes"])
+        print("未入库。请保留以上提示，暂不重复下载。")
+        return False
     if code != status:
         print("原因", code)
     print(HINTS.get(code, "请记录阶段和状态，交由管理员核对设备兼容性。"))

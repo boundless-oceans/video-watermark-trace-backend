@@ -205,14 +205,14 @@ def search_recordings(client, query):
     return search_result(query, _search(client, query))
 
 
-def _selected_body(matches, host, segment):
+def _selected_body(matches, host, segment, *, time_only=False):
     if segment not in matches:
         raise ProbeError("exact_segment_required")
     candidates = matches[segment]
     if len(candidates) != 1:
         raise ProbeError("ambiguous_recording")
     uri, = candidates
-    return _download_body(uri, host, segment)
+    return _download_body(uri, host, segment, time_only=time_only)
 
 
 def check_selection(client, query):
@@ -230,7 +230,7 @@ def check_selection(client, query):
     return result
 
 
-def _download_body(uri, host, segment):
+def _download_body(uri, host, segment, *, time_only=False):
     if not uri or len(uri) > 4096 or not uri.isprintable():
         raise ProbeError("invalid_playback_uri")
     parsed = urlsplit(uri)
@@ -239,10 +239,24 @@ def _download_body(uri, host, segment):
             or parsed.fragment or parsed.path.rstrip("/").lower() not in (track_path, "/isapi" + track_path)):
         raise ProbeError("invalid_playback_uri")
     params = parse_qs(parsed.query, keep_blank_values=True)
+    bounds = []
     for key, instant in (("starttime", segment.start), ("endtime", segment.end)):
         compact = instant.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         if key in params and params[key] not in ([_utc(instant)], [compact]):
             raise ProbeError("playback_time_mismatch")
+        if time_only:
+            if instant.microsecond:
+                raise ProbeError("playback_time_mismatch")
+            bounds.append(f"{key}={compact}")
+    if time_only:
+        # Some file-oriented indexes include the entire backing file in the URI.
+        # Never discard unknown vendor parameters or silently retry a download.
+        if params.keys() - {"starttime", "endtime", "name", "size"}:
+            raise ProbeError("unsupported_playback_parameters")
+        timed_uri = parsed._replace(query="&".join(bounds)).geturl()
+        if timed_uri == uri:
+            raise ProbeError("already_time_only")
+        uri = timed_uri
     root = ET.Element("downloadRequest", version="1.0", xmlns="http://www.isapi.org/ver20/XMLSchema")
     ET.SubElement(root, "playbackURI").text = uri
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -281,8 +295,9 @@ def _show_progress(received: int, total: int | None, elapsed: float) -> None:
 
 
 class IsapiRecorder:
-    def __init__(self, client, settings, progress=None):
+    def __init__(self, client, settings, progress=None, *, time_only=False):
         self.client = client
+        self.time_only = time_only
         self.settings = settings
         self.progress = progress
         self.matches = {}
@@ -302,7 +317,7 @@ class IsapiRecorder:
         limit = min(MAX_FILE_BYTES, self.settings.nvr_download_limit_mib * 1024**2)
 
         self.stage = "selection"
-        body = _selected_body(self.matches, self.client.base_url.host, segment)
+        body = _selected_body(self.matches, self.client.base_url.host, segment, time_only=self.time_only)
         headers = {"Content-Type": "application/xml", "Accept-Encoding": "identity"}
         self.stage = "storage"
         with TemporaryDirectory(dir=self.settings.data_dir) as tmp:
@@ -365,7 +380,7 @@ def _connection_status(exc: httpx.ConnectError) -> str:
 
 
 def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None,
-        selection_only=False, diagnostics=False):
+        selection_only=False, diagnostics=False, time_only=False):
     recorder = None
     stage = "certificate"
 
@@ -389,7 +404,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
                 if query is None:
                     return inspect_device(client, on_channels=reading_channels)
                 return search_recordings(client, query)
-            recorder = IsapiRecorder(client, import_settings, progress)
+            recorder = IsapiRecorder(client, import_settings, progress, time_only=time_only)
             recordings.initialize_recordings(import_settings.data_dir)
             try:
                 entry = import_segment(recorder, query, import_settings.data_dir,

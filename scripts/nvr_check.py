@@ -16,6 +16,8 @@ from vwt_api.nvr_tls import client_context
 
 
 HINTS = {
+    "already_time_only": "原地址已按相同起止时间请求，未重复下载。",
+    "unsupported_playback_parameters": "回放地址含其他设备参数，未改写或下载。",
     "exact_segment_required": "请核对录像索引是否存在起止完全一致的单段。",
     "ambiguous_recording": "同一时段对应多个下载地址，无法唯一选择。",
     "invalid_playback_uri": "下载地址缺失或设备、轨道、地址格式不匹配。请勿发送原始地址。",

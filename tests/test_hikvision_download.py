@@ -59,11 +59,45 @@ class DownloadTests(unittest.TestCase):
         with open_database(self.settings.data_dir) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recordings").fetchone()[0], 0)
 
-    def run_import(self, handler, progress=None, diagnostics=False):
+    def run_import(self, handler, progress=None, diagnostics=False, time_only=False):
         client = httpx.Client(base_url="https://nvr.test", transport=httpx.MockTransport(handler))
         with patch.object(httpx, "Client", return_value=client):
             return api.run("https://nvr.test", "test", "secret", None, 5, self.query,
-                           import_settings=self.settings, camera="LAB-01", progress=progress, diagnostics=diagnostics)
+                           import_settings=self.settings, camera="LAB-01", progress=progress,
+                           diagnostics=diagnostics, time_only=time_only)
+
+    def test_time_only_keeps_verified_bounds_and_size_limit(self):
+        file_uri = URI + "&name=sample&size=1064678060"
+        self.settings = self.settings.model_copy(update={"nvr_download_limit_mib": 32})
+        sent = []
+
+        def download(request):
+            sent.append(ET.fromstring(request.content).findtext("{*}playbackURI"))
+            return httpx.Response(200, headers={"Content-Length": "1064678060"}, stream=httpx.ByteStream(b""))
+
+        with patch.object(api, "_search", return_value={self.query: {file_uri}}):
+            for mode in (False, True):
+                result = self.run_import(download, diagnostics=True, time_only=mode)
+                self.assertEqual(result["size_reason"], "declared_over_limit")
+                self.assertEqual(result["limit_bytes"], 33554432)
+                self.assert_empty()
+        self.assertEqual(sent, [file_uri, URI])
+
+    def test_time_only_never_relaxes_selection_or_repeats_identical_request(self):
+        for candidates, reason in [
+            ({URI}, "already_time_only"),
+            ({URI + "&token=private"}, "unsupported_playback_parameters"),
+            ({URI + "&name=x", URI + "&name=y"}, "ambiguous_recording"),
+            ({URI.replace("000006Z", "000007Z") + "&size=9"}, "playback_time_mismatch"),
+            ({URI.replace("101/", "102/") + "&name=x"}, "invalid_playback_uri"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(api.ProbeError, reason):
+                api._selected_body({self.query: candidates}, "nvr.test", self.query, time_only=True)
+
+    def test_time_only_uses_exact_index_times_when_file_uri_omits_them(self):
+        uri = URI.split("?")[0] + "?name=sample&size=1234"
+        body = api._selected_body({self.query: {uri}}, "nvr.test", self.query, time_only=True)
+        self.assertEqual(ET.fromstring(body).findtext("{*}playbackURI"), URI)
 
     def test_diagnostics_reject_bad_headers_without_reading_or_echoing_them(self):
         def unread():

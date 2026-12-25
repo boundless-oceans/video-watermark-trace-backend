@@ -168,7 +168,7 @@ def _capture_paths(decode, paths, write, *, worker_pid=None, target_only=False):
     for label, path in paths.items():
         aliases[str(path).lower()] = label
         if device:
-            aliases[(device + str(path)[2:]).lower()] = label
+            aliases[(device + str(path)[len(path.drive):]).lower()] = label
     events = []
     counts = {"Create": 0, "CreateNewFile": 0, "Close": 0, "Write": 0, "NameCreate": 0, "NameDelete": 0}
 

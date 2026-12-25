@@ -48,6 +48,7 @@ class ProbeTests(unittest.TestCase):
             sdk.inspect_sdk(self.lib)
         self.lib.NET_DVR_Cleanup.assert_called_once_with()
 
+    @patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True)
     @patch.object(sdk.sys, "platform", "win32")
     @patch.object(sdk.sysconfig, "get_platform", return_value="win-amd64")
     @patch.object(sdk.subprocess, "run")

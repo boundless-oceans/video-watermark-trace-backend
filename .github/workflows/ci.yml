@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,3 +27,10 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Run regression tests
         run: python -m unittest discover -s tests -v
+      - name: Verify synthetic NVR import on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m scripts.mock_nvr --self-test
+          python -m scripts.mock_nvr --self-test --chunked

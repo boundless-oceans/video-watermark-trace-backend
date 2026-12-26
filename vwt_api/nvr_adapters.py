@@ -31,13 +31,19 @@ class HikvisionIsapi:
     @property
     def source_id(self) -> str:
         # Keep existing queue keys and recording identities valid across upgrades.
+        playback = self.device.rtsp_playback
+        if playback:
+            return f"{self.device.origin}#rtsp:{playback.port}:{playback.clock}"
         return self.device.origin
 
     def search(self, query: Segment) -> dict:
         return self._request(query)
 
     def import_segment(self, query: Segment, *, camera: str, progress: Progress) -> dict:
-        return self._request(query, import_settings=self.settings, camera=camera, progress=progress)
+        options = dict(import_settings=self.settings, camera=camera, progress=progress)
+        if self.device.rtsp_playback:
+            options["playback"] = self.device.rtsp_playback
+        return self._request(query, **options)
 
     def _request(self, query: Segment, **options) -> dict:
         prefix = f"VWT_NVR_{self.device.device_id}_"

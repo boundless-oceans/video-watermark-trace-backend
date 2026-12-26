@@ -296,6 +296,21 @@ nvr_devices:
 
 设备代号使用大写字母开头，后续可包含大写字母、数字和下划线，最多 32 个字符。服务进程从 `VWT_NVR_LAB_A_USERNAME` 和 `VWT_NVR_LAB_A_PASSWORD` 读取该设备的账号密码，其他设备替换变量名中的 `LAB_A`。缺少凭证时返回 `credentials_unavailable`，不会向设备发送请求。
 
+### 海康旧设备按时间回放导入（试用）
+
+默认继续通过 HTTPS 下载文件。若索引可查询，但文件接口只返回整段大文件，可以在受控局域网内为单台设备显式启用短片回放。保留原有 HTTPS 地址、证书校验、账号与轨道授权。设备 origin 需要使用私有 IPv4 地址，回环地址仅用于本机测试。在对应设备的 tracks 同级增加以下配置。
+
+```yaml
+rtsp_playback:
+  clock: utc
+  port: 554
+```
+
+- 时钟必须明确指定。先核对已知录像的画面时间。设备若将带 Z 后缀的时间数字解释为北京时间，选择 utc_plus_8。该选项只改变回放请求的时间数字，索引与登记始终采用申请时段。实际画面可能从较早的关键帧开始，时长通过不能证明画面时钟准确。
+- 回放使用 Digest 认证和未加密的 RTSP/TCP 视频，限受控网络使用。仅获取单路 H.264 或 H.265 视频，无音频。首次试验建议使用 10 秒的空场景。当前限制为 1 至 60 整秒，须与 HTTPS 查询返回的单一完整片段一致。长片段或非精确时段会返回 exact_segment_required。
+- 配置后重启 API 和 Worker。启用、停用、修改端口或时钟会使此前不同配置下的排队任务返回 source_changed。旧任务失败后重新查询并提交。回放失败不会自动改为整文件下载。移除 rtsp_playback 并重启即可恢复原模式。
+- 本地验证运行 `python -m unittest discover -s tests -k hikvision_playback -v`，需 FFmpeg 与 FFprobe。已在 Windows 和 Ubuntu 上验证合成 H.264 入库、时长不符时清理及权限隔离。现场工具曾成功取片，正式 Worker 仍需在实机核对机位、画面时间、编号、导出授权以及水印查档。暂未验证 H.265 实机。
+
 ### NVR 后台导入任务
 
 1. 检查轨道的 `can_import`，仅在值为 `true` 时启用导入。将查询结果中一条完整片段的 `start`、`end` 和原始 `device_id`、`track` 提交至 `POST /api/v1/nvr/imports`。返回 `202` 和 `job_id` 表示任务已受理。无需提交设备地址、账号或回放链接。

@@ -39,5 +39,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m unittest discover -s tests -k hikvision_playback
           python -m scripts.mock_nvr --self-test
           python -m scripts.mock_nvr --self-test --chunked

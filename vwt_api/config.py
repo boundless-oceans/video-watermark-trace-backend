@@ -51,6 +51,12 @@ class NvrTrack(BaseModel):
         return value
 
 
+class RtspPlayback(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    clock: Literal["utc", "utc_plus_8"]
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)] = 554
+
+
 class NvrDevice(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
@@ -59,6 +65,19 @@ class NvrDevice(BaseModel):
     origin: str = Field(repr=False)
     ca: Path | None = Field(default=None, repr=False)
     tracks: tuple[NvrTrack, ...]
+    rtsp_playback: RtspPlayback | None = None
+
+    @model_validator(mode="after")
+    def check_playback_host(self):
+        if self.rtsp_playback:
+            from ipaddress import IPv4Address
+            address = IPv4Address(nvr_endpoint(self.origin).host)
+            if not address.is_loopback and not (
+                address.packed[0] == 10 or address.packed[:2] == bytes([192, 168])
+                or address.packed[0] == 172 and 16 <= address.packed[1] <= 31
+            ):
+                raise ValueError("RTSP playback requires a private IPv4 recorder")
+        return self
 
     @field_validator("origin")
     @classmethod

@@ -356,7 +356,7 @@ class IsapiRecorder:
         return list(self.matches)
 
     def download(self, segment, target):
-        from .assets import MAX_FILE_BYTES, prepare_staged_media
+        from .assets import MAX_FILE_BYTES
 
         limit = min(MAX_FILE_BYTES, self.settings.nvr_download_limit_mib * 1024**2)
 
@@ -400,18 +400,24 @@ class IsapiRecorder:
                         raise ProbeError("incomplete_download")
             if self.progress:
                 self.progress(received, received, monotonic() - started)
-            self.stage = "media"
-            media = prepare_staged_media(raw, self.settings,
-                                         expected_seconds=(segment.end - segment.start).total_seconds())
-            if media.container != "mp4":
-                raise ProbeError("unsupported_container")
-            if media.size > MAX_FILE_BYTES:
-                raise ProbeError("invalid_download_size")
-            self.stage = "storage"
-            _require_space(library, "library", media.size + reserve)
-            with media.path.open("rb") as source:
-                shutil.copyfileobj(source, target)
-            return media.size
+            return self._store_media(segment, raw, target, reserve)
+
+    def _store_media(self, segment, raw, target, reserve):
+        from .assets import MAX_FILE_BYTES, prepare_staged_media
+
+        library = self.settings.recordings_root
+        self.stage = "media"
+        media = prepare_staged_media(raw, self.settings,
+                                     expected_seconds=(segment.end - segment.start).total_seconds())
+        if media.container != "mp4":
+            raise ProbeError("unsupported_container")
+        if media.size > MAX_FILE_BYTES:
+            raise ProbeError("invalid_download_size")
+        self.stage = "storage"
+        _require_space(library, "library", media.size + reserve)
+        with media.path.open("rb") as source:
+            shutil.copyfileobj(source, target)
+        return media.size
 
 
 def _connection_status(exc: httpx.ConnectError) -> str:
@@ -427,7 +433,7 @@ def _connection_status(exc: httpx.ConnectError) -> str:
 
 
 def run(origin, username, password, ca, timeout, query=None, *, import_settings=None, camera=None, progress=None,
-        selection_only=False, diagnostics=False, time_only=False):
+        selection_only=False, diagnostics=False, time_only=False, playback=None):
     recorder = None
     stage = "certificate"
 
@@ -451,7 +457,11 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
                 if query is None:
                     return inspect_device(client, on_channels=reading_channels)
                 return search_recordings(client, query)
-            recorder = IsapiRecorder(client, import_settings, progress, time_only=time_only)
+            if playback:
+                from .hikvision_playback import PlaybackRecorder
+                recorder = PlaybackRecorder(client, import_settings, progress, playback, username, password)
+            else:
+                recorder = IsapiRecorder(client, import_settings, progress, time_only=time_only)
             recordings.initialize_recordings(import_settings.data_dir)
             try:
                 entry = import_segment(recorder, query, import_settings.data_dir,

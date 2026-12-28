@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -37,6 +38,36 @@ class IsapiTests(unittest.TestCase):
         self.assertNotIn("input_ids", result)
         with self.assertRaisesRegex(api.ProbeError, "http_401"):
             self.inspect(CHANNELS, 401)
+
+    def test_final_401_diagnostics_are_opt_in_and_never_retry_authentication(self):
+        client = httpx.Client
+        for path in (api.INFO, api.CHANNELS, api.SEARCH):
+            for diagnostics in (False, True):
+                attempts = []
+
+                def respond(request):
+                    if request.url.path == api.INFO and path == api.CHANNELS:
+                        return httpx.Response(200, text=INFO)
+                    self.assertEqual(request.url.path, path)
+                    attempts.append("Authorization" in request.headers)
+                    return httpx.Response(401, headers={
+                        "WWW-Authenticate": 'Digest realm="private", nonce="private", qop="auth"'
+                    }, text="private")
+
+                query = None
+                if path == api.SEARCH:
+                    query = api.Segment("101", api._time("2026-01-01T00:00:00Z"),
+                                        api._time("2026-01-01T00:00:10Z"))
+                with self.subTest(path=path, diagnostics=diagnostics), patch.object(
+                        httpx, "Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
+                    result = api.run("https://example.test", "private", "private", None, 5, query,
+                                     diagnostics=diagnostics)
+                    self.assertEqual(attempts, [False, True])
+                    self.assertEqual(result.get("reason", result["status"]), "http_401")
+                    self.assertEqual(result["stage"], {api.INFO: "device", api.CHANNELS: "channels",
+                                                       api.SEARCH: "search"}[path])
+                    self.assertNotIn("private", str(result))
+                    self.assertIs(result.get("digest_sent"), True if diagnostics else None)
 
     def test_reject_invalid_responses(self):
         for data in ("<html/>", "<bad", "<!DOCTYPE x><InputProxyChannelList/>",

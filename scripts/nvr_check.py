@@ -138,6 +138,13 @@ def report(result, query=None):
         return False
     if code != status:
         print("原因", code)
+    if code == "http_401" and "digest_sent" in result:
+        if result["digest_sent"]:
+            print("已发送 Digest 认证，设备仍返回 401。请核对设备端的登录日志和账号状态。")
+        else:
+            print("本次请求未发送 Digest 认证。请核对设备提供的认证方式。")
+        print("已停止，请勿连续尝试。")
+        return False
     print(HINTS.get(code, "请记录阶段和状态，交由管理员核对设备兼容性。"))
     return False
 
@@ -198,12 +205,12 @@ def main():
         if not password:
             return 0
         args = (origin, username, password, ca, timeout)
-        if not report(api.run(*args, query), query):
+        if not report(api.run(*args, query, diagnostics=True), query):
             return 1
         if mode == "1":
             print("仅在获准查询历史录像时继续。")
             query = read_window()
-            if query and not report(api.run(*args, query), query):
+            if query and not report(api.run(*args, query, diagnostics=True), query):
                 return 1
         return 0
     except (KeyboardInterrupt, EOFError):

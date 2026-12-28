@@ -135,8 +135,32 @@ class FieldCheckTests(unittest.TestCase):
                     code, text = self.invoke(["1", origin, pem, mock_nvr.USER], "wrong-password")
                     self.assertEqual(code, 1)
                     self.assertIn(expected, text)
+                    if expected == "http_401":
+                        self.assertIn("已发送 Digest 认证", text)
+                        self.assertNotIn(mock_nvr.REALM, text)
                     for private in (origin, str(ca), "wrong-password"):
                         self.assertNotIn(private, text)
+
+    def test_final_401_without_digest_stops_before_followup(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.url.path)
+            return httpx.Response(401, headers={"WWW-Authenticate": 'Basic realm="private"'},
+                                  text="sensitive response")
+
+        client = httpx.Client
+        for mode, steps, endpoint in (("1", [], nvr_check.api.INFO),
+                                      ("2", ["101", "2026-01-01 08:00:00"], nvr_check.api.SEARCH)):
+            calls.clear()
+            with self.subTest(mode=mode), patch("httpx.Client", side_effect=lambda **kw: client(
+                    transport=httpx.MockTransport(respond), **kw)):
+                code, text = self.invoke([mode, "https://example.test", "", *steps, "operator"])
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, [endpoint])
+                self.assertIn("未发送 Digest 认证", text)
+                for value in ("private", "sensitive", "operator", "test-password"):
+                    self.assertNotIn(value, text)
 
     @patch("scripts.nvr_check.api.run")
     def test_coverage_clips_merges_and_preserves_gaps(self, run):
@@ -162,7 +186,7 @@ class FieldCheckTests(unittest.TestCase):
         query = run.call_args.args[-1]
         self.assertEqual(nvr_check.api._utc(query.start), "2025-12-31T23:59:45Z")
         self.assertEqual(nvr_check.api._utc(query.end), "2026-01-01T00:00:45Z")
-        self.assertFalse(run.call_args.kwargs)
+        self.assertEqual(run.call_args.kwargs, {"diagnostics": True})
 
     def test_clock_offset_crosses_midnight_in_both_directions(self):
         for phone, recorder, event, expected in (

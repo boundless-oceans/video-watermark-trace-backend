@@ -37,6 +37,15 @@ class ProbeError(Exception):
     pass
 
 
+class AuthenticationRejected(ProbeError):
+    """Only the final response after HTTPX's normal challenge exchange reaches _read."""
+
+    def __init__(self, response):
+        super().__init__("http_401")
+        # Retain no challenge, request, response body, or credential material.
+        self.digest_sent = response.request.headers.get("Authorization", "").startswith("Digest ")
+
+
 class DownloadRejected(ProbeError):
     def __init__(self, response):
         super().__init__(f"http_{response.status_code}")
@@ -102,6 +111,8 @@ def _read(client, path, expected, body=None):
     if body is not None:
         headers["Content-Type"] = "application/xml; charset=utf-8"
     with client.stream("GET" if body is None else "POST", path, headers=headers, content=body) as response:
+        if response.status_code == 401:
+            raise AuthenticationRejected(response)
         if response.status_code != 200:
             raise ProbeError(f"http_{response.status_code}")
         data = bytearray()
@@ -144,7 +155,7 @@ def download_capabilities(client):
     return supported("isSupportDownloadbyTime"), supported("isSupportDownloadbyFileName")
 
 
-def inspect_device(client, *, on_channels=None):
+def inspect_device(client, *, on_channels=None, diagnostics=False):
     info = _read(client, INFO, "DeviceInfo")
     result = {"model": _field(info, "model"), "firmware": _field(info, "firmwareVersion")}
     if on_channels:
@@ -160,6 +171,8 @@ def inspect_device(client, *, on_channels=None):
                 raise ProbeError("invalid_channel_id")
             ids.add(int(value))
     except ProbeError as exc:
+        if diagnostics and isinstance(exc, AuthenticationRejected):
+            result["digest_sent"] = exc.digest_sent
         return {**result, "status": "channels_unavailable", "reason": str(exc), "stage": "channels"}
     return {**result, "status": "read_complete", "input_ids": sorted(ids)}
 
@@ -455,7 +468,7 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
                 return check_selection(client, query)
             if import_settings is None:
                 if query is None:
-                    return inspect_device(client, on_channels=reading_channels)
+                    return inspect_device(client, on_channels=reading_channels, diagnostics=diagnostics)
                 return search_recordings(client, query)
             if playback:
                 from .hikvision_playback import PlaybackRecorder
@@ -488,6 +501,8 @@ def run(origin, username, password, ca, timeout, query=None, *, import_settings=
         return failure(str(exc)) | exc.details
     except (DownloadSizeError, DownloadRejected) as exc:
         return failure(str(exc)) | (exc.details if diagnostics else {})
+    except AuthenticationRejected as exc:
+        return failure(str(exc)) | ({"digest_sent": exc.digest_sent} if diagnostics else {})
     except ProbeError as exc:
         return failure(str(exc))
     except httpx.TimeoutException:

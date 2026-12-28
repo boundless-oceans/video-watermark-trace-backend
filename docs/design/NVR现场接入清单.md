@@ -100,7 +100,8 @@ python -m vwt_api.hikvision_isapi $nvr @tlsArgs --track $track --start $start --
 | `missing_time_zone` | 设备返回的片段时间未标明时区。暂停导入，核对固件返回的是 UTC 还是本地时间。向导的 T 换算仅处理时钟偏差。 |
 | `search_id_mismatch` | 返回的查询编号与请求不符，停止使用该页结果。编号允许大小写变化或外层一对花括号。 |
 | `channels_unavailable` | 保留型号、固件和 `reason`，请管理员核对通道读取权限。 |
-| `http_401`、`http_403` | 停止尝试，记录 `stage`，由管理员确认认证方式和权限。 |
+| `http_401` | 停止尝试，记录阶段和向导的 Digest 提示。未发送时核对设备支持的认证方式，已发送仍被拒绝时核对设备登录日志、账号状态和权限。单凭 401 无法确定密码有误。 |
+| `http_403` | 停止尝试，记录 `stage`，由管理员确认该操作的权限。 |
 | `connect_failed`、`timeout` | 请管理员核对测试网络与指定端口的可达性。 |
 | `tls_handshake_failed` | TLS 握手失败，请管理员核对端口是否提供 HTTPS、设备与客户端支持的 TLS 版本。保留现有安全设置。 |
 | `tls_failed`、`ca_unavailable` 或设备仅支持 HTTP | 核对证书、主机名和接入条件。当前工具要求 HTTPS，不跳过证书校验。 |

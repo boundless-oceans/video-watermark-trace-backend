@@ -17,7 +17,14 @@ class VideoTimeline:
     def write_filter(self, path: Path, sample_aspect_ratio: Fraction) -> None:
         with path.open("w", encoding="ascii") as stream:
             stream.write(f"settb=1/{self.timescale},setpts='")
-            self._write_lookup(stream, 0, len(self.timestamps))
+            # Use exact packet ticks, never the reported average frame rate.
+            # probe_timeline bounds every tick within FFmpeg's exact integer range.
+            ticks = self.timestamps
+            step = ticks[1] - ticks[0] if len(ticks) > 1 else 0
+            if step > 0 and all(tick == ticks[0] + index * step for index, tick in enumerate(ticks)):
+                stream.write(f"{ticks[0]}+N*{step}")
+            else:
+                self._write_lookup(stream, 0, len(ticks))
             stream.write(f"',setsar={sample_aspect_ratio}")
 
     def _write_lookup(self, stream: TextIO, start: int, end: int) -> None:

@@ -47,10 +47,16 @@ class PreflightTests(unittest.TestCase):
     def test_timeline_checks_spacing_and_final_duration(self, probe, encoder, run, timeline):
         probe.return_value.frame_bytes = 12
         tools = {"ffprobe": "ffprobe", "ffmpeg": "ffmpeg"}
-        timeline.return_value = VideoTimeline(1000, (0, 40, 120), 40)
+        variable = VideoTimeline(1000, (0, 40, 120), 40)
+        constant = VideoTimeline(30000, (9000, 10001, 11002), 17)
+        timeline.side_effect = [variable, constant]
         check_timeline(self.root, tools)
         self.assertEqual(run.call_args.kwargs["input"], bytes(36))
-        self.assertEqual(encoder.call_args.kwargs["timeline"], timeline.return_value)
+        self.assertEqual([c.kwargs["timeline"] for c in encoder.call_args_list], [variable, constant])
+        timeline.side_effect = [variable, VideoTimeline(30000, constant.timestamps, 1001)]
+        with self.assertRaisesRegex(ValueError, "constant"):
+            check_timeline(self.root, tools)
+        timeline.side_effect = None
         for result in (VideoTimeline(1000, (0, 40, 80), 40), VideoTimeline(1000, (0, 40, 120), 80)):
             timeline.return_value = result
             with self.assertRaisesRegex(ValueError, "帧时间戳"):

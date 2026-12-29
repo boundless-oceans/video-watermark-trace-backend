@@ -95,7 +95,7 @@ sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux
 
 默认依次检查 API 和 Worker。看到两行“预检通过”并确认退出码为 0 后再继续。单独排查时在命令末尾加 `api` 或 `worker`，systemd 仍按服务分别检查。
 
-Worker 还会用正式编码器把三帧合成画面写成临时 MP4，用 FFprobe 核对帧时间戳为 0、40、120 毫秒，末帧时长为 40 毫秒。若提示时间戳测试失败，请核对配置中的 FFmpeg 和 FFprobe 版本及路径，确认 FFmpeg 支持从文件读取滤镜和 setts。此预检不连接录像机，也不运行模型推理。
+Worker 用正式编码器生成两份三帧临时 MP4。FFprobe 先核对不等间隔的 0、40、120 毫秒时间戳，再核对从 300 毫秒开始、帧间隔为 1001/30000 秒的等间隔样本及其缩短的末帧时长。若提示时间戳测试失败，请核对配置中的 FFmpeg 和 FFprobe 版本及路径，确认 FFmpeg 支持从文件读取滤镜和 setts。此预检不连接录像机，也不运行模型推理。
 
 5. 创建账号并安装服务。
 

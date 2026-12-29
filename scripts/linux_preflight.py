@@ -15,17 +15,18 @@ from vwt_watermark.timeline import VideoTimeline, probe_timeline
 
 
 def check_timeline(directory, tools):
-    """Exercise the production raw RGB encoder with non-uniform frame spacing."""
+    """Exercise both clock encodings, including a nonzero start and short final frame."""
     source = directory / "source.mp4"
-    output = directory / "timed.mp4"
     video = probe_video(source, tools["ffprobe"], timeout_seconds=10)
-    clock = VideoTimeline(1000, (0, 40, 120), 40)
-    command = video_encoder(tools["ffmpeg"], source, output, video,
-                            threads=1, filter_threads=1, timeline=clock)
-    subprocess.run(command, cwd=directory, input=bytes(video.frame_bytes * len(clock.timestamps)),
-                   check=True, capture_output=True, timeout=15)
-    if probe_timeline(output, tools["ffprobe"], timeout_seconds=10) != clock:
-        raise ValueError("帧时间戳或末帧时长不一致")
+    for name, clock in (("variable", VideoTimeline(1000, (0, 40, 120), 40)),
+                        ("constant", VideoTimeline(30000, (9000, 10001, 11002), 17))):
+        output = directory / f"{name}.mp4"
+        command = video_encoder(tools["ffmpeg"], source, output, video,
+                                threads=1, filter_threads=1, timeline=clock)
+        subprocess.run(command, cwd=directory, input=bytes(video.frame_bytes * len(clock.timestamps)),
+                       check=True, capture_output=True, timeout=15)
+        if probe_timeline(output, tools["ffprobe"], timeout_seconds=10) != clock:
+            raise ValueError(f"{name} 帧时间戳或末帧时长不一致")
 
 
 def check(settings, role):

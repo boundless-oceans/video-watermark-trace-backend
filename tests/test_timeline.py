@@ -48,6 +48,21 @@ class VideoTimelineTests(unittest.TestCase):
             VideoTimeline(12288, (512, 73216), 512),
         )
 
+    def test_compact_clock_preserves_offset_fractional_rate_and_short_last_frame(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.txt"
+            ticks = tuple(9000 + i * 1001 for i in range(90000))
+            VideoTimeline(30000, ticks, 17).write_filter(path, Fraction(4, 3))
+            self.assertEqual(path.read_text(encoding="ascii"),
+                             "settb=1/30000,setpts='9000+N*1001',setsar=4/3")
+
+    def test_even_one_late_tick_prevents_constant_step(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.txt"
+            ticks = (*range(0, 10000, 10), 10001)
+            VideoTimeline(1000, ticks, 10).write_filter(path, Fraction(1))
+            self.assertIn(",9990,10001)", path.read_text(encoding="ascii"))
+
     def test_keeps_integer_ticks_in_filter_in_frame_order(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "clock.txt"

@@ -856,6 +856,8 @@ python -m vwt_api.audit --event-type playback_media_requested --resource-id '123
 
 排查副本生成失败时，可用同一会话编号在 Worker 日志中定位 `job_started`、`playback_embedding_finished`、`playback_watermark_readback` 和 `job_finished`。中间两个事件分别记录嵌入和编码耗时、回读方式和耗时。开始和结束事件同时包含任务编号，便于与本机队列查询关联。
 
+排查导出或调阅耗时波动时，先核对 Worker 的 `ready` 事件中 `torch_threads`（PyTorch 实际算子内线程数）、`ffmpeg_threads` 和 `ffmpeg_filter_threads`。嵌入和回读各自记录经过时间 `duration_ms` 和进程 CPU 用时 `process_cpu_ms`。后者包含同进程其他线程的 CPU 用时，不含 FFmpeg 子进程，可能大于经过时间。两者之差不能用作等待时间。对照时使用同一素材、相同水印配置和回读方式。
+
 从调阅水印查到会话编号后，可用下列命令一起查看对应的申请和媒体读取请求。会话关联从本次升级后的新受理申请开始记录，旧申请仍可按录像编号查。
 
 ```powershell

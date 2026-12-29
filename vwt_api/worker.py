@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter, sleep
+from time import perf_counter, process_time, sleep
 
 from vwt_watermark.result import ExtractResult
 from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
@@ -72,6 +72,11 @@ def log_event(event: str, *, level: str = "INFO", **details: str | int | None) -
     }), file=sys.stderr, flush=True)
 
 
+def _stage_times(started: float, cpu_started: float) -> dict[str, int]:
+    return {"duration_ms": round((perf_counter() - started) * 1000),
+            "process_cpu_ms": round((process_time() - cpu_started) * 1000)}
+
+
 def visible_stamp(prefix: str, trace_id: str, reserved_at: str, action: str) -> str:
     """Use the same instant as issued_at, even after queue delays or retries."""
     issued = datetime.fromisoformat(reserved_at.replace("Z", "+00:00"))
@@ -99,7 +104,7 @@ def prepare_export(
     try:
         log_event("embedding_started", job_id=job.job_id, watermark_profile=job.watermark_profile,
                   embedding_device=engine.embedding_device)
-        started = perf_counter()
+        started, cpu_started = perf_counter(), process_time()
         engine.embed(
             job.source, output, bytes.fromhex(job.trace_id),
             ffmpeg=ffmpeg, ffprobe=ffprobe, visible_text=visible,
@@ -107,15 +112,14 @@ def prepare_export(
             probe_timeout_seconds=settings.probe_timeout_seconds,
             preserve_timestamps=job.historical_recording,
         )
-        embedded_at = perf_counter()
         log_event("embedding_finished", job_id=job.job_id, watermark_profile=job.watermark_profile,
-                  embedding_device=engine.embedding_device, duration_ms=round((embedded_at - started) * 1000))
-        started = perf_counter()
+                  embedding_device=engine.embedding_device, **_stage_times(started, cpu_started))
+        started, cpu_started = perf_counter(), process_time()
         verified, method = verify_export_watermark(output, engine, job.trace_id, settings,
                                                    ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("export_watermark_readback", job_id=job.job_id, method=method,
                   outcome="verified" if verified else "rejected",
-                  duration_ms=round((perf_counter() - started) * 1000))
+                  **_stage_times(started, cpu_started))
         if not verified:
             return JobError(code="watermark_verification_failed", message="成品水印回读校验失败，请重新导出。")
         return None
@@ -143,18 +147,18 @@ def prepare_playback_copy(
         source = open_playback_recording(settings.data_dir, root, session_id, account_id)
         media = prepare_media(source, staging, settings)
         output = staging / "marked.mp4"
-        started = perf_counter()
+        started, cpu_started = perf_counter(), process_time()
         engine.embed(media.path, output, payload, ffmpeg=ffmpeg, ffprobe=ffprobe,
                      font_file=settings.visible_watermark_font,
                      visible_text=visible_stamp(settings.visible_watermark_text, trace_id, reserved_at, "调阅"),
                      probe_timeout_seconds=settings.probe_timeout_seconds, preserve_timestamps=True)
         log_event("playback_embedding_finished", session_id=session_id,
-                  duration_ms=round((perf_counter() - started) * 1000))
-        started = perf_counter()
+                  **_stage_times(started, cpu_started))
+        started, cpu_started = perf_counter(), process_time()
         verified, method = verify_export_watermark(output, engine, trace_id, settings, ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("playback_watermark_readback", session_id=session_id, method=method,
                   outcome="verified" if verified else "rejected",
-                  duration_ms=round((perf_counter() - started) * 1000))
+                  **_stage_times(started, cpu_started))
         if not verified:
             raise RuntimeError("Playback watermark verification failed.")
         get_playback_session(settings.data_dir, session_id, account_id)
@@ -261,6 +265,7 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                   recovered_nvr_jobs=recovered_imports,
                   configured_embed_profile=settings.embed_watermark_profile,
                   embedding_device=default_engine.embedding_device,
+                  torch_threads=getattr(sys.modules.get("torch"), "get_num_threads", lambda: None)(),
                   supported_watermark_profiles=",".join((LEGACY_PROFILE.profile_id,
                                                         EXPERIMENTAL_CPU_CACHE_PROFILE.profile_id)),
                   ffmpeg_threads=settings.ffmpeg_threads,

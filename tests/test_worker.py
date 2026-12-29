@@ -118,12 +118,15 @@ class WorkerReadbackTests(unittest.TestCase):
 
     def test_export_logs_embedding_and_readback_durations_separately(self):
         with (patch("vwt_api.worker.log_event") as log,
+              patch("vwt_api.worker.process_time", side_effect=[2, 2.375, 3, 3.25]),
               patch("vwt_api.worker.perf_counter", side_effect=[1, 1.125, 2, 2.5])):
             outcome, kept, _ = self.prepare(8, [readback(TRACE_ID)])
         self.assertIsNone(outcome)
         self.assertTrue(kept)
         events = {call.args[0]: call.kwargs for call in log.call_args_list}
         self.assertEqual(events["embedding_finished"]["duration_ms"], 125)
+        self.assertEqual(events["embedding_finished"]["process_cpu_ms"], 375)
+        self.assertEqual(events["export_watermark_readback"]["process_cpu_ms"], 250)
         self.assertEqual(events["export_watermark_readback"]["duration_ms"], 500)
         self.assertEqual(events["export_watermark_readback"]["method"], "full")
 

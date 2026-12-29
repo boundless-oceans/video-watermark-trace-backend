@@ -9,7 +9,23 @@ from tempfile import TemporaryDirectory
 
 from vwt_api.config import load_settings
 from vwt_api.recordings import validate_recordings_root
+from vwt_watermark.media import probe_video, video_encoder
 from vwt_watermark.profile import verify_checkpoint
+from vwt_watermark.timeline import VideoTimeline, probe_timeline
+
+
+def check_timeline(directory, tools):
+    """Exercise the production raw RGB encoder with non-uniform frame spacing."""
+    source = directory / "source.mp4"
+    output = directory / "timed.mp4"
+    video = probe_video(source, tools["ffprobe"], timeout_seconds=10)
+    clock = VideoTimeline(1000, (0, 40, 120), 40)
+    command = video_encoder(tools["ffmpeg"], source, output, video,
+                            threads=1, filter_threads=1, timeline=clock)
+    subprocess.run(command, cwd=directory, input=bytes(video.frame_bytes * len(clock.timestamps)),
+                   check=True, capture_output=True, timeout=15)
+    if probe_timeline(output, tools["ffprobe"], timeout_seconds=10) != clock:
+        raise ValueError("帧时间戳或末帧时长不一致")
 
 
 def check(settings, role):
@@ -43,28 +59,37 @@ def check(settings, role):
         with TemporaryDirectory() as tmp:
             from vwt_watermark.embed import visible_filter
             overlay = visible_filter(Path(tmp), "导出签发", settings.visible_watermark_font)
-            subprocess.run([tools["ffmpeg"], "-v", "error", "-nostdin", "-f", "lavfi",
-                            "-i", "color=s=320x240:d=0.1", "-vf", overlay, "-fps_mode", "passthrough",
-                            "-frames:v", "1", "-c:v", "libx264", "-f", "null", "-"],
-                           cwd=tmp, check=True, capture_output=True, timeout=15)
+            try:
+                subprocess.run([tools["ffmpeg"], "-v", "error", "-nostdin", "-f", "lavfi",
+                                "-i", "color=s=320x240:d=0.1", "-vf", overlay, "-fps_mode", "passthrough",
+                                "-frames:v", "1", "-c:v", "libx264", "source.mp4"],
+                               cwd=tmp, check=True, capture_output=True, timeout=15)
+            except subprocess.SubprocessError as exc:
+                raise ValueError("合成视频失败，请检查 drawtext、字体、fps_mode 和 libx264") from exc
+            try:
+                check_timeline(Path(tmp).resolve(), tools)
+            except (ValueError, subprocess.SubprocessError) as exc:
+                raise ValueError("录像时间戳测试失败，请核对 FFprobe、FFmpeg 滤镜脚本和 setts 支持") from exc
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=("api", "worker"))
-    role = parser.parse_args().role
+    parser.add_argument("role", choices=("api", "worker", "all"), nargs="?", default="all",
+                        help="默认依次检查 API 和 Worker")
+    requested = parser.parse_args().role
     try:
         settings = load_settings()
     except ValueError:
         print("请检查 VWT_CONFIG 和配置文件内容", file=sys.stderr)
         return 1
-    try:
-        check(settings, role)
-    except (ImportError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"{role} 预检失败", str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-              "请检查目录权限、依赖及 FFmpeg 功能", file=sys.stderr)
-        return 1
-    print(f"{role} 预检通过")
+    for role in (("api", "worker") if requested == "all" else (requested,)):
+        try:
+            check(settings, role)
+        except (ImportError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"{role} 预检失败", str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                  "请检查目录权限、依赖及 FFmpeg 功能", file=sys.stderr)
+            return 1
+        print(f"{role} 预检通过", flush=True)
     return 0
 
 

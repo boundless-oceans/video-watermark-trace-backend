@@ -2,10 +2,12 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from io import StringIO
+from unittest.mock import call, patch
 
-from scripts.linux_preflight import check
+from scripts.linux_preflight import check, check_timeline, main
 from vwt_api.config import Settings
+from vwt_watermark.timeline import VideoTimeline
 
 
 @patch.dict(os.environ, {}, clear=True)
@@ -19,6 +21,40 @@ class PreflightTests(unittest.TestCase):
         self.data.mkdir()
         self.library.mkdir()
         self.settings = Settings(data_dir=self.data, recordings_root=self.library, auth_mode="local")
+
+    @patch("scripts.linux_preflight.check")
+    @patch("scripts.linux_preflight.load_settings")
+    def test_default_checks_both_but_service_can_select_one(self, load, run):
+        load.return_value = self.settings
+        for args, roles in (([], ["api", "worker"]), (["api"], ["api"]), (["worker"], ["worker"])):
+            with self.subTest(args=args), patch("sys.argv", ["preflight", *args]):
+                run.reset_mock()
+                self.assertEqual(main(), 0)
+                self.assertEqual(run.call_args_list, [call(self.settings, role) for role in roles])
+
+    @patch("sys.argv", ["preflight"])
+    @patch("scripts.linux_preflight.load_settings")
+    @patch("scripts.linux_preflight.check", side_effect=[None, ValueError("setts")])
+    def test_worker_failure_fails_combined_check(self, run, load):
+        with patch("sys.stderr", new_callable=StringIO) as errors:
+            self.assertEqual(main(), 1)
+            self.assertIn("worker 预检失败 setts", errors.getvalue())
+
+    @patch("scripts.linux_preflight.probe_timeline")
+    @patch("scripts.linux_preflight.subprocess.run")
+    @patch("scripts.linux_preflight.video_encoder")
+    @patch("scripts.linux_preflight.probe_video")
+    def test_timeline_checks_spacing_and_final_duration(self, probe, encoder, run, timeline):
+        probe.return_value.frame_bytes = 12
+        tools = {"ffprobe": "ffprobe", "ffmpeg": "ffmpeg"}
+        timeline.return_value = VideoTimeline(1000, (0, 40, 120), 40)
+        check_timeline(self.root, tools)
+        self.assertEqual(run.call_args.kwargs["input"], bytes(36))
+        self.assertEqual(encoder.call_args.kwargs["timeline"], timeline.return_value)
+        for result in (VideoTimeline(1000, (0, 40, 80), 40), VideoTimeline(1000, (0, 40, 120), 80)):
+            timeline.return_value = result
+            with self.assertRaisesRegex(ValueError, "帧时间戳"):
+                check_timeline(self.root, tools)
 
     def test_dev_credentials_are_refused(self):
         with self.assertRaisesRegex(ValueError, "local"):

@@ -90,8 +90,16 @@ sudo install -m 0640 -o root -g vwt deploy/linux/config.example.yml /etc/vwt/con
 4. 在 /opt/vwt 下运行预检。首次部署还需按 README 创建本地个人账号，使用同一个服务用户和配置。预检会短暂创建并清理空目录。Worker 预检流式核对 y_256b_img.jit 的 SHA-256，再用一帧合成视频测试中文叠字与编码。若模型校验失败，检查 videoseal_model 指向的文件版本与完整性。正式 Worker 启动时会再次校验并加载模型。API 预检无需读取模型。
 
 ~~~bash
-sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight api
-sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight worker
+sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight
+~~~
+
+默认依次检查 API 和 Worker。看到两行“预检通过”并确认退出码为 0 后再继续。单独排查时在命令末尾加 `api` 或 `worker`，systemd 仍按服务分别检查。
+
+Worker 还会用正式编码器把三帧合成画面写成临时 MP4，用 FFprobe 核对帧时间戳为 0、40、120 毫秒，末帧时长为 40 毫秒。若提示时间戳测试失败，请核对配置中的 FFmpeg 和 FFprobe 版本及路径，确认 FFmpeg 支持从文件读取滤镜和 setts。此预检不连接录像机，也不运行模型推理。
+
+5. 创建账号并安装服务。
+
+~~~bash
 sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m vwt_api.account_cli
 sudo install -m 0644 deploy/linux/vwt-{api,worker}.service /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/vwt-{api,worker}.service

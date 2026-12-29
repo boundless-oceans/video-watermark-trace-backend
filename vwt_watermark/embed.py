@@ -32,6 +32,12 @@ def visible_filter(directory: Path, text: str | None, font_file: Path | None) ->
             "fontsize=h/28:box=1:boxcolor=black@0.6:boxborderw=5:x=12:y=h-th-12")
 
 
+def _rgb_buffer(encoded: torch.Tensor) -> memoryview:
+    """Keep the contiguous RGB storage alive through the blocking pipe write."""
+    rgb = encoded.permute(0, 2, 3, 1).contiguous().numpy()
+    return memoryview(rgb).cast("B")
+
+
 def embed_video(
     source: Path, output: Path, identifier: bytes, checkpoint: Path, *,
     ffmpeg: str, ffprobe: str, visible_text: str | None = None, font_file: Path | None = None,
@@ -94,7 +100,7 @@ def embed_video_with_model(
                 del frames
                 encoded = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
                 del marked
-                writer.stdin.write(encoded.permute(0, 2, 3, 1).contiguous().numpy().tobytes())
+                writer.stdin.write(_rgb_buffer(encoded))
                 del encoded
             writer.stdin.close()
             if not produced:

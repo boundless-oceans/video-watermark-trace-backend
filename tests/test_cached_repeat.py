@@ -65,6 +65,21 @@ class CachedRepeatTests(unittest.TestCase):
                 self.assertTrue(torch.equal(marked, torch.ones_like(frames)))
                 self.assertTrue(torch.all(frames == 1.25))
 
+    def test_pixel_conversion_reuses_only_cache_output_across_groups(self):
+        from vwt_watermark.embed import _encode_pixels
+
+        cache = self.Cache(self.model)
+        with torch.inference_mode():
+            for count in (4, 3, 2, 1):
+                frames = torch.linspace(-.2, 1.2, count * 3 * 256 * 256).reshape(count, 3, 256, 256)
+                original = frames.clone()
+                marked = cache.embed(frames, self.message, True)
+                expected = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
+                self.assertTrue(torch.equal(_encode_pixels(marked, cache), expected))
+                self.assertTrue(torch.equal(marked, expected.float()))
+                _encode_pixels(frames, self.model)
+                self.assertTrue(torch.equal(frames, original))
+
     def test_input_changes_are_rejected_before_cache_is_used(self):
         with torch.inference_mode():
             cache=self.Cache(self.model)

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
+from .cached_repeat import CachedRepeatEmbedder
 from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
 from .profile import LEGACY_PROFILE
@@ -30,6 +31,13 @@ def visible_filter(directory: Path, text: str | None, font_file: Path | None) ->
     (directory / "overlay.txt").write_text(text, encoding="utf-8", newline="\n")
     return (f"drawtext={font}:textfile=overlay.txt:expansion=none:fontcolor=white:"
             "fontsize=h/28:box=1:boxcolor=black@0.6:boxborderw=5:x=12:y=h-th-12")
+
+
+def _encode_pixels(marked: torch.Tensor, model: object) -> torch.Tensor:
+    # Only the cache guarantees fresh, clamped storage even with a custom blender.
+    if type(model) is not CachedRepeatEmbedder:
+        marked = marked.clamp(0, 1)
+    return marked.mul_(255).round_().to(torch.uint8)
 
 
 def _rgb_buffer(encoded: torch.Tensor) -> memoryview:
@@ -98,7 +106,7 @@ def embed_video_with_model(
                     marked = model.embed(frames, message, True)
                 # Release large batches before converting pixels or reading the next batch.
                 del frames
-                encoded = marked.clamp(0, 1).mul_(255).round_().to(torch.uint8)
+                encoded = _encode_pixels(marked, model)
                 del marked
                 writer.stdin.write(_rgb_buffer(encoded))
                 del encoded

@@ -14,6 +14,36 @@ from scripts.compare_cpu_cache import compare, run_task, main, worker
 
 
 class CompareTests(unittest.TestCase):
+    def test_short_windows_use_matched_controls_and_never_upgrade_uncertain_reads(self):
+        from unittest.mock import Mock
+
+        for kind, regular, ids, expected in (
+            ('negative', 'not_detected', [], 'no_candidate'),
+            ('negative', 'not_detected', ['31f4e1bf'], 'unexpected_candidate'),
+            ('embed', 'inconclusive', ['31f4e1bf'], 'inconclusive'),
+            ('embed', 'candidate_found', ['12345678'], 'wrong_or_extra'),
+        ):
+            with self.subTest(kind=kind, ids=ids), TemporaryDirectory() as directory:
+                root = Path(directory)
+                matches = [{'trace_id': '31f4e1bf'}] if regular == 'candidate_found' else []
+                read = Mock(return_value={'original_result': {'decode_status': regular, 'matches': matches},
+                                          'additional_trace_ids': ids})
+                engine = SimpleNamespace(profile_id='test', extract_multi_window=read,
+                                         embed=lambda src, out, *a, **kw: out.write_bytes(b'video'))
+                spec = dict(directory=directory, source='source', model='model', kind=kind, mode='default',
+                            ffmpeg='ffmpeg', ffprobe='ffprobe', duration_seconds=3., timeout_seconds=10,
+                            expected_frames=75, short_windows=True)
+                with patch.dict(sys.modules, {'vwt_watermark.engine': SimpleNamespace(
+                        load_videoseal_engine=lambda *a, **kw: engine)}), \
+                     patch('scripts.compare_cpu_cache.command'), \
+                     patch('scripts.compare_cpu_cache.count_frames', return_value=75):
+                    worker(spec)
+                checks = json.loads((root/'results.json').read_text())['checks']
+                self.assertEqual([c.kwargs['time_span'] for c in read.call_args_list], [(0., 2.), (.5, 2.), (1., 2.)])
+                self.assertEqual([c['status'] for c in checks], [expected]*3)
+                self.assertEqual(checks[0]['additional_trace_ids'], ids)
+                self.assertEqual(checks[0]['reading']['matches'], matches)
+
     def test_worker_and_timeout_recovery_preserve_inconclusive(self):
         engine = SimpleNamespace(profile_id='test', extract=lambda *a,**k: {'decode_status':'inconclusive','matches':[]})
         with TemporaryDirectory() as directory:

@@ -113,7 +113,9 @@ def run_task(command, directory, timeout):
 
 
 def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600, task_timeout=180,
-            sample_resources=False, measure_quality=False, test_transforms=False):
+            sample_resources=False, measure_quality=False, test_transforms=False, short_windows=False):
+    if not isinstance(short_windows, bool):
+        raise ValueError('short_windows must be a boolean.')
     for value in (budget_seconds, task_timeout):
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
             raise ValueError('Budgets must be finite positive seconds.')
@@ -141,7 +143,7 @@ def compare(source, checkpoint, work_dir, ffmpeg, ffprobe, *, budget_seconds=600
         kind = 'embed' if index < 4 else 'negative'
         spec = dict(source=str(source), model=str(checkpoint), ffmpeg=ffmpeg, ffprobe=ffprobe,
                     mode=mode, kind=kind, expected_frames=None, duration_seconds=None,
-                    sample_resources=sample_resources, measure_quality=measure_quality)
+                    sample_resources=sample_resources, measure_quality=measure_quality, short_windows=short_windows)
         report['tasks'].append(dict(name=f'{index+1}-{kind}-{mode}', kind=kind,
                                     status='not_executed', spec=spec))
     if test_transforms:
@@ -270,16 +272,31 @@ def worker(spec):
         result['quality']['seconds'] = time.perf_counter()-start
         save(directory/'results.json', result)
     window = min(2., spec['duration_seconds'])
-    positions = sample_positions(spec['duration_seconds'], window) if spec['kind']=='embed' else [0.]
+    short = spec.get('short_windows', False)
+    positions = sample_positions(spec['duration_seconds'], window) if short or spec['kind']=='embed' else [0.]
     for offset in positions:
+        options = dict(ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'], time_span=(offset, window))
         start = time.perf_counter()
         cpu_start = time.process_time()
-        reading = engine.extract(output, ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'], time_span=(offset, window))
+        if short:
+            observation = engine.extract_multi_window(output, **options)
+            reading = observation['original_result']
+        else:
+            reading = engine.extract(output, **options)
         cpu_seconds = time.process_time()-cpu_start
         elapsed = time.perf_counter()-start
         status = classify_reading(reading, TRACE, negative=spec['kind']=='negative')
+        extra = {}
+        if short:
+            ids = observation['additional_trace_ids']
+            extra = dict(regular_status=status, additional_trace_ids=ids)
+            # A short-only hit cannot rescue a failed regular read. Conflicts veto success.
+            if ids and spec['kind']=='negative':
+                status = 'unexpected_candidate'
+            elif any(identifier != TRACE for identifier in ids):
+                status = 'wrong_or_extra'
         result['checks'].append(dict(status=status, offset_seconds=offset, window_seconds=window,
-                                     read_seconds=elapsed, read_process_cpu_seconds=cpu_seconds, reading=reading))
+                                     read_seconds=elapsed, read_process_cpu_seconds=cpu_seconds, reading=reading, **extra))
         save(directory/'results.json', result)
 
 
@@ -295,6 +312,7 @@ def main():
     parser.add_argument('--sample-resources', action='store_true', help='sample embedding process-tree RSS/CPU; requires benchmark extra')
     parser.add_argument('--measure-quality', action='store_true', help='compute PSNR/SSIM after export; shares task budget')
     parser.add_argument('--test-transforms', action='store_true', help='read clipped/compressed/scaled exports and unmarked controls')
+    parser.add_argument('--short-windows', action='store_true', help='observe short windows and matched controls')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
@@ -309,7 +327,7 @@ def main():
         root = compare(args.source, args.checkpoint, args.work_dir, ffmpeg, ffprobe,
                        budget_seconds=args.budget_seconds, task_timeout=args.task_timeout,
                        sample_resources=args.sample_resources, measure_quality=args.measure_quality,
-                       test_transforms=args.test_transforms)
+                       test_transforms=args.test_transforms, short_windows=args.short_windows)
         print(f'Report directory: {root}', flush=True)
         report = json.loads((root/'results.json').read_text(encoding='utf-8'))
         if report.get('interrupted'):

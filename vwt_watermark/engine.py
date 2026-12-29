@@ -124,7 +124,10 @@ class VideoSealEngine:
 
 
     def extract_multi_window(self, source: Path, *, ffmpeg: str, ffprobe: str,
-                             window_times: bool = False, probe_timeout_seconds: int = 30) -> MultiWindowResult:
+                             window_times: bool = False, probe_timeout_seconds: int = 30,
+                             time_span: tuple[float, float] | None = None) -> MultiWindowResult:
+        if window_times and time_span is not None:
+            raise ValueError("Absolute sample timestamps require a full scan.")
         if self._experimental_payload64:
             raise ValueError("Multi-window extraction requires legacy 32-bit identifiers.")
         from contextlib import nullcontext
@@ -136,6 +139,7 @@ class VideoSealEngine:
             clock = WindowClock(Path(folder) / "samples.txt") if folder else None
             original = extract_video_with_model(
                 source, self._model, ffmpeg=ffmpeg, ffprobe=ffprobe, short_ids=short_ids, clock=clock,
+                time_span=time_span,
                 probe_timeout_seconds=probe_timeout_seconds,
                 ffmpeg_threads=self._ffmpeg_threads, ffmpeg_filter_threads=self._ffmpeg_filter_threads,
             )

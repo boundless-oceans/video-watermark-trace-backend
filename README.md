@@ -996,6 +996,8 @@ python scripts/compare_cpu_cache.py --source 'short.mp4' --checkpoint 'test-medi
 
 先核对汇总中的 `all_recorded_checks_passed` 和各模式的 `checks`，再比较速度。即使所有任务都完成，短窗口也可能出现 `inconclusive`。各模式的 `export_range_seconds` 是有效导出中最长与最短耗时之差，少于两次时为空。原始报告的 `export_process_cpu_seconds` 和各窗口的 `read_process_cpu_seconds` 累计 Python 进程各线程的 CPU 秒数，不含 FFmpeg 子进程。多线程累计值可超过实际耗时，两者之差不能用作等待时长。模型调用细分时间、完整攻击矩阵、长片及标准验收尚未接入。
 
+排查短片时，在上述命令末尾加 `--short-windows`。它在同一次模型回读中额外检查四帧和八帧采样窗口，并对无水印原片使用与成品相同的时间位置。查看 `results.json` 中每项检查的 `regular_status` 和 `additional_trace_ids`。短窗口单独找到预期编号仍保留常规回读的失败或不确定状态。成品出现额外错误编号或原片出现任何编号均判失败。此开关仅用于离线评测，叠加 `--test-transforms` 时转码测试仍按原规则执行。
+
 如需采集资源，先在运行评测的 Python 环境手动安装轻量可选依赖，再加开关：
 
 ```powershell

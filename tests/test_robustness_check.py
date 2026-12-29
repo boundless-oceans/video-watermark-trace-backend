@@ -20,7 +20,7 @@ class RobustnessTests(unittest.TestCase):
             temp_files = []
             engine = Mock()
             def transform(cmd, **kwargs):
-                temp_files.append(Path(cmd[-1]))
+                temp_files.append(kwargs['cwd'] / cmd[-1])
                 self.assertEqual(cmd[cmd.index('-ss')+1], '10.0')
                 marked = cmd[cmd.index('-i')+1] == str(export.resolve())
                 temp_files[-1].write_bytes(b'test')
@@ -42,6 +42,28 @@ class RobustnessTests(unittest.TestCase):
             for call in engine.extract.call_args_list:
                 self.assertEqual(set(call.kwargs), {'ffmpeg','ffprobe'})
                 self.assertEqual(len(call.args), 1)
+
+    def test_edit_suite_applies_filter_and_keeps_uncertain_result(self):
+        engine = Mock()
+        engine.extract.return_value = dict(decode_status='inconclusive', matches=[])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            font = root / 'font.ttc'
+            font.write_bytes(b'font')
+            settings = SimpleNamespace(ffmpeg='ffmpeg', ffprobe='ffprobe', visible_watermark_font=font)
+            for case in checks.EDITS:
+                with self.subTest(case=case[0]), TemporaryDirectory() as work:
+                    dest = Path(work) / 'sample.mp4'
+                    dest.write_bytes(b'mock')
+                    clip = SimpleNamespace(duration_seconds=2, width=854, height=480)
+                    with patch.object(checks.subprocess, 'run') as run, patch.object(checks, 'probe_video', return_value=clip):
+                        row = checks.check_clip(engine, settings, root/'input.mp4', dest,
+                                                10, case, 'abcdef01', False)
+                    cmd = run.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index('-vf') + 1], case[3])
+                    self.assertEqual(run.call_args.kwargs['cwd'], dest.parent)
+                    self.assertEqual((dest.parent / 'subtitle-font').exists(), checks.SUBTITLE in case[3])
+                    self.assertEqual(row['status'], 'inconclusive')
 
     def test_short_transform_does_not_count_as_no_candidate(self):
         settings = SimpleNamespace(ffmpeg='ffmpeg', ffprobe='ffprobe')

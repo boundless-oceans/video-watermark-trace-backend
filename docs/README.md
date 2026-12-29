@@ -27,3 +27,13 @@ python -m scripts.robustness_check export.mp4 original.mp4 abcdef01 docs/private
 每次从指定秒数开始，依次验证 2 秒和 1 秒 H.264 CRF 18、2 秒 CRF 30、2 秒 720p CRF 30、2 秒中心裁剪 CRF 18、2 秒中心裁剪后缩放至 720p CRF 30。中心裁剪保留宽高各约 80%。每项用相同参数处理未加水印原片。片段在临时目录处理，报告不覆盖已有文件。
 
 报告应有 12 条 checks。带水印样本只接受 correct，未加水印对照应为 no_candidate。inconclusive 表示无法确定，processing_failed 表示处理失败。退出码 0 仅表示流程执行完成。每次更换取样位置请另选报告文件。相同原片、相同位置和参数的重复对照不能重复计入样本量。
+
+### 字幕、遮挡、帧率与变速
+
+增加 `--suite edits` 可运行第二组配对验证。先将 `VWT_VISIBLE_WATERMARK_FONT` 设为含中文字形的本地字体路径，FFmpeg 需要支持 drawtext。输入在指定起点之后需至少保留 3 秒。输出均为 2 秒，1.5 倍速和 0.75 倍速分别使用约 3 秒和 1.5 秒的源内容。
+
+```shell
+python -m scripts.robustness_check export.mp4 original.mp4 abcdef01 docs/private/edits-10.json --offset 10 --suite edits
+```
+
+前五项分别为底部 20% 黑条、单行中文字幕、每秒 10 帧、1.5 倍速、0.75 倍速，使用 H.264 CRF 23。最后一项叠加黑条和字幕，缩放为 854×480，降至每秒 10 帧，以 CRF 32 编码。组合项无法单独归因于某一种变化。测试前应确认显性标识位于遮挡区域内。此套件没有经过真实社交平台，也不代表手机翻拍效果。

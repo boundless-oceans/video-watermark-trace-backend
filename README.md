@@ -153,6 +153,8 @@ JSON 字段及退出码保持原样；新格式候选的 `trace_id` 为完整 16
 
 ## 独立工具的 CPU 缓存实验选项
 
+默认 CPU 模式对已校验的 VideoSeal 模型保留四帧预测间隔。画面达到 1280×720 像素总量且本批仅有 1 到 4 帧时，复用单组计算逻辑以减少大画面复制，每批重新预测。更大的批次继续由原模型整批处理，避免拆分多个预测帧造成浮点舍入差异。可将环境变量 `VWT_TEST_CHECKPOINT` 设为本机模型路径，运行 `python -m unittest discover -s tests -p test_cached_repeat.py` 比对真实模型输出。
+
 `vwt-embed` 可添加 `--experimental-cpu-cache`，使用八帧一组的扰动预测，并按最多四帧处理感知掩码和叠加。每帧仍叠加水印；这是传播与内存调度实验，耗时取决于设备和素材，尚不承诺稳定提速。省略该选项时沿用原路径。
 
 ```powershell

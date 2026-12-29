@@ -33,6 +33,15 @@ def visible_filter(directory: Path, text: str | None, font_file: Path | None) ->
             "fontsize=h/28:box=1:boxcolor=black@0.6:boxborderw=5:x=12:y=h-th-12")
 
 
+def _cpu_batch_model(model, frames: torch.Tensor):
+    # Preserve the native predictor batch shape. Splitting multiple anchors
+    # changes floating-point rounding, even with the same propagation stride.
+    if (getattr(model, "_vwt_native_repeat", False) is True and model.step_size == 4
+            and len(frames) <= 4 and frames.shape[-2] * frames.shape[-1] >= 720 * 1280):
+        return CachedRepeatEmbedder.for_native_group(model)
+    return model
+
+
 def _encode_pixels(marked: torch.Tensor, model: object) -> torch.Tensor:
     # Only the cache guarantees fresh, clamped storage even with a custom blender.
     if type(model) is not CachedRepeatEmbedder:
@@ -100,13 +109,14 @@ def embed_video_with_model(
                 produced += len(frames)
                 if expected_frames is not None and produced > expected_frames:
                     raise ValueError("Decoded video has more frames than its timestamp table.")
+                batch_model = model if use_cuda else _cpu_batch_model(model, frames)
                 if use_cuda:
                     marked = embed_on_cuda(model, frames, message)
                 else:
-                    marked = model.embed(frames, message, True)
+                    marked = batch_model.embed(frames, message, True)
                 # Release large batches before converting pixels or reading the next batch.
                 del frames
-                encoded = _encode_pixels(marked, model)
+                encoded = _encode_pixels(marked, batch_model)
                 del marked
                 writer.stdin.write(_rgb_buffer(encoded))
                 del encoded

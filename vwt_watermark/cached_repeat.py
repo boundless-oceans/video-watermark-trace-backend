@@ -1,4 +1,4 @@
-"""Opt-in CPU propagation. Create one instance per video, including retries."""
+"""CPU propagation for one native group or an opt-in eight-frame cache per video."""
 
 import torch
 from torch.nn.functional import interpolate
@@ -9,6 +9,13 @@ class CachedRepeatEmbedder:
     chunk_size = 4
     step_size = 4
     _group_size = 8
+
+    @classmethod
+    def for_native_group(cls, model: torch.jit.ScriptModule) -> "CachedRepeatEmbedder":
+        """Use a fresh predictor for a single native batch, including its tail."""
+        group = cls(model)
+        group._group_size = model.step_size
+        return group
 
     def __init__(self, model: torch.jit.ScriptModule) -> None:
         if (model.video_mode != "repeat" or model.img_size != 256

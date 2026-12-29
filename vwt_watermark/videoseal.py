@@ -24,6 +24,7 @@ def load_model(path: Path) -> torch.jit.ScriptModule:
         # Only the pinned checkpoint is known to implement a plain weighted sum.
         model.blender._vwt_linear_blend = True
         model._vwt_detection_size = model.img_size
+        model._vwt_native_repeat = model.step_size == 4
         return model
 
 

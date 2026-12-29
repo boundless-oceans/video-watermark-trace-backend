@@ -231,6 +231,8 @@ class CompareTests(unittest.TestCase):
                 worker(spec)
                 result = json.loads((root/'results.json').read_text())
                 self.assertEqual(result['peak_tree_rss_mib'], 30.)
+                self.assertGreaterEqual(result['export_process_cpu_seconds'], 0.)
+                self.assertTrue(all(c['read_process_cpu_seconds'] >= 0 for c in result['checks']))
                 self.assertEqual(result['quality']['psnr_db'], 35.)
                 state['quality_fail'] = True
                 worker(spec)

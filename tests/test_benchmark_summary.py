@@ -25,6 +25,20 @@ def fixture():
 
 
 class SummaryTests(unittest.TestCase):
+    def test_cpu_time_spread_and_uncertain_reads_are_separate_by_mode(self):
+        report = fixture()
+        for task, seconds in zip(report['tasks'], (24., 26.)):
+            task['result']['export_process_cpu_seconds'] = seconds
+        report['tasks'][2]['result']['checks'] = [{'status': 'inconclusive'}]
+        summary = summarize(report)
+        modes = summary['samples']['scene']['modes']
+        self.assertEqual(modes['default']['means']['export_process_cpu_seconds'], 25.)
+        self.assertIsNone(modes['cache']['means']['export_process_cpu_seconds'])
+        self.assertEqual(modes['default']['export_range_seconds'], 4.)
+        self.assertEqual(modes['default']['checks'], {'correct': 2})
+        self.assertEqual(modes['cache']['checks'], {'correct': 1, 'inconclusive': 1})
+        self.assertFalse(summary['all_recorded_checks_passed'])
+
     def test_inconclusive_new_and_legacy_reports_do_not_pass_or_mutate(self):
         for kind, old_status in (('positive','not_detected'), ('negative','no_candidate')):
             for status in ('inconclusive', old_status):

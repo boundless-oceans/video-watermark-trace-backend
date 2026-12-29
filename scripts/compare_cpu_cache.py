@@ -243,7 +243,9 @@ def worker(spec):
         output = directory/'marked.mp4'
         with metrics:
             start = time.perf_counter()
+            cpu_start = time.process_time()
             engine.embed(source, output, bytes.fromhex(TRACE), ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'])
+            result['export_process_cpu_seconds'] = time.process_time()-cpu_start
             result['export_seconds'] = time.perf_counter()-start
         result.update(output=str(output),
                       output_sha256=file_hash(output, deadline))
@@ -271,10 +273,13 @@ def worker(spec):
     positions = sample_positions(spec['duration_seconds'], window) if spec['kind']=='embed' else [0.]
     for offset in positions:
         start = time.perf_counter()
+        cpu_start = time.process_time()
         reading = engine.extract(output, ffmpeg=spec['ffmpeg'], ffprobe=spec['ffprobe'], time_span=(offset, window))
+        cpu_seconds = time.process_time()-cpu_start
+        elapsed = time.perf_counter()-start
         status = classify_reading(reading, TRACE, negative=spec['kind']=='negative')
         result['checks'].append(dict(status=status, offset_seconds=offset, window_seconds=window,
-                                     read_seconds=time.perf_counter()-start, reading=reading))
+                                     read_seconds=elapsed, read_process_cpu_seconds=cpu_seconds, reading=reading))
         save(directory/'results.json', result)
 
 

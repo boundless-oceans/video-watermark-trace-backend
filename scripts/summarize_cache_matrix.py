@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 
-METRICS = ('export_seconds', 'model_calls_seconds', 'load_seconds',
+METRICS = ('export_seconds', 'export_process_cpu_seconds', 'model_calls_seconds', 'load_seconds',
            'peak_tree_rss_mib', 'peak_cpu_one_core_100')
 
 
@@ -33,6 +33,7 @@ def summarize(report: dict) -> dict:
         names.add(sample['name'])
         sources.add(sample['normalized'])
     counts = {kind: Counter() for kind in ('embed', 'positive', 'negative')}
+    mode_checks = {}
     passed = bool(tasks)
     for task in tasks:
         if (not isinstance(task, dict) or not isinstance(task.get('kind'), str) or task['kind'] not in counts
@@ -55,6 +56,11 @@ def summarize(report: dict) -> dict:
                     and reading.get('decode_status') == 'inconclusive' and reading.get('matches') == []):
                 status = 'inconclusive'
             counts[task['kind']][status] += 1
+            if task['kind'] == 'embed':
+                spec = task['spec']
+                key = (spec.get('source'), spec.get('mode'))
+                if all(isinstance(part, str) for part in key):
+                    mode_checks.setdefault(key, Counter())[status] += 1
             expected = 'no_candidate' if task['kind'] == 'negative' else 'correct'
             if status != expected:
                 passed = False
@@ -104,7 +110,10 @@ def summarize(report: dict) -> dict:
             equal = len(set(hashes)) == 1 if comparable else None
             if equal is False:
                 passed = False
-            modes[mode] = {'included_runs': len(runs), 'export_seconds': [run['export_seconds'] for run in runs],
+            times = [run['export_seconds'] for run in runs]
+            modes[mode] = {'included_runs': len(runs), 'export_seconds': times,
+                           'checks': dict(mode_checks.get((sample['normalized'], mode), {})),
+                           'export_range_seconds': max(times)-min(times) if len(times) >= 2 else None,
                            'means': means, 'output_hashes_equal': equal}
         reduction = None
         if all(modes[mode]['included_runs'] >= 2 for mode in modes):

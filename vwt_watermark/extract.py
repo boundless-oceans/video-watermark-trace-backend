@@ -13,7 +13,7 @@ from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceM
 from .recovery import (
     DEFAULT_RECOVERY_AGREEMENT_PERCENT, RECOVERY_AGREEMENT_CHOICES, RECOVERY_METHOD, recover_legacy_scores,
 )
-from .videoseal import frame_batches, load_model
+from .videoseal import detect_batch, frame_batches, load_model
 
 SAMPLE_FPS = 8
 WINDOW_SECONDS = 2
@@ -222,7 +222,7 @@ def _extract_video_core(
         assert reader.stdout is not None
         frames = frame_batches(reader.stdout, video, model.chunk_size)
         # This checkpoint returns 256 message scores and an unused mask channel.
-        predictions = (model.detect(batch, True).reshape(len(batch), 1 + COPIES * WORD_BITS, -1)
+        predictions = (detect_batch(model, batch).reshape(len(batch), 1 + COPIES * WORD_BITS, -1)
                        for batch in frames)
         scores = (pred[:, 1:].mean(dim=2) for pred in predictions)
         if short_recovery and window_size > 8:

@@ -14,6 +14,24 @@ except ImportError:
 
 @unittest.skipIf(torch is None, 'optional Torch dependency unavailable')
 class ResearchExtractTests(unittest.TestCase):
+    def test_pinned_detector_gets_the_same_antialiased_pixels(self):
+        from vwt_watermark.videoseal import detect_batch
+
+        frames = torch.arange(2 * 9 * 13 * 3).reshape(2, 9, 13, 3).permute(0, 3, 1, 2).float()
+        model = SimpleNamespace(_vwt_detection_size=4, chunk_size=2, detect=lambda x, video: (x, video))
+        pixels, video = detect_batch(model, frames)
+        expected = torch.nn.functional.interpolate(
+            frames, (4, 4), mode="bilinear", align_corners=False, antialias=True,
+        )
+        self.assertTrue(video)
+        self.assertTrue(torch.equal(pixels, expected))
+        self.assertIs(detect_batch(model, pixels)[0], pixels)
+        model.chunk_size = 1
+        self.assertIs(detect_batch(model, frames)[0], frames)
+        del model._vwt_detection_size
+        model.chunk_size = 2
+        self.assertIs(detect_batch(model, frames)[0], frames)
+
     def window(self, error=False):
         from vwt_watermark.payload import checked_word
         values=[1. if byte&(1<<bit) else -1. for byte in checked_word(b'abcd')*4 for bit in range(7,-1,-1)]

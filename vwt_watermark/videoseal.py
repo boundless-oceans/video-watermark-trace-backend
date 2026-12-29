@@ -29,7 +29,20 @@ def load_model(path: Path) -> torch.jit.ScriptModule:
         model = torch.jit.load(checkpoint, map_location="cpu").eval()
         # Only the pinned checkpoint is known to implement a plain weighted sum.
         model.blender._vwt_linear_blend = True
+        model._vwt_detection_size = model.img_size
         return model
+
+
+def detect_batch(model: torch.jit.ScriptModule, frames: torch.Tensor) -> torch.Tensor:
+    # The pinned detect_img clones its input before replacing it with this
+    # resize. Give it the same pixels but only a small tensor to clone.
+    size = getattr(model, "_vwt_detection_size", None)
+    if (isinstance(size, int) and frames.shape[-2] * frames.shape[-1] > size * size
+            and len(frames) <= model.chunk_size):
+        frames = torch.nn.functional.interpolate(
+            frames, (size, size), mode="bilinear", align_corners=False, antialias=True,
+        )
+    return model.detect(frames, True)
 
 
 def embed_on_cuda(model: torch.jit.ScriptModule, frames: torch.Tensor, message: torch.Tensor) -> torch.Tensor:

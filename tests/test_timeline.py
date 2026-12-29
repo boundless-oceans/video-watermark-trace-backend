@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -62,6 +64,33 @@ class VideoTimelineTests(unittest.TestCase):
             ticks = (*range(0, 10000, 10), 10001)
             VideoTimeline(1000, ticks, 10).write_filter(path, Fraction(1))
             self.assertIn(",9990,10001)", path.read_text(encoding="ascii"))
+
+    def test_regular_sections_on_both_sides_of_a_gap_use_local_frame_numbers(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.txt"
+            ticks = (7, 17, 27, 37, 38, 58, 78, 98)
+            VideoTimeline(1000, ticks, 11).write_filter(path, Fraction(1))
+            self.assertEqual(path.read_text(encoding="ascii"),
+                             "settb=1/1000,setpts='if(lt(N,4),7+N*10,38+(N-4)*20)',setsar=1")
+
+    @unittest.skipUnless(os.environ.get("VWT_TEST_FFMPEG") == "1", "optional FFmpeg clock round trip")
+    def test_compact_sections_preserve_one_tick_gaps_in_mp4(self):
+        from vwt_watermark.media import probe_video, video_encoder
+
+        # A new segment starts with two frames less than a millisecond apart.
+        segment = (0, 1, *range(3600, 90000, 3600))
+        ticks = tuple(offset + tick for offset in range(0, 450000, 90000) for tick in segment)
+        clock = VideoTimeline(90000, ticks, 3600)
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, output = root / "source.mp4", root / "output.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                            "color=size=64x64:rate=25:duration=1", "-c:v", "libx264", str(source)],
+                           check=True, timeout=15)
+            video = probe_video(source, "ffprobe")
+            command = video_encoder("ffmpeg", source, output, video, threads=1, filter_threads=1, timeline=clock)
+            subprocess.run(command, cwd=root, input=bytes(video.frame_bytes * len(ticks)), check=True, timeout=15)
+            self.assertEqual(probe_timeline(output, "ffprobe", timeout_seconds=10), clock)
 
     def test_keeps_integer_ticks_in_filter_in_frame_order(self):
         with TemporaryDirectory() as directory:

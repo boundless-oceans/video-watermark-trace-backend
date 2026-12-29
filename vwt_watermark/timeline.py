@@ -17,14 +17,7 @@ class VideoTimeline:
     def write_filter(self, path: Path, sample_aspect_ratio: Fraction) -> None:
         with path.open("w", encoding="ascii") as stream:
             stream.write(f"settb=1/{self.timescale},setpts='")
-            # Use exact packet ticks, never the reported average frame rate.
-            # probe_timeline bounds every tick within FFmpeg's exact integer range.
-            ticks = self.timestamps
-            step = ticks[1] - ticks[0] if len(ticks) > 1 else 0
-            if step > 0 and all(tick == ticks[0] + index * step for index, tick in enumerate(ticks)):
-                stream.write(f"{ticks[0]}+N*{step}")
-            else:
-                self._write_lookup(stream, 0, len(ticks))
+            self._write_lookup(stream, 0, len(self.timestamps))
             stream.write(f"',setsar={sample_aspect_ratio}")
 
     def _write_lookup(self, stream: TextIO, start: int, end: int) -> None:
@@ -33,6 +26,16 @@ class VideoTimeline:
         if end - start == 1:
             stream.write(str(self.timestamps[start]))
             return
+        # A few irregular packets should not force a per-frame table for the
+        # whole recording. N is global, so rebase it at each regular section.
+        ticks = self.timestamps
+        if end - start >= 4 or end - start == len(ticks):
+            first = ticks[start]
+            step = ticks[start + 1] - first
+            if step > 0 and all(ticks[i] == first + (i - start) * step for i in range(start + 2, end)):
+                index = f"(N-{start})" if start else "N"
+                stream.write(f"{first}+{index}*{step}")
+                return
         middle = (start + end) // 2
         stream.write(f"if(lt(N,{middle}),")
         self._write_lookup(stream, start, middle)

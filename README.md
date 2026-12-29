@@ -72,6 +72,7 @@ $env:VWT_DEV_INVESTIGATOR_TOKEN = (& $vwtPython -c "import secrets; print(secret
 | `probe_timeout_seconds` | `30` | 单次探测的最长等待时间，单位为秒。 |
 | `import_remux_timeout_seconds` | `60` | H.264 MPEG-PS 或服务端目录中 H.264/H.265 DAV 转封装为 MP4 的最长等待时间，单位为秒。 |
 | `export_sample_min_seconds` | `30` | 导出成品启用分段抽检的最短视频时长，单位为秒。设为 `0` 时所有成品都用全片回读。 |
+| `export_expand_inconclusive` | `false` | 实验选项。对满足抽检条件且至少 12 秒的视频，仅在某处结果不确定时将该处扩至 4 秒重读一次。 |
 | `asset_retention_hours` | `24` | 素材登记时计算到期时间所用的小时数。 |
 | `artifact_retention_hours` | `24` | 从成品登记开始计算的可下载时长。 |
 | `auth_mode` | `dev` | `dev` 使用既有联调凭证；`local` 使用本机账号管理命令签发的个人凭证。启动时确定模式，修改后重启 API。 |
@@ -195,7 +196,8 @@ Worker 同时识别旧版与 `videoseal-repeat32-cpu-cache-experimental-v1`。�
 默认的 `auto` 在执行器所在机器检查 CUDA 版 PyTorch 和可用设备，并试跑一个小批次。启动日志 `ready` 的 `embedding_device` 显示默认执行器的设备；每次 `embedding_started` 记录本次实际设备及任务版本。旧模式 CUDA 嵌入中途失败时，执行器清理这次生成的临时输出，从原视频用 CPU 重试一次；后续旧模式任务也使用 CPU，直到重启执行器。缓存模式失败不切换为旧传播方式。成品水印校验、调查提取和本地独立命令均使用 CPU。
 
 - 导出账号上传 `purpose=source` 的视频，再提交 `type=embed`。执行器生成 H.264 MP4 并从成品读回编号，校验通过后在同一个数据库事务里登记成品与查档记录，并标记任务为成功。用返回的 `artifact_id` 下载，成品对申请账号开放至 `artifact_expires_at`。
-- 导出成品达到抽检时长时，执行器依次在片头、中间和片尾回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次编号才直接通过。任一已检查窗口读到其他编号，立即拒绝发布并清理成品，日志记录 `method=sample_conflict`。若未读出编号或读取失败，则停止抽检并回退全片。短片和时长未知的成品直接全片回读。全片回读必须读到本次编号且没有其他编号，否则拒绝发布并清理成品。调阅副本沿用同一规则，调查提取仍保留多个候选编号。
+- 导出成品达到抽检时长时，执行器依次在片头、中间和片尾回读 2 秒，三个窗口至少需要 6 秒视频。三处都只读到本次编号才直接通过。任一已检查窗口读到其他编号，立即拒绝发布并清理成品，日志记录 `method=sample_conflict`。默认未读出编号或读取失败时停止抽检并回退全片。短片和时长未知的成品直接全片回读。全片回读必须读到本次编号且没有其他编号，否则拒绝发布并清理成品。调阅副本沿用同一规则，调查提取仍保留多个候选编号。
+- 开启 `export_expand_inconclusive` 后，只有无候选且状态为 `inconclusive` 的窗口可扩至 4 秒。片头保持起点，片尾保持终点，中间保持中心。扩窗仍无候选、读取异常或首次为 `not_detected` 时回退全片。扩窗同样拒绝冲突，三处全部通过且用过扩窗时记录 `method=sampled_expanded`。此选项可以减少全片回读，但可能漏掉原本全片回读可发现的其他时段冲突。需要始终全片复核时将 `export_sample_min_seconds` 设为 `0`。
 - 抽检可能漏掉其他时段的异常。即使设置 `export_sample_min_seconds: 0` 使用全片回读，也只能核对可解出的编号，无法证明每一帧均含水印。通过任务编号关联 Worker 日志，`embedding_finished` 的 `duration_ms` 记录嵌入和编码耗时，`export_watermark_readback` 记录回读方式与耗时。回退时回读耗时包含抽检尝试和整段回读。
 - 调查账号上传 `purpose=sample` 的视频，再提交 `type=extract`。任务正常完成可返回候选命中、未检出或无法确认。拿候选编号查档，能查看申请账号、申请时的权限、编号预留时间和成品就绪时间。成品到期后仍可查档。旧版本受理的导出在查档时记录当时必需的 `watermark:embed` 权限。
 

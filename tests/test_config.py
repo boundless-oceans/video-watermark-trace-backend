@@ -10,6 +10,12 @@ from vwt_api.config import Settings, load_settings
 
 
 class SettingsTests(unittest.TestCase):
+    def test_expanding_inconclusive_export_samples_requires_explicit_boolean(self):
+        self.assertFalse(Settings().export_expand_inconclusive)
+        for invalid in ("true", 1, 0, None):
+            with self.assertRaises(ValidationError):
+                Settings(export_expand_inconclusive=invalid)
+
     def test_nvr_download_limit_is_bounded(self):
         self.assertEqual(Settings().nvr_download_limit_mib, 512)
         for invalid in (True, 0, -1, 513, "32"):

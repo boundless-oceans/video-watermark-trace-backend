@@ -23,7 +23,7 @@ def readback(*ids):
 
 
 class WorkerReadbackTests(unittest.TestCase):
-    def prepare(self, seconds, readings, minimum=30, *, historical=False, visible=False):
+    def prepare(self, seconds, readings, minimum=30, *, historical=False, visible=False, expand=False):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         data_dir = Path(directory.name)
@@ -48,6 +48,7 @@ class WorkerReadbackTests(unittest.TestCase):
         ):
             outcome = prepare_export(
                 job, Settings(data_dir=data_dir, export_sample_min_seconds=minimum,
+                              export_expand_inconclusive=expand,
                               visible_watermark_font=data_dir / "test.ttf"), engine,
                 ffmpeg="ffmpeg", ffprobe="ffprobe",
             )
@@ -64,6 +65,36 @@ class WorkerReadbackTests(unittest.TestCase):
         self.assertIsNone(outcome)
         self.assertTrue(kept)
         self.assertEqual(windows, [(0, 2), (24, 2), (48, 2)])
+
+    def test_inconclusive_samples_can_expand_once_at_the_same_positions(self):
+        uncertain = dict(readback(), decode_status="inconclusive")
+        with patch("vwt_api.worker.log_event") as log:
+            outcome, kept, windows = self.prepare(50, [uncertain, readback(TRACE_ID)] * 3, expand=True)
+        self.assertIsNone(outcome)
+        self.assertTrue(kept)
+        self.assertEqual(windows, [(0, 2), (0, 4), (24, 2), (23, 4), (48, 2), (46, 4)])
+        self.assertEqual(log.call_args.kwargs["method"], "sampled_expanded")
+
+    def test_expansion_cannot_override_conflicts_or_skip_later_samples(self):
+        uncertain = dict(readback(), decode_status="inconclusive")
+        for readings in ([readback(OTHER_ID)], [uncertain, readback(TRACE_ID, OTHER_ID)],
+                         [uncertain, readback(TRACE_ID), readback(OTHER_ID)]):
+            with self.subTest(readings=readings):
+                outcome, kept, windows = self.prepare(50, [*readings, readback(TRACE_ID)], expand=True)
+                self.assertFalse(kept)
+                self.assertEqual(outcome.code, "watermark_verification_failed")
+                self.assertEqual(len(windows), len(readings))
+
+    def test_expansion_preserves_full_fallback(self):
+        uncertain = dict(readback(), decode_status="inconclusive")
+        for seconds, enabled, samples in ((50, False, [uncertain]), (10, True, [uncertain]),
+                                          (50, True, [readback()]), (50, True, [uncertain, uncertain]),
+                                          (50, True, [uncertain, RuntimeError("seek failed")])):
+            with self.subTest(seconds=seconds, enabled=enabled, samples=samples):
+                outcome, kept, windows = self.prepare(seconds, [*samples, readback()], minimum=6, expand=enabled)
+                self.assertFalse(kept)
+                self.assertEqual(outcome.code, "watermark_verification_failed")
+                self.assertEqual(windows, [(0, 2), (0, 4)][:len(samples)] + [None])
 
     def test_unreadable_sample_falls_back_to_full_scan(self):
         for failed_sample in (readback(), RuntimeError("seek failed")):
@@ -106,7 +137,7 @@ class WorkerReadbackTests(unittest.TestCase):
     def test_short_unknown_and_disabled_all_use_full_scan(self):
         for seconds, minimum in ((8, 30), (None, 30), (50, 0)):
             with self.subTest(seconds=seconds, minimum=minimum):
-                outcome, kept, windows = self.prepare(seconds, [readback(TRACE_ID)], minimum)
+                outcome, kept, windows = self.prepare(seconds, [readback(TRACE_ID)], minimum, expand=True)
                 self.assertIsNone(outcome)
                 self.assertTrue(kept)
                 self.assertEqual(windows, [None])

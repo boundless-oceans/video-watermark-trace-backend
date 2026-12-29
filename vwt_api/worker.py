@@ -183,17 +183,26 @@ def verify_export_watermark(
     method = "full"
     if duration is not None and duration >= max(minimum, 3 * window_seconds):
         method = "full_fallback"
+        expanded = False
+        wider = 2 * window_seconds
+        # Keep the three regions disjoint even if all three need a retry.
+        retry_offsets = (sample_positions(duration, wider)
+                         if settings.export_expand_inconclusive and duration >= 3 * wider else [])
         try:
-            for offset in sample_positions(duration, window_seconds):
+            for index, offset in enumerate(sample_positions(duration, window_seconds)):
                 sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
                                         time_span=(offset, window_seconds))
+                if retry_offsets and not sample["matches"] and sample["decode_status"] == "inconclusive":
+                    expanded = True
+                    sample = engine.extract(output, ffmpeg=ffmpeg, ffprobe=ffprobe, video=video,
+                                            time_span=(retry_offsets[index], wider))
                 if not sample["matches"]:
                     break
                 if not matches_only_expected(sample):
                     # Full-scan windows can miss an ID already decoded by a targeted seek.
                     return False, "sample_conflict"
             else:
-                return True, "sampled"
+                return True, "sampled_expanded" if expanded else "sampled"
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
             pass
 

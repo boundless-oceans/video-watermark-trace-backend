@@ -111,6 +111,7 @@ class Settings(BaseModel):
     nvr_download_limit_mib: Annotated[int, Field(strict=True, ge=1, le=512)] = 512
     nvr_devices: tuple[NvrDevice, ...] = ()
     export_sample_min_seconds: Annotated[int, Field(strict=True, ge=0)] = 30
+    export_expand_inconclusive: Annotated[bool, Field(strict=True)] = False
     asset_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     artifact_retention_hours: Annotated[int, Field(strict=True, gt=0)] = 24
     auth_mode: Literal["dev", "local"] = "dev"

@@ -1,6 +1,8 @@
 """Immutable identifiers for formats already used by exported videos."""
 
+import hashlib
 from dataclasses import dataclass, replace
+from typing import BinaryIO
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,17 @@ LEGACY_PROFILE = WatermarkProfile(
     embedding_strength=0.4,
 )
 CURRENT_PROFILE_ID = LEGACY_PROFILE.profile_id
+
+
+def verify_checkpoint(checkpoint: BinaryIO) -> None:
+    """Check the open file and rewind it for loading from the same handle."""
+    digest = hashlib.sha256()
+    while block := checkpoint.read(1024 * 1024):
+        digest.update(block)
+    if digest.hexdigest() != LEGACY_PROFILE.model_sha256:
+        raise ValueError("Expected the official VideoSeal y_256b_img.jit checkpoint.")
+    checkpoint.seek(0)
+
 
 # CLI opt-in only. The API's current profile remains the legacy format.
 EXPERIMENTAL64_PROFILE = WatermarkProfile(

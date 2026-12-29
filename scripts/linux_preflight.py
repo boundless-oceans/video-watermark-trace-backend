@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from vwt_api.config import load_settings
 from vwt_api.recordings import validate_recordings_root
+from vwt_watermark.profile import verify_checkpoint
 
 
 def check(settings, role):
@@ -34,6 +35,11 @@ def check(settings, role):
             path = getattr(settings, name)
             if not path or not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
                 raise ValueError(f"请核对 {name} 文件路径和读取权限")
+        with settings.videoseal_model.open("rb") as checkpoint:
+            try:
+                verify_checkpoint(checkpoint)
+            except ValueError as exc:
+                raise ValueError("videoseal_model 校验失败，请检查 y_256b_img.jit 版本与文件完整性") from exc
         with TemporaryDirectory() as tmp:
             from vwt_watermark.embed import visible_filter
             overlay = visible_filter(Path(tmp), "导出签发", settings.visible_watermark_font)

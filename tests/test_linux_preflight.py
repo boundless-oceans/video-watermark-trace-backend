@@ -30,6 +30,19 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(self.settings.model_copy(update={"recordings_root": self.data}), "worker")
 
+    @patch("scripts.linux_preflight.shutil.which", return_value="tool")
+    @patch("scripts.linux_preflight.subprocess.run")
+    def test_worker_rejects_damaged_checkpoint_before_encoding(self, run, which):
+        model = self.root / "model.jit"
+        model.write_bytes(b"truncated")
+        font = self.root / "font.ttf"
+        font.touch()
+        settings = self.settings.model_copy(update={"videoseal_model": model, "visible_watermark_font": font})
+        with self.assertRaisesRegex(ValueError, "videoseal_model.*y_256b_img"):
+            check(settings, "worker")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(model.read_bytes(), b"truncated")
+
     @patch("scripts.linux_preflight.shutil.which", return_value=None)
     def test_missing_tool(self, which):
         with self.assertRaisesRegex(ValueError, "ffprobe"):

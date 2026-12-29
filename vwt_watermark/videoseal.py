@@ -1,6 +1,5 @@
 """Load the tested VideoSeal model and convert frame batches to tensors."""
 
-import hashlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
@@ -9,7 +8,7 @@ import torch
 
 from .media import VideoInfo
 from .payload import COPIES, WORD_BITS
-from .profile import LEGACY_PROFILE
+from .profile import LEGACY_PROFILE, verify_checkpoint
 
 MODEL_SHA256 = LEGACY_PROFILE.model_sha256
 
@@ -20,12 +19,7 @@ class CudaEmbeddingError(RuntimeError):
 
 def load_model(path: Path) -> torch.jit.ScriptModule:
     with path.open("rb") as checkpoint:
-        digest = hashlib.sha256()
-        while block := checkpoint.read(1024 * 1024):
-            digest.update(block)
-        if digest.hexdigest() != MODEL_SHA256:
-            raise ValueError("Expected the official VideoSeal y_256b_img.jit checkpoint.")
-        checkpoint.seek(0)
+        verify_checkpoint(checkpoint)
         model = torch.jit.load(checkpoint, map_location="cpu").eval()
         # Only the pinned checkpoint is known to implement a plain weighted sum.
         model.blender._vwt_linear_blend = True

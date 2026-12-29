@@ -87,7 +87,7 @@ sudo install -m 0640 -o root -g vwt deploy/linux/config.example.yml /etc/vwt/con
 ~~~
 
 3. 按实际安装位置编辑 /etc/vwt/config.yml。模板只允许写入 /var/lib/vwt 和服务私有临时目录，录像库与数据目录应保持分离。模型与字体放在 /home 之外。设备列表初始为空。接入时按后端说明填写设备与轨道，凭证仅存放在 /etc/vwt/secrets.env，每行一个环境变量赋值，由 root 管理，权限 0600。该文件只放凭证，避免覆盖 VWT_CONFIG、数据目录或模型路径。
-4. 在 /opt/vwt 下运行预检。首次部署还需按 README 创建本地个人账号，使用同一个服务用户和配置。预检会短暂创建并清理空目录，Worker 另用一帧合成视频测试中文叠字与编码。模型权重由正式 Worker 启动时加载。
+4. 在 /opt/vwt 下运行预检。首次部署还需按 README 创建本地个人账号，使用同一个服务用户和配置。预检会短暂创建并清理空目录。Worker 预检流式核对 y_256b_img.jit 的 SHA-256，再用一帧合成视频测试中文叠字与编码。若模型校验失败，检查 videoseal_model 指向的文件版本与完整性。正式 Worker 启动时会再次校验并加载模型。API 预检无需读取模型。
 
 ~~~bash
 sudo -u vwt env VWT_CONFIG=/etc/vwt/config.yml .venv/bin/python -m scripts.linux_preflight api

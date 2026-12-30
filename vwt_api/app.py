@@ -30,7 +30,7 @@ from .config import load_settings
 from .nvr import Segment
 from .errors import ApiError
 from .exports import Permission, PlaybackTraceRecord, TraceRecord, get_artifact, get_trace
-from .jobs import AcceptedJob, Job, JobInput, get_job, initialize_jobs, submit_job
+from .jobs import AcceptedJob, Job, JobInput, cancel_export, get_job, initialize_jobs, submit_job
 from .package_issuance import check_online_package_view, initialize_package_issues
 from .playback import PlaybackUnavailable
 from .playback_jobs import PlaybackState, get_playback_state, open_playback_media, start_playback
@@ -605,6 +605,19 @@ def create_app() -> FastAPI:
         request.state.job_id = job.job_id
         response.headers["Location"] = f"/api/v1/jobs/{job.job_id}"
         return job
+
+    @app.post("/api/v1/jobs/{job_id}/cancel", operation_id="cancelExportJob",
+              responses={**AUTH_FAILURE_RESPONSES, 401: {"description": "unauthorized"},
+                         403: {"description": "forbidden"}, 404: {"description": "job_not_found"},
+                         409: {"description": "job_finished"}})
+    async def cancel_export_job(
+        job_id: str, request: Request, account: Annotated[Account, Depends(authenticated_account)],
+    ) -> Job:
+        if "watermark:embed" not in account.permissions:
+            raise ApiError(403, "forbidden", "当前账号没有取消导出的权限。")
+        await run_in_threadpool(cancel_export, settings.data_dir, job_id, owner=account.account_id)
+        request.state.job_id = job_id
+        return await run_in_threadpool(get_job, settings.data_dir, account.account_id, job_id)
 
     @app.get("/api/v1/jobs/{job_id}", operation_id="getJob", responses=AUTH_FAILURE_RESPONSES)
     async def read_job(

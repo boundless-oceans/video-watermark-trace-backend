@@ -15,7 +15,7 @@ from vwt_api.cleanup import clean_expired_media
 from vwt_api.exports import export_path
 from vwt_api.storage import open_database
 from vwt_api.config import Settings
-from vwt_api.jobs import claim_job
+from vwt_api.jobs import EmbedInput, JobError, claim_job, finish_export, finish_job, submit_job, update_export_progress
 from vwt_api.worker import run_worker
 
 ARTIFACT_ID = "0123456789abcdef0123456789abcdef"
@@ -194,6 +194,72 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 'fixture-job', ?, ?, 'source', 'dev-exporter', '["watermark:embed"]',
                 '2020-01-01T00:00:00Z', '2020-01-01T00:00:01Z', '2099-01-01T00:00:00Z')""",
                 (ARTIFACT_ID, TRACE_ID))
+
+    def export_url(self, owner="dev-exporter"):
+        path = self.data_dir / "assets" / "source.mp4"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"fixture")
+        with open_database(self.data_dir) as db, db:
+            db.execute("INSERT INTO assets VALUES ('source','source',?,'source.mp4',7,'h264','2099-01-01T00:00:00Z')",
+                       (owner,))
+        job = submit_job(self.data_dir, owner, "export", EmbedInput(type="embed", asset_id="source"))
+        return f"/api/v1/jobs/{job.job_id}"
+
+    async def test_cancel_queued_export_permissions_and_retry(self):
+        url = self.export_url() + "/cancel"
+        self.assertEqual((await self.client.post(url)).status_code, 401)
+        self.assertEqual((await self.client.post(url, headers=self.investigator)).status_code, 403)
+        for _ in range(2):
+            response = await self.client.post(url, headers=self.exporter)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "failed")
+            self.assertEqual(response.json()["error"]["code"], "cancelled")
+        self.assertIsNone(claim_job(self.data_dir))
+
+    async def test_cancel_hides_other_account_and_extract(self):
+        url = self.export_url("another-exporter")
+        sample = await self.submit_sample("extract")
+        for endpoint in (url, sample.headers["location"], "/api/v1/jobs/missing"):
+            response = await self.client.post(endpoint + "/cancel", headers=self.exporter)
+            self.assertEqual(response.status_code, 404)
+        self.assertIsNotNone(claim_job(self.data_dir))
+        self.assertIsNotNone(claim_job(self.data_dir))
+
+    async def test_cancel_running_export_and_poll(self):
+        url = self.export_url()
+        job = claim_job(self.data_dir)
+        update_export_progress(self.data_dir, job.job_id, 47, 12)
+        state = (await self.client.get(url, headers=self.exporter)).json()
+        self.assertEqual(state["embed_remaining_seconds"], 12)
+        self.assertFalse(state["cancel_requested"])
+        for _ in range(2):
+            response = await self.client.post(url + "/cancel", headers=self.exporter)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["cancel_requested"])
+            self.assertIsNone(response.json()["embed_remaining_seconds"])
+            self.assertEqual(response.json()["progress"], 47)
+        finish_job(self.data_dir, job, JobError(code="processing_failed", message="fixture"))
+        self.assertEqual((await self.client.get(url, headers=self.exporter)).json()["error"]["code"], "cancelled")
+
+    async def test_late_cancel_preserves_download_and_trace(self):
+        url = self.export_url()
+        job = claim_job(self.data_dir)
+        export_path(self.data_dir, job.job_id).write_bytes(b"published")
+        self.assertEqual(finish_export(self.data_dir, job, 24), "succeeded")
+        self.assertEqual((await self.client.post(url + "/cancel", headers=self.exporter)).status_code, 409)
+        state = (await self.client.get(url, headers=self.exporter)).json()
+        self.assertEqual(state["progress"], 100)
+        artifact = "/api/v1/artifacts/" + state["result"]["artifact_id"]
+        self.assertEqual((await self.client.get(artifact, headers=self.exporter)).content, b"published")
+        trace = await self.client.get("/api/v1/traces/" + job.trace_id, headers=self.investigator)
+        self.assertEqual(trace.json()["trace_id"], job.trace_id)
+
+    async def test_cannot_cancel_finished_export(self):
+        url = self.export_url()
+        finish_job(self.data_dir, claim_job(self.data_dir), JobError(code="processing_failed", message="fixture"))
+        response = await self.client.post(url + "/cancel", headers=self.exporter)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "job_finished")
 
     async def test_remote_report_disabled_in_dev_mode(self):
         report = {"report_id": "1"*32, "observed_at": "2026-01-01T00:00:00Z",

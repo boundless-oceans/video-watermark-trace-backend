@@ -195,7 +195,9 @@ python -m vwt_api.queue_status --limit 10
 python -m vwt_api.queue_status --cancel-export 任务编号
 ```
 
-排队任务立即返回 `cancelled`。运行中的任务返回 `cancel_requested`，Worker 在后续处理批次或登记前检查请求，取消后不发布成品。若 Worker 中断，重启后会处理已记录的取消请求。已完成的导出不能通过此命令撤销。网页沿用任务失败状态，错误码为 `cancelled`。若要重新导出，请新建任务并使用新的幂等键。剩余时间与取消操作仅在本机队列工具提供。
+本机命令对排队任务立即返回 `cancelled`，对运行中的任务返回 `cancel_requested`。Worker 在后续处理批次或登记前检查请求，取消后不发布成品。若 Worker 中断，重启后会处理已记录的取消请求。已完成的导出不能撤销。若要重新导出，请新建任务并使用新的幂等键。
+
+网页使用个人 Bearer 凭证调用 `POST /api/v1/jobs/{job_id}/cancel`，无需请求体。仅有 `watermark:embed` 权限的提交者能取消自己的导出。返回 200 时读取任务状态，若 `cancel_requested=true`，停用取消按钮并继续用 `GET /api/v1/jobs/{job_id}` 轮询。取消完成为 `failed` 且 `error.code=cancelled`，重复请求仍返回该结果。其他账号的任务和提取任务返回 404。若任务已成功或因其他原因失败，返回 409，需重新查询结果。旧服务可能没有 `cancel_requested` 和 `embed_remaining_seconds` 字段，此时隐藏取消入口与估时。
 
 执行器与独立 CLI 通过 `vwt_watermark/engine.py` 共用 VideoSeal 引擎。执行器在任务之间复用已加载模型，成品回读和调查提取也经同一引擎调用；格式及算法仍沿用当前版本。
 

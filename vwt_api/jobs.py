@@ -57,6 +57,8 @@ class JobState(AcceptedJob):
 
 class InProgressJob(JobState):
     status: Literal["queued", "running"]
+    embed_remaining_seconds: int | None = None
+    cancel_requested: bool = False
     result: None = None
     error: None = None
 
@@ -263,7 +265,8 @@ def submit_job(
 def get_job(data_dir: Path, owner: str, job_id: str) -> Job:
     with open_database(data_dir) as db:
         row = db.execute(
-            """SELECT type, status, progress, result_json, error_json FROM jobs WHERE job_id = ? AND account_id = ?""",
+            """SELECT type, status, progress, embed_remaining_seconds, cancel_requested, result_json, error_json
+               FROM jobs WHERE job_id = ? AND account_id = ?""",
             (job_id, owner),
         ).fetchone()
     if row is None:
@@ -274,7 +277,9 @@ def get_job(data_dir: Path, owner: str, job_id: str) -> Job:
         return SucceededExtractJob(job_id=job_id, result=json.loads(row["result_json"]))
     if row["status"] == "failed":
         return FailedJob(job_id=job_id, type=row["type"], error=JobError.model_validate_json(row["error_json"]))
-    return InProgressJob(job_id=job_id, type=row["type"], status=row["status"], progress=row["progress"])
+    return InProgressJob(job_id=job_id, type=row["type"], status=row["status"], progress=row["progress"],
+                         embed_remaining_seconds=row["embed_remaining_seconds"],
+                         cancel_requested=bool(row["cancel_requested"]))
 
 
 class ExportCancelled(Exception):
@@ -282,23 +287,31 @@ class ExportCancelled(Exception):
 
 
 def cancelled_error() -> JobError:
-    return JobError(code="cancelled", message="本机操作员已取消导出。")
+    return JobError(code="cancelled", message="导出已取消。")
 
 
-def cancel_export(data_dir: Path, job_id: str) -> str:
-    """Local operator only. Serialize cancellation with claiming and publication."""
+def cancel_export(data_dir: Path, job_id: str, *, owner: str | None = None) -> str:
+    """Only the local queue command may omit owner. Serialize with claiming and publication."""
     if not (data_dir / "assets.sqlite3").is_file():
         raise ValueError("找不到任务库。")
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT status FROM jobs WHERE job_id=? AND type='embed'", (job_id,)).fetchone()
+        row = db.execute("""SELECT status, error_json FROM jobs WHERE job_id=? AND type='embed'
+                            AND (? IS NULL OR account_id=?)""", (job_id, owner, owner)).fetchone()
+        if owner is not None:
+            if row is None:
+                raise ApiError(404, "job_not_found", "找不到可访问的任务。")
+            if row["status"] == "failed" and json.loads(row["error_json"] or "{}").get("code") == "cancelled":
+                return "cancelled"
+            if row["status"] not in ("queued", "running"):
+                raise ApiError(409, "job_finished", "任务已结束，请重新查询结果。")
         if not row or row["status"] not in ("queued", "running"):
             raise ValueError("找不到可取消的导出任务。")
         if row["status"] == "queued":
             db.execute("UPDATE jobs SET status='failed', error_json=? WHERE job_id=?",
                        (cancelled_error().model_dump_json(), job_id))
             return "cancelled"
-        db.execute("UPDATE jobs SET cancel_requested=1 WHERE job_id=?", (job_id,))
+        db.execute("UPDATE jobs SET cancel_requested=1, embed_remaining_seconds=NULL WHERE job_id=?", (job_id,))
         return "cancel_requested"
 
 

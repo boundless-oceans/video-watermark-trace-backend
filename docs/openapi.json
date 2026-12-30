@@ -580,6 +580,35 @@
         }
       }
     },
+    "/api/v1/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "cancelExportJob",
+        "summary": "取消本人提交的水印导出",
+        "description": "需要 watermark:embed 权限，无请求体。排队任务直接取消，运行中任务标记 cancel_requested 后继续轮询。已取消的任务可重复请求。其他账号的任务和提取任务均返回 404。",
+        "parameters": [
+          {"name": "job_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/ResourceId"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "最新任务状态。取消完成时 status 为 failed，error.code 为 cancelled。",
+            "content": {"application/json": {
+              "schema": {"$ref": "#/components/schemas/Job"},
+              "example": {"job_id": "job_example", "type": "embed", "status": "running",
+                          "progress": 47, "embed_remaining_seconds": null, "cancel_requested": true,
+                          "result": null, "error": null}
+            }}
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/JobNotFound"},
+          "409": {
+            "description": "job_finished，任务已经结束，请重新查询。",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
+          },
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
     "/api/v1/jobs/{job_id}": {
       "parameters": [
         {
@@ -2667,6 +2696,15 @@
             ],
             "minimum": 0,
             "maximum": 100
+          },
+          "embed_remaining_seconds": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "预计嵌入剩余秒数，不含回读和登记。无法估计时为空。"
+          },
+          "cancel_requested": {
+            "type": "boolean",
+            "description": "已接受取消请求，请继续轮询到终态。"
           },
           "result": {
             "type": "null"

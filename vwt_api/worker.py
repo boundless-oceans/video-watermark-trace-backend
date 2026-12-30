@@ -12,9 +12,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter, process_time, sleep
+from time import monotonic, perf_counter, process_time, sleep
 
 from vwt_watermark.result import ExtractResult
+from vwt_watermark.progress import observer, report_batch
 from vwt_watermark.engine import CpuRetryRequired, WatermarkEngine, load_videoseal_engine
 from vwt_watermark.payload import TRACE_BYTES
 from vwt_watermark.profile import LEGACY_PROFILE, EXPERIMENTAL_CPU_CACHE_PROFILE
@@ -26,6 +27,9 @@ from .errors import ApiError
 from .exports import export_path
 from .jobs import (
     ClaimedJob,
+    ExportCancelled,
+    cancelled_error,
+    update_export_progress,
     JobError,
     JobExtractResult,
     claim_job,
@@ -86,6 +90,33 @@ def visible_stamp(prefix: str, trace_id: str, reserved_at: str, action: str) -> 
     return f"{prefix} | {trace_id}\n{action}签发 {beijing:%Y-%m-%d %H:%M:%S} 北京时间"
 
 
+def tracked_export(job, settings, engine, **tools):
+    started = monotonic()
+    last = started
+    checking = False
+
+    def update(done: int, total: int | None) -> None:
+        nonlocal last, checking
+        now = monotonic()
+        if now - last < 1 and (done or checking):
+            return
+        last = now
+        checking = done == 0
+        progress, eta = None, None
+        if checking:
+            progress = 95
+        elif total:
+            progress = min(94, done * 95 // total)
+            eta = max(0, round((now - started) * (total - done) / done))
+        update_export_progress(settings.data_dir, job.job_id, progress, eta)
+
+    token = observer.set(update)
+    try:
+        return prepare_export(job, settings, engine, **tools)
+    finally:
+        observer.reset(token)
+
+
 def prepare_export(
     job: ClaimedJob, settings: Settings, engine: WatermarkEngine, *, ffmpeg: str, ffprobe: str,
 ) -> JobError | None:
@@ -115,6 +146,7 @@ def prepare_export(
         log_event("embedding_finished", job_id=job.job_id, watermark_profile=job.watermark_profile,
                   embedding_device=engine.embedding_device, **_stage_times(started, cpu_started))
         started, cpu_started = perf_counter(), process_time()
+        report_batch(0, None)
         verified, method = verify_export_watermark(output, engine, job.trace_id, settings,
                                                    ffmpeg=ffmpeg, ffprobe=ffprobe)
         log_event("export_watermark_readback", job_id=job.job_id, method=method,
@@ -324,13 +356,13 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                                        message="当前执行器不支持任务记录的水印版本，请核对部署版本。")
                 elif job.type == "embed":
                     try:
-                        outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                        outcome = tracked_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                     except CpuRetryRequired as error:
                         if job.watermark_profile != LEGACY_PROFILE.profile_id:
                             raise
                         log_event("cuda_fallback", level="WARNING", job_id=job.job_id, reason="embedding_failed",
                                   error_type=type(error.__cause__ or error).__name__)
-                        outcome = prepare_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
+                        outcome = tracked_export(job, settings, engine, ffmpeg=ffmpeg, ffprobe=ffprobe)
                 elif job.source is None:
                     raise FileNotFoundError
                 elif job.experimental_review:
@@ -356,6 +388,8 @@ def run_worker(settings: Settings, *, once: bool) -> None:
                         job.source, ffmpeg=ffmpeg, ffprobe=ffprobe,
                         probe_timeout_seconds=settings.probe_timeout_seconds,
                     )
+            except ExportCancelled:
+                outcome = cancelled_error()
             except FileNotFoundError:
                 outcome = JobError(code="asset_not_found", message="任务素材不可用，请重新上传。")
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
@@ -364,6 +398,8 @@ def run_worker(settings: Settings, *, once: bool) -> None:
             if outcome is None:
                 try:
                     status = finish_export(settings.data_dir, job, settings.artifact_retention_hours)
+                    if status == "failed":
+                        outcome = cancelled_error()
                 except OSError:
                     outcome = JobError(code="processing_failed", message="导出成品校验失败，请重新导出。")
                     status = finish_job(settings.data_dir, job, outcome)

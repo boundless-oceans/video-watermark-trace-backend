@@ -12,6 +12,9 @@ from vwt_api.jobs import EmbedInput, ExtractInput, claim_job, finish_job, finish
 from vwt_api.config import Settings
 from vwt_api.exports import artifact_digest, export_path
 from vwt_api.worker import run_worker
+from vwt_api.jobs import cancel_export, update_export_progress
+from vwt_api.queue_status import inspect_queue
+from vwt_watermark.progress import observer, report_batch
 from vwt_api.storage import open_database
 from vwt_watermark.engine import VideoSealEngine
 
@@ -31,6 +34,65 @@ class JobTests(unittest.TestCase):
             db.execute("INSERT INTO assets VALUES (?, ?, 'owner', ?, ?, 'h264', '2099-01-01T00:00:00Z')",
                        (asset_id, purpose, path.name, path.stat().st_size))
         return path
+
+    def test_cancel_queued_and_refuse_terminal_and_extract(self):
+        self.add_asset("source", "source")
+        job = submit_job(self.data_dir, "owner", "a", EmbedInput(type="embed", asset_id="source"))
+        self.assertEqual(cancel_export(self.data_dir, job.job_id), "cancelled")
+        self.assertIsNone(claim_job(self.data_dir))
+        self.assertEqual(get_job(self.data_dir, "owner", job.job_id).error.code, "cancelled")
+        self.add_asset("sample", "sample")
+        sample = submit_job(self.data_dir, "owner", "b", ExtractInput(type="extract", asset_id="sample"))
+        for key in (job.job_id, sample.job_id, "unknown"):
+            with self.assertRaises(ValueError):
+                cancel_export(self.data_dir, key)
+
+    def test_cancel_during_registration_and_restart(self):
+        self.add_asset("source", "source")
+        for restart in (False, True):
+            submit_job(self.data_dir, "owner", str(restart), EmbedInput(type="embed", asset_id="source"))
+            job = claim_job(self.data_dir)
+            path = export_path(self.data_dir, job.job_id)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"candidate")
+            self.assertEqual(cancel_export(self.data_dir, job.job_id), "cancel_requested")
+            if restart:
+                self.assertEqual(requeue_interrupted_jobs(self.data_dir), 0)
+            else:
+                self.assertEqual(finish_export(self.data_dir, job, 24), "failed")
+            self.assertFalse(path.exists())
+            self.assertEqual(get_job(self.data_dir, "owner", job.job_id).error.code, "cancelled")
+            with open_database(self.data_dir) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM export_records").fetchone()[0], 0)
+
+    def test_batch_progress_and_readback_cancellation(self):
+        self.add_asset("source", "source")
+        key = submit_job(self.data_dir, "owner", "a", EmbedInput(type="embed", asset_id="source")).job_id
+
+        def embed(src, dst, *args, **kwargs):
+            report_batch(50, 100)
+            self.assertEqual(get_job(self.data_dir, "owner", key).progress, 47)
+            self.assertEqual(inspect_queue(self.data_dir, limit=1)["jobs"][0]["embed_remaining_seconds"], 10)
+            dst.write_bytes(b"candidate")
+
+        def extract(*args, **kwargs):
+            self.assertIn("time_span", kwargs, "Cancellation must not trigger full readback")
+            self.assertEqual(get_job(self.data_dir, "owner", key).progress, 95)
+            cancel_export(self.data_dir, key)
+            report_batch(0, None)
+            self.fail("Cancellation must interrupt readback")
+
+        engine = SimpleNamespace(profile_id="videoseal-repeat32-v1", embedding_device="cpu",
+                                 window_seconds=2, embed=embed, extract=extract)
+        with (patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
+              patch("vwt_api.worker.shutil.which", side_effect=lambda p: p),
+              patch("vwt_watermark.media.probe_video", return_value=SimpleNamespace(duration_seconds=50)),
+              patch("vwt_api.worker.monotonic", side_effect=[0, 10, 11, 13])):
+            run_worker(Settings(data_dir=self.data_dir, videoseal_model=Path("unused"),
+                                export_sample_min_seconds=30), once=True)
+        self.assertIsNone(observer.get())
+        self.assertFalse(export_path(self.data_dir, key).exists())
+        self.assertEqual(get_job(self.data_dir, "owner", key).error.code, "cancelled")
 
     def test_concurrent_retries_share_one_reservation(self):
         self.add_asset("source", "source")
@@ -105,7 +167,9 @@ class JobTests(unittest.TestCase):
                                         (newer.job_id,)).fetchone()[0], cached)
         first = claim_job(self.data_dir)
         self.assertEqual(getattr(first, "watermark_profile", None), "videoseal-repeat32-v1")
+        update_export_progress(self.data_dir, first.job_id, 50, 7)
         self.assertEqual(requeue_interrupted_jobs(self.data_dir), 1)
+        self.assertIsNone(get_job(self.data_dir, "owner", first.job_id).progress)
         initialize_jobs(self.data_dir)
         resumed = claim_job(self.data_dir)
         self.assertEqual(resumed.watermark_profile, first.watermark_profile)

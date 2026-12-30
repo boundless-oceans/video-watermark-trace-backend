@@ -90,6 +90,7 @@ class DeviceTests(unittest.TestCase):
                 patch("vwt_api.worker.load_videoseal_engine", return_value=engine),
                 patch("vwt_api.worker.shutil.which", side_effect=lambda p: p),
                 patch("vwt_api.worker.claim_job", side_effect=[*jobs, KeyboardInterrupt()]),
+                patch("vwt_api.worker.update_export_progress"),
                 patch("vwt_api.worker.finish_export", side_effect=lambda d, j, h: finished.append(j.job_id) or "succeeded"),
                 patch("vwt_api.worker.finish_job", side_effect=lambda d, j, r: errors.append(r) or "done"),
                 patch("vwt_api.worker.log_event"),

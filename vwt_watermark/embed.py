@@ -11,6 +11,7 @@ from .cached_repeat import CachedRepeatEmbedder
 from .media import ffmpeg_process, frame_decoder, probe_video, video_encoder
 from .payload import COPIES, checked_word
 from .profile import LEGACY_PROFILE
+from .progress import report_batch
 from .payload64 import encode_payload64
 from .timeline import probe_timeline
 from .videoseal import embed_on_cuda, frame_batches, load_model
@@ -120,6 +121,8 @@ def embed_video_with_model(
                 del marked
                 writer.stdin.write(_rgb_buffer(encoded))
                 del encoded
+                report_batch(produced, expected_frames or (
+                    max(1, round(video.duration_seconds * video.fps)) if video.duration_seconds else None))
             writer.stdin.close()
             if not produced:
                 raise ValueError("The input produced no video frames.")

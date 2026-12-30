@@ -124,6 +124,9 @@ CREATE_JOBS = """
         visible_watermark INTEGER NOT NULL,
         experimental_review INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
+        progress INTEGER,
+        embed_remaining_seconds INTEGER,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
         submitted_at TEXT NOT NULL,
         result_json TEXT,
         error_json TEXT,
@@ -141,6 +144,10 @@ def initialize_jobs(data_dir: Path) -> None:
         db.execute(CREATE_JOBS)
         initialize_recording_sources(db)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for field in ("progress", "embed_remaining_seconds", "cancel_requested"):
+            if field not in columns:
+                constraint = " NOT NULL DEFAULT 0" if field == "cancel_requested" else ""
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {field} INTEGER{constraint}")
         if "experimental_review" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN experimental_review INTEGER NOT NULL DEFAULT 0")
         if "result_json" not in columns:
@@ -256,7 +263,7 @@ def submit_job(
 def get_job(data_dir: Path, owner: str, job_id: str) -> Job:
     with open_database(data_dir) as db:
         row = db.execute(
-            """SELECT type, status, result_json, error_json FROM jobs WHERE job_id = ? AND account_id = ?""",
+            """SELECT type, status, progress, result_json, error_json FROM jobs WHERE job_id = ? AND account_id = ?""",
             (job_id, owner),
         ).fetchone()
     if row is None:
@@ -267,13 +274,53 @@ def get_job(data_dir: Path, owner: str, job_id: str) -> Job:
         return SucceededExtractJob(job_id=job_id, result=json.loads(row["result_json"]))
     if row["status"] == "failed":
         return FailedJob(job_id=job_id, type=row["type"], error=JobError.model_validate_json(row["error_json"]))
-    return InProgressJob(job_id=job_id, type=row["type"], status=row["status"])
+    return InProgressJob(job_id=job_id, type=row["type"], status=row["status"], progress=row["progress"])
+
+
+class ExportCancelled(Exception):
+    pass
+
+
+def cancelled_error() -> JobError:
+    return JobError(code="cancelled", message="本机操作员已取消导出。")
+
+
+def cancel_export(data_dir: Path, job_id: str) -> str:
+    """Local operator only. Serialize cancellation with claiming and publication."""
+    if not (data_dir / "assets.sqlite3").is_file():
+        raise ValueError("找不到任务库。")
+    with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT status FROM jobs WHERE job_id=? AND type='embed'", (job_id,)).fetchone()
+        if not row or row["status"] not in ("queued", "running"):
+            raise ValueError("找不到可取消的导出任务。")
+        if row["status"] == "queued":
+            db.execute("UPDATE jobs SET status='failed', error_json=? WHERE job_id=?",
+                       (cancelled_error().model_dump_json(), job_id))
+            return "cancelled"
+        db.execute("UPDATE jobs SET cancel_requested=1 WHERE job_id=?", (job_id,))
+        return "cancel_requested"
+
+
+def update_export_progress(data_dir: Path, job_id: str, progress: int | None, eta: int | None) -> None:
+    with open_database(data_dir) as db, db:
+        updated = db.execute("""UPDATE jobs SET progress=?, embed_remaining_seconds=?
+                                WHERE job_id=? AND type='embed' AND status='running' AND cancel_requested=0""",
+                             (progress, eta, job_id))
+        if not updated.rowcount:
+            raise ExportCancelled()
 
 
 def requeue_interrupted_jobs(data_dir: Path) -> int:
     """Called while holding the exclusive worker lock."""
     with open_database(data_dir) as db, db:
-        return db.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'").rowcount
+        db.execute("BEGIN IMMEDIATE")
+        for row in db.execute("SELECT job_id FROM jobs WHERE status='running' AND cancel_requested=1"):
+            export_path(data_dir, row["job_id"]).unlink(missing_ok=True)
+        db.execute("UPDATE jobs SET status='failed', error_json=? WHERE status='running' AND cancel_requested=1",
+                   (cancelled_error().model_dump_json(),))
+        return db.execute("""UPDATE jobs SET status='queued', progress=NULL, embed_remaining_seconds=NULL
+                             WHERE status='running'""").rowcount
 
 
 def claim_job(data_dir: Path) -> ClaimedJob | None:
@@ -324,6 +371,9 @@ def store_job_outcome(db: sqlite3.Connection, job: ClaimedJob, outcome: ExtractR
 
 def finish_job(data_dir: Path, job: ClaimedJob, outcome: ExtractResult | JobError) -> JobStatus:
     with open_database(data_dir) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM jobs WHERE job_id=? AND cancel_requested=1", (job.job_id,)).fetchone():
+            outcome = cancelled_error()
         return store_job_outcome(db, job, outcome)
 
 
@@ -332,6 +382,10 @@ def finish_export(data_dir: Path, job: ClaimedJob, retention_hours: int) -> JobS
     before, digest = artifact_digest(path)
     with open_database(data_dir) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM jobs WHERE job_id=? AND status='running' AND cancel_requested=1",
+                      (job.job_id,)).fetchone():
+            path.unlink(missing_ok=True)
+            return store_job_outcome(db, job, cancelled_error())
         after = path.stat()
         if (not os.path.samestat(before, after) or before.st_size != after.st_size
                 or before.st_mtime_ns != after.st_mtime_ns):

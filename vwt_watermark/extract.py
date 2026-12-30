@@ -9,6 +9,7 @@ import torch
 from .media import VideoInfo, ffmpeg_process, frame_decoder, probe_video
 from .payload import COPIES, WORD_BITS, decode_checked_word
 from .payload64 import decode_payload_candidates
+from .progress import report_batch
 from .result import ExtractResult, ResearchExtractResult, ResearchWindow, TraceMatch, WindowHit
 from .recovery import (
     DEFAULT_RECOVERY_AGREEMENT_PERCENT, RECOVERY_AGREEMENT_CHOICES, RECOVERY_METHOD, recover_legacy_scores,
@@ -232,6 +233,7 @@ def _extract_video_core(
         elif short_ids is not None and window_size > 8:
             scores = _observe_short_windows(scores, short_ids, clock)
         for ordinal, window in enumerate(detection_windows(scores, window_size)):
+            report_batch(0, None)
             saw_frames = True
             trace_id, review_window = read_window(window)
             if clock is not None:
